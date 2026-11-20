@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Block accidental commits of sensitive filenames
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACM)"
+if [ -z "$STAGED_FILES" ]; then
+    exit 0
+fi
+
+while IFS= read -r file; do
+    case "$file" in
+        .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.secret|secrets.yaml|secrets.yml|secrets.json|credentials.json)
+            if [ "$file" != ".env.example" ]; then
+                echo "[pre-commit] ERROR: Refusing to commit sensitive file: $file" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done <<< "$STAGED_FILES"
+
+# 2. Block obvious private key headers in staged diffs
+if git diff --cached -U0 | grep -qE '^\+.*-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----'; then
+    echo "[pre-commit] ERROR: Private key material detected in staged diff." >&2
+    exit 1
+fi
+
+# 3. Run ruff linter & formatter check on staged Python files
+STAGED_PY=()
+while IFS= read -r pyfile; do
+    if [ -n "$pyfile" ] && [ -f "$pyfile" ]; then
+        STAGED_PY+=("$pyfile")
+    fi
+done < <(git diff --cached --name-only --diff-filter=ACM -- '*.py')
+
+if [ "${#STAGED_PY[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+run_ruff() {
+    if command -v ruff >/dev/null 2>&1; then
+        ruff "$@"
+    elif [ -x ".venv/Scripts/ruff.exe" ]; then
+        .venv/Scripts/ruff.exe "$@"
+    elif [ -x ".venv/bin/ruff" ] && [ "$(uname -s)" = "Linux" ]; then
+        .venv/bin/ruff "$@"
+    elif command -v wsl.exe >/dev/null 2>&1; then
+        wsl.exe -d podman-machine-default -- bash -lc "cd /mnt/c/Users/ander/Documents/github/batuta && .venv/bin/ruff $(printf '%q ' "$@")"
+    else
+        echo "[pre-commit] ERROR: ruff not found. Install dev dependencies (pip install -e '.[dev]')." >&2
+        exit 1
+    fi
+}
+
+echo "[pre-commit] Running ruff check on ${#STAGED_PY[@]} Python file(s)..."
+run_ruff check "${STAGED_PY[@]}"
+
+echo "[pre-commit] Running ruff format --check on ${#STAGED_PY[@]} Python file(s)..."
+run_ruff format --check "${STAGED_PY[@]}"

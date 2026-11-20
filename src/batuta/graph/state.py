@@ -1,0 +1,72 @@
+from typing import Literal, NotRequired, TypedDict
+
+from pydantic import BaseModel, Field
+
+
+class Phase1TaskInput(BaseModel):
+    ticket_id: str
+    repo_url: str
+    base_branch: str = "main"
+    title: str
+    description: str
+    target_files: list[str]
+    test_commands: list[str] = Field(default_factory=lambda: ["pytest", "-q"])
+    lint_commands: list[str] = Field(default_factory=lambda: ["ruff", "check", "."])
+    build_commands: list[str] = Field(default_factory=list)
+    integration_test_commands: list[str] = Field(default_factory=list)
+    initial_rank: int = 1
+    max_attempts: int = 3
+
+
+def _default_available_actions() -> list[Literal["APPROVE", "REVISE", "ABORT"]]:
+    return ["APPROVE", "REVISE", "ABORT"]
+
+
+class InterruptReviewPayload(BaseModel):
+    thread_id: str
+    ticket_id: str
+    trigger_reason: str
+    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+    architectural_summary: str
+    security_verdict_summary: str
+    diff_stat_summary: str
+    available_actions: list[Literal["APPROVE", "REVISE", "ABORT"]] = Field(
+        default_factory=_default_available_actions
+    )
+
+
+class HumanApprovalDecision(BaseModel):
+    thread_id: str
+    decision: Literal["APPROVE", "REVISE", "ABORT"]
+    reviewer_identity: str
+    revision_instructions: str | None = None
+
+
+class BatutaPhase1State(TypedDict):
+    task: dict
+    thread_id: str
+    sandbox_id: str | None
+    branch_name: str
+    current_rank: int
+    attempt_number: int
+    hydrated_context: dict | None
+    patch_result: dict | None
+    verification_report: dict | None
+    failure_diagnostics: list[str]
+    session_annotations: list[dict]
+    retrospective_report: dict | None
+    status: Literal[
+        "INGESTED",
+        "CONTEXT_HYDRATED",
+        "SANDBOX_READY",
+        "IMPLEMENTING",
+        "VERIFYING",
+        "PR_CREATED",
+        "ESCALATED_HITL",
+        "RETROSPECTIVE_COMPLETE",
+        "FAILED",
+    ]
+    pr_url: str | None
+    workspace_path: NotRequired[str | None]
+    escalated_from_rank: NotRequired[int | None]
+    hitl_decision: NotRequired[dict | None]

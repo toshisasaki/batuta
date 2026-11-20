@@ -1,0 +1,35 @@
+default_driver: docker
+gvisor_enabled: true
+
+drivers:
+  docker:
+    runtime: runsc
+    image: batuta-sandbox:latest
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    user: "10001:10001"
+    resources:
+      cpus: 2.0
+      memory: 4g
+      pids_limit: 256
+      timeout_seconds: 600
+
+  arapuca_vm:
+    binary: arapuca
+    backend: libkrun
+    rootfs: /var/lib/batuta/images/sandbox-rootfs.ext4
+    mount_type: virtiofs
+    vsock_auth: true
+    fail_closed: true
+    agent_proxy: http://127.0.0.1:8080
+    resources:
+      cpus: 2
+      memory_mb: 4096
+
+  arapuca_process:
+    binary: arapuca
+    isolation: OS_NATIVE
+    strip_env: ["ARAPUCA_*", "*API_KEY*"]
+    audit_logging: true
+    startup_timeout_ms: 100

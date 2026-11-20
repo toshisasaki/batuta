@@ -1,0 +1,187 @@
+import subprocess
+from typing import Any
+
+from batuta.gateway.model_registry import ModelBindingMetadata
+
+
+class DraftPRPublisher:
+    """Constructs GitHub CLI commands to push verified branches and open draft Pull Requests."""
+
+    @staticmethod
+    def build_pr_body(
+        ticket_id: str,
+        routing: ModelBindingMetadata,
+        attempt_number: int,
+        verification_report: dict[str, Any] | None = None,
+        patch_result: dict[str, Any] | None = None,
+        max_attempts: int | None = None,
+    ) -> str:
+        attempts_str = (
+            f"{attempt_number} / {max_attempts}"
+            if max_attempts is not None
+            else str(attempt_number)
+        )
+        lines = [
+            "## Batuta Automated Pull Request",
+            f"- **Ticket ID:** `{ticket_id}`",
+            f"- **Attempts:** {attempts_str}",
+            (
+                f"- **Resolved Rank:** Rank {routing.resolved_rank} "
+                f"(`{routing.resolved_provider}/{routing.resolved_model}`, "
+                f"fallback_index={routing.fallback_index}, "
+                f"escalated_from_rank={routing.escalated_from_rank})"
+            ),
+        ]
+
+        if patch_result:
+            mod_files = patch_result.get("modified_files") or []
+            test_files = patch_result.get("added_test_files") or []
+            if mod_files:
+                lines.append(f"- **Modified Files:** {', '.join(f'`{f}`' for f in mod_files)}")
+            if test_files:
+                lines.append(f"- **Test Files:** {', '.join(f'`{f}`' for f in test_files)}")
+
+        if verification_report and verification_report.get("gate_results"):
+            lines.extend(
+                [
+                    "",
+                    "### Verification Gate Results",
+                    "| Gate | Status | Exit Code |",
+                    "| :--- | :--- | :--- |",
+                ]
+            )
+            for gate in verification_report["gate_results"]:
+                status = "PASS" if gate.get("passed") else "FAIL"
+                lines.append(f"| `{gate.get('gate_name')}` | {status} | {gate.get('exit_code')} |")
+
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def build_gh_pr_command(
+        branch_name: str,
+        base_branch: str,
+        ticket_id: str,
+        title: str,
+        routing: ModelBindingMetadata,
+        attempt_number: int,
+        body_override: str | None = None,
+    ) -> list[str]:
+        body = body_override or (
+            f"## Batuta Automated Pull Request\n"
+            f"- **Ticket ID:** `{ticket_id}`\n"
+            f"- **Attempts:** {attempt_number}\n"
+            f"- **Resolved Rank:** Rank {routing.resolved_rank} "
+            f"(`{routing.resolved_provider}/{routing.resolved_model}`, fallback_index={routing.fallback_index})\n"
+        )
+        return [
+            "gh",
+            "pr",
+            "create",
+            "--draft",
+            "--head",
+            branch_name,
+            "--base",
+            base_branch,
+            "--title",
+            f"[{ticket_id}] {title}",
+            "--body",
+            body,
+        ]
+
+    def publish(
+        self,
+        workspace_path: str,
+        branch_name: str,
+        base_branch: str,
+        ticket_id: str,
+        title: str,
+        routing: ModelBindingMetadata,
+        attempt_number: int,
+        verification_report: dict[str, Any] | None = None,
+        patch_result: dict[str, Any] | None = None,
+        dry_run: bool = False,
+    ) -> str:
+        if not verification_report or not verification_report.get("overall_passed"):
+            raise PermissionError("Cannot publish PR when verification gates have not passed.")
+
+        gate_results = verification_report.get("gate_results") or []
+        gitleaks_entries = [g for g in gate_results if g.get("gate_name") == "GITLEAKS_SECRETS"]
+        gitleaks_ok = bool(gitleaks_entries) and all(
+            g.get("passed", False) for g in gitleaks_entries
+        )
+        if not gitleaks_ok:
+            raise PermissionError(
+                "Cannot publish PR when GITLEAKS_SECRETS gate failed or is missing."
+            )
+
+        if dry_run:
+            return f"https://github.com/dry-run/repo/pull/{ticket_id}"
+
+        subprocess.run(
+            ["git", "-C", workspace_path, "checkout", "-B", branch_name],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", workspace_path, "add", "-A"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        status_proc = subprocess.run(
+            ["git", "-C", workspace_path, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if status_proc.stdout.strip():
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    workspace_path,
+                    "-c",
+                    "user.name=Batuta Bot",
+                    "-c",
+                    "user.email=batuta@noreply.local",
+                    "commit",
+                    "-m",
+                    f"[{ticket_id}] {title}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+        subprocess.run(
+            ["git", "-C", workspace_path, "push", "-u", "origin", branch_name],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        body = self.build_pr_body(
+            ticket_id=ticket_id,
+            routing=routing,
+            attempt_number=attempt_number,
+            verification_report=verification_report,
+            patch_result=patch_result,
+        )
+        gh_cmd = self.build_gh_pr_command(
+            branch_name=branch_name,
+            base_branch=base_branch,
+            ticket_id=ticket_id,
+            title=title,
+            routing=routing,
+            attempt_number=attempt_number,
+            body_override=body,
+        )
+        gh_proc = subprocess.run(
+            gh_cmd,
+            cwd=workspace_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return gh_proc.stdout.strip()

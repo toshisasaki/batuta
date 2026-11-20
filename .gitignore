@@ -1,0 +1,72 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+ENV/
+env/
+
+# Packaging & build artifacts
+dist/
+build/
+*.egg-info/
+*.egg
+*.whl
+.eggs/
+
+# Secrets & sensitive credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+secrets.yaml
+secrets.yml
+secrets.json
+credentials.json
+*service-account*.json
+.pypirc
+.netrc
+
+# Temporary files, sockets, local databases & logs
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+*.log
+*.sock
+*.sqlite
+*.sqlite3
+*.db
+tmp/
+batuta-workspaces/
+batuta-proxy-*/
+
+# OS & IDE artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.iml

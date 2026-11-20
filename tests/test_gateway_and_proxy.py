@@ -1,0 +1,171 @@
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from batuta.gateway.model_registry import ModelRegistry
+from batuta.gateway.proxy import ModelGatewayProxy
+
+
+def test_litellm_provider_normalization_and_missing_key_failover(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    registry = ModelRegistry("config/models.yaml")
+
+    # Verify parameter normalization across providers
+    r1_candidates = registry.get_candidates(1)
+    p_local = registry.format_litellm_params(r1_candidates[0])
+    assert p_local["model"] == "openai/qwen2.5-coder-7b"
+    assert p_local["api_base"] == "http://localhost:11434/v1"
+
+    p_google = registry.format_litellm_params(r1_candidates[1])
+    assert p_google["model"] == "gemini/gemini-2.5-flash-lite"
+    assert p_google["api_key"] == "test-gemini-key"
+
+    # Rank 3 primary is openai/gpt-4o (missing OPENAI_API_KEY -> fails over to anthropic fallback)
+    captured_models = []
+
+    def fake_completion(**kwargs):
+        captured_models.append(kwargs["model"])
+        return SimpleNamespace(
+            id="cmpl-1",
+            model=kwargs["model"],
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    message=SimpleNamespace(role="assistant", content="ok"),
+                    finish_reason="stop",
+                )
+            ],
+            usage={"total_tokens": 10},
+        )
+
+    monkeypatch.setattr("litellm.completion", fake_completion)
+    resp, meta = registry.chat_completion(
+        requested_rank=3,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert resp["choices"][0]["message"]["content"] == "ok"
+    assert meta.resolved_provider == "anthropic"
+    assert meta.fallback_index == 1
+    assert captured_models == ["anthropic/claude-3-5-sonnet-20241022"]
+
+
+def test_agent_overrides_clamping():
+    registry = ModelRegistry("config/models.yaml")
+    assert registry.resolve_rank_for_agent(1, "security_auditor") == 3
+    assert registry.resolve_rank_for_agent(99, "implementer_coder") == 4
+    assert registry.resolve_rank_for_agent(1, "implementer_coder") == 2
+    assert registry.resolve_rank_for_agent(1, "unknown_agent") == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_proxy_bridge_uds_and_token_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    registry = ModelRegistry("config/models.yaml")
+
+    async def fake_acompletion(**kwargs):
+        return {
+            "id": "chatcmpl-proxy-1",
+            "object": "chat.completion",
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "patched"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"total_tokens": 12},
+        }
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    async with ModelGatewayProxy(registry, socket_dir=tmp_path) as proxy:
+        transport = httpx.AsyncHTTPTransport(uds=str(proxy.socket_path))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            unauth_resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert unauth_resp.status_code == 401
+
+            token = proxy.set_session_routing(
+                session_id="sb-test-1",
+                rank=2,
+                escalated_from_rank=1,
+            )
+            auth_resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "apply fix"}]},
+            )
+            assert auth_resp.status_code == 200
+            body = auth_resp.json()
+            assert body["choices"][0]["message"]["content"] == "patched"
+
+            meta = proxy.get_last_routing_metadata("sb-test-1")
+            assert meta is not None
+            assert meta.resolved_rank == 2
+            assert meta.escalated_from_rank == 1
+
+            # Verify SSE streaming response mode (used by Aider)
+            sse_resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "stream fix"}], "stream": True},
+            )
+            assert sse_resp.status_code == 200
+            assert "text/event-stream" in sse_resp.headers.get("content-type", "")
+            assert "data: [DONE]" in sse_resp.text
+
+
+@pytest.mark.asyncio
+async def test_horizontal_failover_on_http_429_and_tcp_proxy(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic")
+    registry = ModelRegistry("config/models.yaml")
+
+    class RateLimitErr(RuntimeError):
+        status_code = 429
+
+    calls = []
+
+    async def flaky_acompletion(**kwargs):
+        calls.append(kwargs["model"])
+        if kwargs["model"] == "openai/gpt-4o":
+            raise RateLimitErr("HTTP 429 rate limit exceeded")
+        return {
+            "id": "chatcmpl-fallback-429",
+            "object": "chat.completion",
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "fallback-ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"total_tokens": 5},
+        }
+
+    monkeypatch.setattr("litellm.acompletion", flaky_acompletion)
+
+    async with ModelGatewayProxy(registry, socket_dir=None, tcp_port=0) as proxy:
+        assert proxy.bound_tcp_port is not None
+        token = proxy.set_session_routing(session_id="sb-tcp", rank=3)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy.bound_tcp_port}") as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["choices"][0]["message"]["content"] == "fallback-ok"
+            meta = proxy.get_last_routing_metadata("sb-tcp")
+            assert meta is not None
+            assert meta.fallback_index == 1
+            assert meta.resolved_provider == "anthropic"
+            assert calls == ["openai/gpt-4o", "anthropic/claude-3-5-sonnet-20241022"]

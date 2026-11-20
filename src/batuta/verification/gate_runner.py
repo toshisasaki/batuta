@@ -1,0 +1,263 @@
+import re
+import shlex
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+from batuta.knowledge.schemas import CandidateInsight
+from batuta.sandbox.manager import DriverKind, SandboxManager
+
+GateName = Literal[
+    "BUILD",
+    "LINTER",
+    "GITLEAKS_SECRETS",
+    "SEMGREP_SAST",
+    "UNIT_TESTS",
+    "INTEGRATION_TESTS",
+]
+
+MANDATORY_GATE_SEQUENCE: list[GateName] = [
+    "BUILD",
+    "LINTER",
+    "GITLEAKS_SECRETS",
+    "SEMGREP_SAST",
+    "UNIT_TESTS",
+    "INTEGRATION_TESTS",
+]
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_NOISE_LINE_PATTERNS = (
+    re.compile(r"^=+ test session starts =+"),
+    re.compile(r"^platform "),
+    re.compile(r"^cachedir:"),
+    re.compile(r"^rootdir:"),
+    re.compile(r"^collected \d+ item"),
+    re.compile(r".*\s+PASSED(\s+\[\s*\d+%\])?$"),
+)
+_SIGNAL_LINE_PATTERNS = (
+    re.compile(r"\b(FAILED|ERROR|AssertionError|SyntaxError|TypeError|NameError|ImportError)\b"),
+    re.compile(r"^E\s{2,}"),
+    re.compile(r"\berror:", re.IGNORECASE),
+    re.compile(r"(Rule ID|Secret|Finding|leak)", re.IGNORECASE),
+    re.compile(r"^[^:\s]+:\d+:"),
+)
+
+
+class GateCheckResult(BaseModel):
+    gate_name: GateName
+    passed: bool
+    exit_code: int
+    concise_error_summary: str
+
+
+class VerificationReport(BaseModel):
+    model_routing: ModelBindingMetadata
+    ticket_id: str
+    attempt_number: int
+    overall_passed: bool
+    gate_results: list[GateCheckResult]
+    actionable_fix_diagnostics: list[str]
+    recommended_next_step: Literal[
+        "PROCEED_TO_SECURITY_DIFF_AUDIT",
+        "RETRY_SAME_RANK",
+        "STEP_UP_NEXT_RANK",
+        "ESCALATE_HITL",
+    ]
+    discovered_insights: list[CandidateInsight] = Field(default_factory=list)
+    invalidated_knowledge_ids: list[str] = Field(default_factory=list)
+
+
+class VerificationGateRunner:
+    """Executes deterministic verification gates in strict sequence and calculates escalation routing."""
+
+    def __init__(self, max_configured_rank: int = 4, max_attempts: int = 3) -> None:
+        self.max_configured_rank = max_configured_rank
+        self.max_attempts = max_attempts
+
+    @staticmethod
+    def extract_concise_error_summary(
+        gate_name: GateName,
+        stdout: str,
+        stderr: str,
+        max_lines: int = 25,
+        max_chars: int = 1500,
+    ) -> str:
+        combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+        if not combined:
+            return f"{gate_name} failed with no terminal output."
+
+        cleaned = _ANSI_ESCAPE_RE.sub("", combined)
+        non_noise: list[str] = []
+        signal_lines: list[str] = []
+
+        for raw_line in cleaned.splitlines():
+            line = raw_line.rstrip()
+            if not line.strip():
+                continue
+            if any(pat.match(line) for pat in _NOISE_LINE_PATTERNS):
+                continue
+            non_noise.append(line)
+            if any(pat.search(line) for pat in _SIGNAL_LINE_PATTERNS):
+                signal_lines.append(line)
+
+        chosen = signal_lines if signal_lines else non_noise[-max_lines:]
+        chosen = chosen[:max_lines]
+        summary = "\n".join(chosen).strip()
+        if len(summary) > max_chars:
+            summary = summary[: max_chars - 3] + "..."
+        return summary or f"{gate_name} failed."
+
+    @staticmethod
+    def resolve_gate_commands(
+        gate: GateName,
+        task: dict[str, Any],
+        driver: DriverKind = "docker",
+    ) -> list[list[str]]:
+        if gate == "BUILD":
+            build_cmds = task.get("build_commands") or []
+            if build_cmds:
+                return [shlex.split(c) for c in build_cmds]
+            return [["python", "-m", "compileall", "-q", "."]]
+
+        if gate == "LINTER":
+            lint_cmds = task.get("lint_commands") or []
+            if lint_cmds:
+                return [shlex.split(c) for c in lint_cmds]
+            return [["ruff", "check", "."]]
+
+        if gate == "GITLEAKS_SECRETS":
+            return [["gitleaks", "detect", "--source", ".", "--no-git", "--redact"]]
+
+        if gate == "SEMGREP_SAST":
+            rules_path = "/etc/batuta/semgrep-rules.yaml"
+            if driver == "arapuca_process" and not Path(rules_path).exists():
+                local_rules = Path("docker/semgrep-rules.yaml")
+                if local_rules.exists():
+                    rules_path = str(local_rules.resolve())
+            return [["semgrep", "scan", "--config", rules_path, "--error", "--quiet", "."]]
+
+        if gate == "UNIT_TESTS":
+            test_cmds = task.get("test_commands") or []
+            if test_cmds:
+                return [shlex.split(c) for c in test_cmds]
+            return [["pytest", "-q"]]
+
+        if gate == "INTEGRATION_TESTS":
+            integ_cmds = task.get("integration_test_commands") or []
+            return [shlex.split(c) for c in integ_cmds]
+
+        raise ValueError(f"Unsupported gate: {gate}")
+
+    def evaluate_gates(
+        self,
+        ticket_id: str,
+        attempt_number: int,
+        current_rank: int,
+        model_routing: ModelBindingMetadata,
+        executor: Callable[[GateName], GateCheckResult],
+    ) -> VerificationReport:
+        results: list[GateCheckResult] = []
+        diagnostics: list[str] = []
+        secrets_leaked = False
+
+        for gate in MANDATORY_GATE_SEQUENCE:
+            res = executor(gate)
+            results.append(res)
+            if not res.passed:
+                diagnostics.append(f"[{gate}] (exit {res.exit_code}): {res.concise_error_summary}")
+                if gate == "GITLEAKS_SECRETS":
+                    secrets_leaked = True
+
+        overall_passed = all(r.passed for r in results)
+
+        if overall_passed:
+            next_step: Literal[
+                "PROCEED_TO_SECURITY_DIFF_AUDIT",
+                "RETRY_SAME_RANK",
+                "STEP_UP_NEXT_RANK",
+                "ESCALATE_HITL",
+            ] = "PROCEED_TO_SECURITY_DIFF_AUDIT"
+        elif secrets_leaked or attempt_number >= self.max_attempts:
+            next_step = "ESCALATE_HITL"
+        elif attempt_number == 1:
+            next_step = "RETRY_SAME_RANK"
+        elif current_rank < self.max_configured_rank:
+            next_step = "STEP_UP_NEXT_RANK"
+        else:
+            next_step = "ESCALATE_HITL"
+
+        return VerificationReport(
+            model_routing=model_routing,
+            ticket_id=ticket_id,
+            attempt_number=attempt_number,
+            overall_passed=overall_passed,
+            gate_results=results,
+            actionable_fix_diagnostics=diagnostics,
+            recommended_next_step=next_step,
+        )
+
+    def run_in_sandbox(
+        self,
+        ticket_id: str,
+        attempt_number: int,
+        current_rank: int,
+        task: dict[str, Any],
+        sandbox_manager: SandboxManager,
+        session_id: str,
+        model_registry: ModelRegistry,
+    ) -> VerificationReport:
+        session = sandbox_manager._active_sessions[session_id]
+        candidates = model_registry.get_candidates(1)
+        primary_r1 = candidates[0]
+        model_routing = ModelBindingMetadata(
+            requested_rank=1,
+            resolved_rank=1,
+            max_configured_rank=model_registry.max_rank,
+            resolved_provider=primary_r1.provider,
+            resolved_model=primary_r1.model,
+            fallback_index=0,
+            escalated_from_rank=None,
+        )
+
+        def _execute_gate(gate: GateName) -> GateCheckResult:
+            commands = self.resolve_gate_commands(gate, task, driver=session.driver)
+            if not commands:
+                return GateCheckResult(
+                    gate_name=gate,
+                    passed=True,
+                    exit_code=0,
+                    concise_error_summary="",
+                )
+
+            for cmd in commands:
+                res = sandbox_manager.exec_in_sandbox(session_id, cmd)
+                if res.exit_code != 0:
+                    summary = self.extract_concise_error_summary(
+                        gate_name=gate,
+                        stdout=res.stdout,
+                        stderr=res.stderr,
+                    )
+                    return GateCheckResult(
+                        gate_name=gate,
+                        passed=False,
+                        exit_code=res.exit_code,
+                        concise_error_summary=summary,
+                    )
+
+            return GateCheckResult(
+                gate_name=gate,
+                passed=True,
+                exit_code=0,
+                concise_error_summary="",
+            )
+
+        return self.evaluate_gates(
+            ticket_id=ticket_id,
+            attempt_number=attempt_number,
+            current_rank=current_rank,
+            model_routing=model_routing,
+            executor=_execute_gate,
+        )

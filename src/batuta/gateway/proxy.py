@@ -1,0 +1,276 @@
+import asyncio
+import json
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Self
+
+from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+
+
+@dataclass
+class _SessionRouting:
+    session_id: str
+    token: str
+    rank: int
+    agent_name: str | None = "implementer_coder"
+    escalated_from_rank: int | None = None
+
+
+class ModelGatewayProxy:
+    """Local OpenAI-compatible HTTP + Unix Domain Socket proxy bridge for isolated sandboxes."""
+
+    def __init__(
+        self,
+        model_registry: ModelRegistry,
+        socket_dir: str | Path | None = None,
+        tcp_host: str = "127.0.0.1",
+        tcp_port: int | None = None,
+    ) -> None:
+        self.model_registry = model_registry
+        self.socket_dir = Path(socket_dir) if socket_dir else None
+        self.socket_path: Path | None = (
+            self.socket_dir / "gateway.sock" if self.socket_dir else None
+        )
+        self.tcp_host = tcp_host
+        self.tcp_port = tcp_port
+
+        self._sessions_by_token: dict[str, _SessionRouting] = {}
+        self._sessions_by_id: dict[str, _SessionRouting] = {}
+        self._last_metadata: dict[str, ModelBindingMetadata] = {}
+        self._unix_server: asyncio.AbstractServer | None = None
+        self._tcp_server: asyncio.AbstractServer | None = None
+        self.bound_tcp_port: int | None = None
+
+    def set_session_routing(
+        self,
+        session_id: str,
+        rank: int,
+        escalated_from_rank: int | None = None,
+        agent_name: str | None = "implementer_coder",
+        token: str | None = None,
+    ) -> str:
+        existing = self._sessions_by_id.get(session_id)
+        active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
+        routing = _SessionRouting(
+            session_id=session_id,
+            token=active_token,
+            rank=rank,
+            agent_name=agent_name,
+            escalated_from_rank=escalated_from_rank,
+        )
+        self._sessions_by_id[session_id] = routing
+        self._sessions_by_token[active_token] = routing
+        self._last_metadata.pop(session_id, None)
+        return active_token
+
+    def clear_session(self, session_id: str) -> None:
+        routing = self._sessions_by_id.pop(session_id, None)
+        if routing:
+            self._sessions_by_token.pop(routing.token, None)
+        self._last_metadata.pop(session_id, None)
+
+    def get_last_routing_metadata(self, session_id: str) -> ModelBindingMetadata | None:
+        return self._last_metadata.get(session_id)
+
+    async def start(self) -> None:
+        effective_tcp_port = self.tcp_port
+        if (
+            self.socket_dir is not None
+            and self.socket_path is not None
+            and hasattr(asyncio, "start_unix_server")
+        ):
+            self.socket_dir.mkdir(parents=True, exist_ok=True)
+            if self.socket_path.exists():
+                self.socket_path.unlink()
+            self._unix_server = await asyncio.start_unix_server(
+                self._handle_client, path=str(self.socket_path)
+            )
+            os.chmod(self.socket_path, 0o666)
+        elif self.socket_dir is not None and effective_tcp_port is None:
+            # Windows asyncio lacks start_unix_server; bind an ephemeral loopback TCP port.
+            effective_tcp_port = 0
+
+        if effective_tcp_port is not None:
+            self._tcp_server = await asyncio.start_server(
+                self._handle_client, host=self.tcp_host, port=effective_tcp_port
+            )
+            sockets = list(self._tcp_server.sockets or ())
+            if sockets:
+                self.bound_tcp_port = int(sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._unix_server is not None:
+            self._unix_server.close()
+            await self._unix_server.wait_closed()
+            self._unix_server = None
+        if self._tcp_server is not None:
+            self._tcp_server.close()
+            await self._tcp_server.wait_closed()
+            self._tcp_server = None
+            self.bound_tcp_port = None
+        if self.socket_path is not None and self.socket_path.exists():
+            self.socket_path.unlink()
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        tb: object,
+    ) -> None:
+        await self.stop()
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request_line = await reader.readline()
+            if not request_line:
+                return
+            parts = request_line.decode("latin-1").strip().split(" ")
+            if len(parts) < 2:
+                await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
+                return
+            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
+
+            headers: dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                decoded = line.decode("latin-1").strip()
+                if ":" in decoded:
+                    k, v = decoded.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            content_length = int(headers.get("content-length", "0") or "0")
+            body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
+
+            auth_header = headers.get("authorization", "")
+            token = ""
+            if auth_header.lower().startswith("bearer "):
+                token = auth_header[7:].strip()
+
+            routing = self._sessions_by_token.get(token)
+            if routing is None:
+                await self._send_json(writer, 401, {"error": "Unauthorized sandbox proxy token"})
+                return
+
+            if method == "GET" and path == "/v1/models":
+                models = [
+                    {
+                        "id": ep.model,
+                        "object": "model",
+                        "owned_by": ep.provider,
+                    }
+                    for tier in self.model_registry.config.tiers
+                    for ep in [tier.primary, *tier.fallbacks]
+                ]
+                await self._send_json(writer, 200, {"object": "list", "data": models})
+                return
+
+            if method == "POST" and path == "/v1/chat/completions":
+                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                messages = payload.get("messages", [])
+                temperature = float(payload.get("temperature", 0.0))
+                response_format = payload.get("response_format")
+                stream = bool(payload.get("stream", False))
+
+                try:
+                    response_json, metadata = await self.model_registry.achat_completion(
+                        requested_rank=routing.rank,
+                        messages=messages,
+                        agent_name=routing.agent_name,
+                        escalated_from_rank=routing.escalated_from_rank,
+                        temperature=temperature,
+                        response_format=response_format,
+                    )
+                    self._last_metadata[routing.session_id] = metadata
+                    if stream:
+                        await self._send_sse_completion(writer, response_json)
+                    else:
+                        await self._send_json(writer, 200, response_json)
+                except Exception as exc:
+                    await self._send_json(writer, 502, {"error": str(exc)})
+                return
+
+            await self._send_json(writer, 404, {"error": f"Unknown route: {method} {path}"})
+        except Exception as exc:
+            try:
+                await self._send_json(writer, 500, {"error": str(exc)})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _send_sse_completion(
+        writer: asyncio.StreamWriter, response_json: dict[str, Any]
+    ) -> None:
+        choices = response_json.get("choices") or []
+        first = choices[0] if choices else {}
+        message = first.get("message") or {}
+        content = message.get("content", "")
+        chunk = {
+            "id": response_json.get("id", "chatcmpl-batuta"),
+            "object": "chat.completion.chunk",
+            "model": response_json.get("model", ""),
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": content},
+                    "finish_reason": first.get("finish_reason", "stop"),
+                }
+            ],
+        }
+        sse_body = (f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n").encode()
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            f"Content-Length: {len(sse_body)}\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head + sse_body)
+        await writer.drain()
+
+    @staticmethod
+    async def _send_json(
+        writer: asyncio.StreamWriter, status_code: int, body: dict[str, Any]
+    ) -> None:
+        reasons: dict[int, str] = {
+            200: "OK",
+            400: "Bad Request",
+            401: "Unauthorized",
+            404: "Not Found",
+            500: "Internal Server Error",
+            502: "Bad Gateway",
+        }
+        reason = reasons.get(status_code, "Unknown")
+        encoded = json.dumps(body).encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status_code} {reason}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(encoded)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head + encoded)
+        await writer.drain()
+
+
+def parse_proxy_url(
+    socket_path: Path | None = None, tcp_port: int | None = None
+) -> tuple[str, str]:
+    """Returns (inside_container_url, host_tcp_url) for proxy configuration."""
+    container_url = "http://127.0.0.1:18080/v1"
+    host_url = f"http://127.0.0.1:{tcp_port}/v1" if tcp_port else container_url
+    return container_url, host_url

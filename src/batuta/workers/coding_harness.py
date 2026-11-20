@@ -1,0 +1,257 @@
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+from batuta.gateway.proxy import ModelGatewayProxy, parse_proxy_url
+from batuta.knowledge.schemas import CandidateInsight
+from batuta.sandbox.manager import SandboxManager
+
+
+class PatchExecutionResult(BaseModel):
+    model_routing: ModelBindingMetadata
+    ticket_id: str
+    current_rank: int = Field(ge=1)
+    attempt_number: int = Field(ge=1, le=3)
+    modified_files: list[str]
+    added_test_files: list[str]
+    spec_adherence_checklist: list[str]
+    unresolved_blockers: list[str] = Field(default_factory=list)
+    ready_for_verification: bool = True
+    discovered_insights: list[CandidateInsight] = Field(default_factory=list)
+    invalidated_knowledge_ids: list[str] = Field(default_factory=list)
+
+
+class HeadlessCodingHarness:
+    """Wraps headless CLI coding workers (e.g., Aider / OpenHands) inside the isolated sandbox."""
+
+    def build_implementer_prompt(
+        self,
+        title: str,
+        description: str,
+        target_files: list[str],
+        hydrated_context: dict[str, Any] | None = None,
+        failure_diagnostics: list[str] | None = None,
+    ) -> str:
+        sections: list[str] = [
+            f"# Task: {title}",
+            description.strip(),
+            f"## Scope Constraint\nModify ONLY these target files (plus corresponding unit test files under `tests/`): {', '.join(target_files)}",
+        ]
+
+        if hydrated_context:
+            active = hydrated_context.get("active") or []
+            suspect = hydrated_context.get("suspect") or []
+            quirks = (hydrated_context.get("quirks_markdown") or "").strip()
+
+            if active:
+                active_lines = "\n".join(
+                    f"- [ACTIVE] [{e.get('entry_id')}] ({e.get('category')}): {e.get('content')}"
+                    for e in active
+                )
+                sections.append(f"## Active Codebase Invariants & Lessons\n{active_lines}")
+
+            if suspect:
+                suspect_lines = "\n".join(
+                    f"- [SUSPECT - RE-VERIFY AGAINST CODE] [{e.get('entry_id')}]: {e.get('content')}"
+                    for e in suspect
+                )
+                sections.append(f"## Suspect Knowledge Entries\n{suspect_lines}")
+
+            if quirks:
+                sections.append(f"## Repository Quirks & Gotchas\n{quirks}")
+
+        if failure_diagnostics:
+            diag_lines = "\n".join(f"- {d}" for d in failure_diagnostics)
+            sections.append(
+                "## Previous Verification Failures (Fix Root Causes Without Weakening Tests)\n"
+                f"{diag_lines}"
+            )
+
+        return "\n\n".join(sections)
+
+    def build_aider_command(
+        self,
+        target_files: list[str],
+        prompt: str,
+        failure_diagnostics: list[str] | None = None,
+        model_name: str | None = None,
+    ) -> list[str]:
+        full_message = prompt
+        if failure_diagnostics:
+            joined_diag = "\n".join(failure_diagnostics)
+            full_message = f"{prompt}\n\nFix the following verification errors:\n{joined_diag}"
+
+        cmd = [
+            "aider",
+            "--yes-always",
+            "--no-auto-commits",
+            "--map-tokens",
+            "2048",
+        ]
+        if model_name:
+            cmd.extend(["--model", f"openai/{model_name}"])
+        cmd.extend(["--message", full_message, *target_files])
+        return cmd
+
+    @staticmethod
+    def validate_diff_scope(
+        modified_files: list[str], allowed_target_files: list[str]
+    ) -> list[str]:
+        """Returns any unauthorized modified files outside target_files (excluding test files)."""
+        allowed = set(allowed_target_files)
+        unauthorized = []
+        for path in modified_files:
+            if path in allowed or path.startswith("tests/") or "test_" in path:
+                continue
+            unauthorized.append(path)
+        return unauthorized
+
+    @staticmethod
+    def _collect_git_changes(workspace_path: str) -> tuple[list[str], list[str]]:
+        """Returns (tracked_changed_paths, untracked_paths) relative to workspace_path."""
+        ws = Path(workspace_path)
+        if not (ws / ".git").exists():
+            return [], []
+
+        proc = subprocess.run(
+            ["git", "-C", str(ws), "status", "--porcelain", "-uall"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return [], []
+
+        tracked: list[str] = []
+        untracked: list[str] = []
+        for line in proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            status = line[:2]
+            rel_path = line[3:].strip().strip('"').replace("\\", "/")
+            if " -> " in rel_path:
+                rel_path = rel_path.split(" -> ", 1)[1].strip().strip('"').replace("\\", "/")
+            if status == "??":
+                untracked.append(rel_path)
+            else:
+                tracked.append(rel_path)
+        return tracked, untracked
+
+    def execute_patch(
+        self,
+        ticket_id: str,
+        title: str,
+        description: str,
+        target_files: list[str],
+        current_rank: int,
+        attempt_number: int,
+        sandbox_manager: SandboxManager,
+        session_id: str,
+        model_registry: ModelRegistry,
+        proxy: ModelGatewayProxy | None = None,
+        hydrated_context: dict[str, Any] | None = None,
+        failure_diagnostics: list[str] | None = None,
+        escalated_from_rank: int | None = None,
+    ) -> PatchExecutionResult:
+        session = sandbox_manager._active_sessions[session_id]
+        candidates = model_registry.get_candidates(current_rank)
+        primary_model = candidates[0]
+
+        extra_env: dict[str, str] = {}
+        if proxy is not None:
+            token = proxy.set_session_routing(
+                session_id=session_id,
+                rank=current_rank,
+                escalated_from_rank=escalated_from_rank,
+                agent_name="implementer_coder",
+                token=session.proxy_token,
+            )
+            session.proxy_token = token
+            container_url, host_url = parse_proxy_url(
+                socket_path=proxy.socket_path, tcp_port=proxy.bound_tcp_port
+            )
+            use_host_url = (
+                session.driver == "arapuca_process"
+                or proxy.socket_path is None
+                or not proxy.socket_path.exists()
+            )
+            proxy_url = host_url if use_host_url else container_url
+            extra_env["OPENAI_API_BASE"] = proxy_url
+            extra_env["OPENAI_API_KEY"] = token
+
+        prompt = self.build_implementer_prompt(
+            title=title,
+            description=description,
+            target_files=target_files,
+            hydrated_context=hydrated_context,
+            failure_diagnostics=failure_diagnostics,
+        )
+        # failure_diagnostics already included in build_implementer_prompt
+        cmd = self.build_aider_command(
+            target_files=target_files,
+            prompt=prompt,
+            failure_diagnostics=None,
+            model_name=primary_model.model,
+        )
+        cmd_result = sandbox_manager.exec_in_sandbox(session_id, cmd, env=extra_env or None)
+
+        checklist: list[str] = []
+        tracked, untracked = self._collect_git_changes(session.workspace_path)
+        all_changed = list(dict.fromkeys([*tracked, *untracked]))
+        unauthorized = self.validate_diff_scope(all_changed, target_files)
+
+        tracked_set = set(tracked)
+        untracked_set = set(untracked)
+        for bad_path in unauthorized:
+            if bad_path in tracked_set:
+                subprocess.run(
+                    ["git", "-C", session.workspace_path, "checkout", "--", bad_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            elif bad_path in untracked_set:
+                target = Path(session.workspace_path) / bad_path
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink(missing_ok=True)
+            checklist.append(f"Reverted unauthorized edit outside target_files: {bad_path}")
+
+        authorized_changes = [p for p in all_changed if p not in set(unauthorized)]
+        added_test_files = [p for p in authorized_changes if p.startswith("tests/") or "test_" in p]
+        modified_files = [p for p in authorized_changes if p not in set(added_test_files)]
+
+        routing = proxy.get_last_routing_metadata(session_id) if proxy is not None else None
+        if routing is None:
+            routing = ModelBindingMetadata(
+                requested_rank=current_rank,
+                resolved_rank=max(1, min(current_rank, model_registry.max_rank)),
+                max_configured_rank=model_registry.max_rank,
+                resolved_provider=primary_model.provider,
+                resolved_model=primary_model.model,
+                fallback_index=0,
+                escalated_from_rank=escalated_from_rank,
+            )
+
+        unresolved_blockers: list[str] = []
+        if cmd_result.exit_code != 0:
+            unresolved_blockers.append(
+                f"Coding worker exited with code {cmd_result.exit_code}: {cmd_result.stderr.strip()[:400]}"
+            )
+
+        return PatchExecutionResult(
+            model_routing=routing,
+            ticket_id=ticket_id,
+            current_rank=current_rank,
+            attempt_number=attempt_number,
+            modified_files=modified_files,
+            added_test_files=added_test_files,
+            spec_adherence_checklist=checklist,
+            unresolved_blockers=unresolved_blockers,
+            ready_for_verification=(cmd_result.exit_code == 0),
+        )

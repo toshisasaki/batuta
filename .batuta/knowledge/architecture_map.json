@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "entry_id": "INV-001",
+      "category": "INVARIANT",
+      "target_files": ["src/batuta/gateway/model_registry.py"],
+      "git_blob_sha": "sha-initial-gateway",
+      "content": "Agents must never hardcode vendor SDKs; all calls resolve via relative capability ranks (1..N).",
+      "state": "ACTIVE",
+      "verification_count": 1,
+      "failure_count": 0,
+      "created_at_commit": "initial",
+      "last_validated_commit": "initial"
+    }
+  ]
+}
