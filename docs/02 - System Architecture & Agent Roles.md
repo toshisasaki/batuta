@@ -1,4 +1,4 @@
-# **04 \- Batuta: Phased Implementation Plan**
+# **02 \- Batuta: System Architecture & Agent Roles**
 
 # **1\. Hybrid Orchestration Architecture**
 
@@ -51,42 +51,17 @@ Additionally, the routing pipeline incorporates aggressive token optimization te
   * **MCP Tools:** Provides action APIs including `list_pending_approvals()`, `get_interrupt_context(thread_id)`, `submit_human_decision(thread_id, action: Literal["APPROVE", "REVISE", "ABORT"], feedback: str)` (which invokes LangGraph `update_state` and resumes execution via `astream`), `inject_priority_feature(title, spec, priority)`, and `pause_or_preempt_worker(thread_id)`.  
 * **Mobile-First Web Approval Dashboard & Security:** A lightweight Progressive Web App (PWA) / mobile-responsive dashboard backed by the MCP server / REST bridge features Web Push / webhook notifications on interrupt events, biometric/WebAuthn or OAuth2 authentication, mobile-optimized diff and spec summary cards, and one-tap Approve / Request Revision / Abort actions.
 
-# **Phase 1: Foundation & Core Control Plane (Weeks 1–2)**
+# **7\. Living Codebase Memory & Phased Knowledge Lifecycle Architecture**
 
-## **Key Activities**
+## **Hybrid Storage Architecture**
 
-* **Core State Machine Setup:** Implement the outer control plane state machine using LangGraph to manage task lifecycles.  
-* **Foundational Knowledge Store & In-Run Annotations:** Initialize the `.batuta/knowledge/` directory structure (`architecture_map.json`, `quirks_and_gotchas.md`, `failure_lessons.json`, `quarantine.json`), Pre-Flight `ContextHydrator` node (with `git_blob_sha` staleness checks), and `discovered_insights` annotation hooks across Phase 1 execution and verification nodes.
+The memory system combines version-controlled in-repository artifacts under `.batuta/knowledge/` (`architecture_map.json`, `quirks_and_gotchas.md`, `failure_lessons.json`, and `quarantine.json`) with structural symbol hashing (Python AST + TypeScript/JavaScript/Rust/Go) and semantic cross-module retrieval keyed by file path, AST symbol hash, and `git_blob_sha`.
 
-## **Key Deliverables**
+## **4-State Phased Knowledge Deprecation Lifecycle**
 
-* **LangGraph Control Loop:** Durable state persistence, priority preemption, and basic workflow execution.  
-* **Knowledge Baseline:** `.batuta/knowledge/` schema and baseline `ContextHydrator` / annotation state hooks.
-
-# **Phase 2: Deliberation Plane & Consensus Gate (Weeks 3–4)**
-
-## **Key Activities**
-
-* **Multi-Agent Group Chat Setup:** Integrate AutoGen / AG2 for conversational group chat during debate states.  
-* **Deliberation Context Hydration & Debate Annotations:** Wire the `ContextHydrator` into the Deliberation Plane so the Lead Architect, QA Strategist, and Security Auditor receive hydrated module invariants and historical failure lessons upfront, and emit `discovered_insights` or flag outdated `SUSPECT` knowledge entries during debate and diff review.
-
-# **Phase 3: Retrospective Layer & Verification (Weeks 5–6)**
-
-## **Key Activities**
-
-* **Automated Verification Gate:** Implement sandbox verification, retry policies, and step-up rank escalations.  
-* **Retrospective & Knowledge Curator Agent & Phased Deprecation:** Implement the post-run and post-merge `Retrospective & Knowledge Curator Agent` node to automatically update `architecture_map.json` upon PR merge, distill failed attempt root causes into `failure_lessons.json`, and enforce the 4-state phased deprecation lifecycle (`ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED`).
-
-## **Key Deliverables**
-
-* **Curator Agent & Pipeline:** Automated `Retrospective & Knowledge Curator Agent` and phased knowledge garbage-collection pipeline.
-
-## **Exit Criteria**
-
-* Verify that merged PRs and failed verification attempts automatically update `.batuta/knowledge/` and transition stale rules to `SUSPECT` / `QUARANTINED`.
-
-# **Phase 4: External Control Plane & Dashboard (Weeks 7–8)**
-
-## **Key Activities**
-
-* **MCP Server & Control Dashboard:** Expose `.batuta/knowledge/` status and `QUARANTINED` / `SUSPECT` review actions via the MCP Control Server and telemetry dashboard to track token savings from avoided re-investigation.
+| State | Trigger / Condition | System Behavior | Transition Action |
+| :---- | :---- | :---- | :---- |
+| **ACTIVE** | Verified insight or mapping matching current HEAD and AST hashes. | Injected into pre-flight context for relevant target modules. | Transitions to SUSPECT if unreferenced across 5 consecutive runs touching the file or AST hash changes. |
+| **SUSPECT** | Marked Apparently Useless or modified file hash detected. | Injected into context with re-validation flag for explicit agent verification. | Re-promoted to ACTIVE if validated; moves to QUARANTINED if invalidated by agent/run. |
+| **QUARANTINED** | Deprecated or explicitly invalidated insight. | Excluded from prompt injection; moved to quarantine.json for audit history. | Automatically purged and transitions to PRUNED after 30 days in quarantine. |
+| **PRUNED** | 30-day quarantine expiration complete. | Permanently removed from version-controlled knowledge base. | Final archived state. |

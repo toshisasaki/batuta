@@ -32,7 +32,7 @@ flowchart TB
 
     subgraph Control["Control & Governance Plane (Host)"]
         CLI["batuta CLI"]
-        LG["LangGraph State Machine<br/>(Phase 1–4 Workflows + Checkpointer)"]
+        LG["LangGraph State Machine<br/>(Unified Workflow Graph + Checkpointer)"]
         CB["Circuit Breakers & Policy Engine<br/>(governance.yaml + SHA-256 Audit Log)"]
         SCHED["Dual-Track Scheduler & Preemption<br/>(BacklogStore SQLite + GitHub Sync)"]
     end
@@ -85,7 +85,7 @@ flowchart TB
 
 ### Core Planes Explained
 
-- **Control & Governance Plane (`src/batuta/graph/`, `src/batuta/governance/`, `src/batuta/backlog/`, `src/batuta/storage/`):** Orchestrates durable execution via a single composable LangGraph state machine (`_build_configured_graph` supporting Phases 1–4) backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`) or multi-host PostgreSQL (`AsyncPostgresSaver` + `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore`, `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog`). Enforces ticket/daily budgets via `TicketCircuitBreaker`, evaluates pre-flight and post-patch policies via `GovernancePolicyEngine`, authenticates reviewers via HMAC-SHA256 signed `btk.*` tokens (`ReviewerTokenManager`), and records SHA-256 human decision attestations.
+- **Control & Governance Plane (`src/batuta/graph/`, `src/batuta/governance/`, `src/batuta/backlog/`, `src/batuta/storage/`):** Orchestrates durable execution via the unified LangGraph state machine (`build_workflow_graph` with `WorkflowOptions`) backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`) or multi-host PostgreSQL (`AsyncPostgresSaver` + `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore`, `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog`). Enforces ticket/daily budgets via `TicketCircuitBreaker`, evaluates pre-flight and post-patch policies via `GovernancePolicyEngine`, enforces role-based access control (`operator` / `reviewer` / `admin`) on HMAC-SHA256 signed `btk.*` tokens (`ReviewerTokenManager`), and records SHA-256 human decision attestations.
 - **Deliberation & Gateway Plane (`src/batuta/deliberation/`, `src/batuta/gateway/`, `src/batuta/scanner/`, `src/batuta/triage/`):** Routes all LLM calls through `ModelRegistry` (ranks `1..N`) with dynamic `litellm.model_cost` pricing and metered SSE streaming (`achat_completion_stream`). Runs bounded multi-agent design debates and post-implementation diff reviews. Exposes `ModelGatewayProxy` so sandboxed workers stream completions via a session-scoped bearer token (with ticket-level telemetry attribution) without ever seeing raw provider API keys.
 - **Ephemeral Execution Sandbox (`src/batuta/sandbox/`, `src/batuta/workers/`, `src/batuta/verification/`, `src/batuta/vcs/`):** Provisions isolated workspaces via pluggable drivers (`docker` with `runsc`/gVisor fallback and persistent detached container reuse `reuse_container: true`, `arapuca_vm`, or `arapuca_process`) and multi-toolchain container profiles (`python`, `node`, `rust`, `go`, `polyglot`). Runs headless `aider` constrained to planned target files, validates the git diff against `ImplementationSpec`, auto-detects polyglot toolchains (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`) across all 6 offline verification gates, and publishes PRs/MRs via native **GitHub**, **GitLab**, or **Forgejo** REST APIs (with `gh` CLI fallback).
 - **Living Codebase Memory (`src/batuta/knowledge/`):** Stores `architecture_map.json`, `failure_lessons.json`, `quarantine.json`, and `quirks_and_gotchas.md` with Git blob SHA + polyglot symbol hashing (Python AST + `.ts/.js/.rs/.go`) and Top-K cross-module semantic lesson retrieval (`retrieve_semantic_entries`).
@@ -114,7 +114,7 @@ flowchart TB
 
 ## 4. Execution Flow Diagrams
 
-### 4.1 Phase 4 Governed Workflow (`build_phase4_graph`)
+### 4.1 Governed Workflow (`build_workflow_graph`)
 
 ```mermaid
 flowchart TD

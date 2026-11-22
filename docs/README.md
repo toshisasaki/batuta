@@ -1,6 +1,6 @@
 # Batuta Documentation
 
-Welcome to the complete documentation for **Batuta (`v1.2.0`)** — the Autonomous Multi-Agent Software Engineering Platform.
+Welcome to the complete documentation for **Batuta (`v2.0.0`)** — the Autonomous Multi-Agent Software Engineering Platform.
 
 ## Documentation Map
 
@@ -10,7 +10,7 @@ Welcome to the complete documentation for **Batuta (`v1.2.0`)** — the Autonomo
 | [**Architecture, Execution Flow & Threat Model**](architecture.md) | Architects, security & platform engineers | Vision & goals, 6-plane architecture, technology stack, Mermaid execution/sequence/dataflow diagrams, and STRIDE threat model |
 | [**Complete User Guide**](user-guide.md) | Developers & operators | Step-by-step installation, sandbox image build, provider setup, running/resuming tasks, autonomous scanning, MCP & Mobile PWA setup, and troubleshooting |
 | [**Configuration Reference**](configuration.md) | Platform & DevOps engineers | Exhaustive schema tables for `models.yaml`, `sandbox.yaml`, `governance.yaml`, `benchmarks.yaml`, task JSON, env vars, SQLite/Postgres storage, and HTTP/MCP endpoints |
-| [**Current Limitations**](limitations.md) | Decision makers & adopters | Candid list of `v1.2.0` constraints (TLS proxy, Python-focused AST scanner/SAST rules, Windows/WSL2 notes) and practical workarounds |
+| [**Current Limitations**](limitations.md) | Decision makers & adopters | Candid list of `v2.0.0` constraints (TLS proxy, Python-focused AST scanner/SAST rules, Windows/WSL2 notes) and practical workarounds |
 | [**CLI Manpage (`batuta(1)`)**](man/batuta.1) | Terminal & CLI power users | Standard UNIX manual page for the `batuta` binary (`man docs/man/batuta.1`) |
 
 ## Viewing the Manpage Locally

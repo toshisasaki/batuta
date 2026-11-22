@@ -1,13 +1,13 @@
-# Current Limitations & Known Constraints (`v1.2.0`)
+# Current Limitations & Known Constraints (`v2.0.0`)
 
-Batuta `v1.2.0` resolves the major day-1 usability and scaling gaps from `v1.0.0` (adding zero-setup cross-process SQLite checkpointing, multi-host PostgreSQL `FOR UPDATE SKIP LOCKED` backends, continuous workers, signed reviewer tokens, native GitHub/GitLab/Forgejo REST publishing, polyglot toolchains/symbol hashing, live SSE streaming, and `batuta init/doctor/fix/status`).
+Batuta `v2.0.0` delivers a unified, de-phased architecture with zero-setup cross-process SQLite checkpointing, multi-host PostgreSQL `FOR UPDATE SKIP LOCKED` backends, continuous workers, RBAC-enforced HMAC-SHA256 signed reviewer tokens, native GitHub/GitLab/Forgejo REST publishing, polyglot toolchains & symbol hashing, live SSE streaming, bundled sandbox Dockerfile builds, and `batuta init/doctor/fix/status`.
 
-Before adopting Batuta in production, teams should still be aware of the following remaining `v1.2.0` constraints:
+Before adopting Batuta in production, teams should still be aware of the following remaining `v2.0.0` constraints:
 
 ---
 
 ## 1. Static Analysis & Scanner Language Scope
-- **Built-In Offline AST Scanner Is Python-Focused:** While `v1.2.0` supports auto-detected polyglot build/lint/test toolchains (`Cargo.toml`, `go.mod`, `package.json`/`tsconfig.json`, `pyproject.toml`), polyglot symbol hashing (`.ts/.tsx/.js/.jsx/.rs/.go`), and multi-toolchain container profiles (`batuta sandbox build --profile polyglot`), the built-in offline `batuta scan` AST rules (`AST-SEC-*`, `AST-BUG-*`, `AST-PERF-*`, `AST-DEBT-*`) and bundled `semgrep-rules.yaml` (10 OWASP/CWE rules) currently target **Python** source files. Teams scanning non-Python repos should add language-specific Semgrep rules to `docker/semgrep-rules.yaml` and rebuild their sandbox image.
+- **Built-In Offline AST Scanner Is Python-Focused:** While `v2.0.0` supports auto-detected polyglot build/lint/test toolchains (`Cargo.toml`, `go.mod`, `package.json`/`tsconfig.json`, `pyproject.toml`), polyglot symbol hashing (`.ts/.tsx/.js/.jsx/.rs/.go`), and multi-toolchain container profiles (`batuta sandbox build --profile polyglot`), the built-in offline `batuta scan` AST rules (`AST-SEC-*`, `AST-BUG-*`, `AST-PERF-*`, `AST-DEBT-*`) and bundled `semgrep-rules.yaml` (10 OWASP/CWE rules) currently target **Python** source files. Teams scanning non-Python repos should add language-specific Semgrep rules to `docker/semgrep-rules.yaml` and rebuild their sandbox image.
 
 ## 2. Sandbox & Platform Constraints
 - **Windows Native Sandbox Limitations:**

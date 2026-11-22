@@ -182,7 +182,7 @@ Used by `batuta benchmark` to evaluate cost vs. resolution rate across routing p
 
 ---
 
-## 5. Task Input JSON Schema (`Phase1TaskInput`)
+## 5. Task Input JSON Schema (`TaskInput`)
 
 Passed to `batuta run --task-file <path>`:
 

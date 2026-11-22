@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Batuta v1.2.0 — Autonomous Multi-Agent Software Engineering Platform</title>
+  <title>Batuta v2.0.0 — Autonomous Multi-Agent Software Engineering Platform</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -274,7 +274,7 @@
     <div class="nav-wrap">
       <div class="brand">
         <span>Batuta</span>
-        <span class="badge">v1.2.0 Quick Guide</span>
+        <span class="badge">v2.0.0 Quick Guide</span>
       </div>
       <nav>
         <a href="#how-it-works">How It Works</a>
@@ -393,7 +393,7 @@ batuta sandbox build --profile polyglot</code></pre>
     <!-- Quick Start -->
     <section id="quickstart">
       <h2>2. Run Your First Workflow</h2>
-      <p class="section-lead">Test the entire Phase 4 governed pipeline offline in seconds using <code>--dry-run</code>, then launch the Mobile PWA &amp; MCP server.</p>
+      <p class="section-lead">Test the entire governed pipeline offline in seconds using <code>--dry-run</code>, then launch the Mobile PWA &amp; MCP server.</p>
 
       <div class="grid-2">
         <div class="card">
@@ -482,11 +482,11 @@ batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</
         </thead>
         <tbody>
           <tr><td><code>batuta init</code> / <code>batuta doctor</code></td><td>Scaffold <code>.batuta/</code> configs &amp; memory, and verify Git, LLM keys, Docker, VCS, and storage</td></tr>
-          <tr><td><code>batuta fix "&lt;prompt&gt;"</code></td><td>Run an ad-hoc Phase 4 fix without a task JSON (auto-discovers target files &amp; toolchain)</td></tr>
+          <tr><td><code>batuta fix "&lt;prompt&gt;"</code></td><td>Run an ad-hoc governed fix without a task JSON (auto-discovers target files &amp; toolchain)</td></tr>
           <tr><td><code>batuta status</code></td><td>Inspect pending HITL interrupts (with copy-paste resume commands), queue, budget &amp; memory</td></tr>
           <tr><td><code>batuta run --task-file &lt;json&gt;</code></td><td>Execute a task through the LangGraph workflow (persisted in <code>.batuta/checkpoints.db</code>)</td></tr>
           <tr><td><code>batuta resume --thread-id &lt;id&gt; --decision ...</code></td><td>Submit <code>APPROVE</code>, <code>REVISE</code>, or <code>ABORT</code> to a paused HITL thread (records SHA-256 attestation)</td></tr>
-          <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets continuously or single-shot through the Phase 4 governed workflow</td></tr>
+          <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets continuously or single-shot through the governed workflow</td></tr>
           <tr><td><code>batuta serve --port 8765 --with-worker</code></td><td>Start authenticated HTTP/SSE MCP Server, live Mobile PWA, webhooks &amp; embedded worker</td></tr>
           <tr><td><code>batuta token issue --reviewer &lt;id&gt;</code></td><td>Issue an HMAC-SHA256 signed per-reviewer <code>btk.*</code> token preventing identity spoofing</td></tr>
           <tr><td><code>batuta sandbox build --profile polyglot</code></td><td>Build hardened offline container images (<code>python</code>, <code>node</code>, <code>rust</code>, <code>go</code>, <code>polyglot</code>)</td></tr>
@@ -520,7 +520,7 @@ batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</
   </main>
 
   <footer>
-    Batuta v1.2.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
+    Batuta v2.0.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
     View CLI manual via <code>man docs/man/batuta.1</code>
   </footer>
 

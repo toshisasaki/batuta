@@ -1,4 +1,4 @@
-.TH BATUTA 1 "2026-11-23" "Batuta 1.2.0" "User Commands"
+.TH BATUTA 1 "2026-11-23" "Batuta 2.0.0" "User Commands"
 .SH NAME
 batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .SH SYNOPSIS
@@ -61,7 +61,7 @@ and
 .BR "\-\-format {text,json}" .
 .TP
 .B fix
-Run an ad-hoc governed Phase 4 fix from a natural-language prompt without
+Run an ad-hoc governed fix from a natural-language prompt without
 writing a task JSON file, auto-discovering relevant target files.
 .RS
 .TP
@@ -76,7 +76,7 @@ Also accepts
 .BR \-\-title ,
 .BR \-\-ticket\-id ,
 .BR \-\-base\-branch ,
-.BR \-\-phase ,
+.BR \-\-fast\-path ,
 .BR \-\-models\-config ,
 .BR \-\-sandbox\-config ,
 .BR \-\-governance\-config ,
@@ -92,10 +92,10 @@ and
 .RE
 .TP
 .B run
-Execute a task JSON file through the LangGraph workflow (default: Phase 4).
+Execute a task JSON file through the governed LangGraph workflow.
 Accepts
 .BR "\-\-task\-file PATH" ,
-.BR "\-\-phase {1,2,3,4}" ,
+.BR \-\-fast\-path ,
 .BR \-\-models\-config ,
 .BR \-\-sandbox\-config ,
 .BR \-\-governance\-config ,
@@ -135,11 +135,11 @@ Inject a high-priority Track A feature request (priority 80\(en100) into the
 dual-track backlog, signaling lossless preemption of active Track B work.
 .TP
 .B worker\-once
-Claim and execute one highest-priority queued ticket through the Phase 4
-governed workflow.
+Claim and execute one highest-priority queued ticket through the governed
+workflow.
 .TP
 .B worker
-Run a continuous autonomous Phase 4 worker daemon draining queued Track A and
+Run a continuous autonomous worker daemon draining queued Track A and
 Track B tickets. Accepts
 .BR "\-\-poll\-interval SECONDS"
 (default

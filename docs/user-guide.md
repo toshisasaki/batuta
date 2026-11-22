@@ -1,4 +1,4 @@
-# Batuta Complete User Guide (`v1.2.0`)
+# Batuta Complete User Guide (`v2.0.0`)
 
 This guide walks you step by step from a fresh machine to running zero-config fixes, governed multi-agent workflows, continuous autonomous workers, the MCP Control Server, and the live Mobile PWA dashboard.
 
@@ -132,7 +132,7 @@ Create `task.json` (only `ticket_id`, `repo_url`, `title`, and `description` are
 Execute and resume across separate CLI processes (persisted automatically in `.batuta/checkpoints.db`):
 
 ```bash
-batuta run --phase 4 --dry-run --task-file task.json
+batuta run --dry-run --task-file task.json
 
 # If paused on HITL (exit code 2):
 batuta resume \
@@ -143,7 +143,7 @@ batuta resume \
 
 ---
 
-## 6. Autonomous Discovery & Continuous Phase-4 Worker
+## 6. Autonomous Discovery & Continuous Worker
 
 ```bash
 # 1. Scan repository and enqueue Track B bug tickets
@@ -157,7 +157,7 @@ batuta inject-feature \
   --target-files src/batuta/mcp_server/http_server.py \
   --dry-run
 
-# 3. Drain one ticket or run a continuous autonomous Phase-4 worker daemon
+# 3. Drain one ticket or run a continuous autonomous worker daemon
 batuta worker-once --dry-run
 batuta worker --poll-interval 2.0 --dry-run
 

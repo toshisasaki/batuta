@@ -1,4 +1,4 @@
-# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v1.2.0`)
+# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.0.0`)
 
 Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a living codebase memory with cross-module semantic retrieval, dual-track autonomous backlog with lossless priority preemption, zero-setup SQLite durability + multi-host PostgreSQL (`FOR UPDATE SKIP LOCKED`) scaling, enterprise governance & cryptographic reviewer tokens, OpenTelemetry/Langfuse observability, a standalone MCP Control Server, and an XSS-hardened, live-streaming Mobile PWA HITL dashboard.
 
@@ -14,7 +14,7 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 
 ---
 
-## Core Capabilities (`v1.2.0`)
+## Core Capabilities (`v2.0.0`)
 
 ### 1. Provider-Agnostic N-Tier Model Gateway & Metered Streaming Proxy
 - **N-Tier Model Registry** (`src/batuta/gateway/model_registry.py`, `config/models.yaml`):
@@ -40,8 +40,8 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 ### 4. Bounded Multi-Agent Deliberation, Autonomous Discovery & Continuous Worker
 - **Bounded 6-Turn Deliberation & Peer Review** (`src/batuta/deliberation/`):
   - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` produce signed `ImplementationSpec`, `TestPlan`, and `AuditVerdict` artifacts before coding, followed by post-implementation Security + QA diff review with 2-strike veto escalation.
-- **Composable LangGraph Engine & Zero-Setup Durability** (`src/batuta/graph/`):
-  - Unified `_build_configured_graph` engine supporting Phases 1–4, backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`) for cross-process HITL resume—or multi-host PostgreSQL (`AsyncPostgresSaver` + `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore`, `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog` in `src/batuta/storage/`).
+- **Unified LangGraph Workflow Engine & Zero-Setup Durability** (`src/batuta/graph/`):
+  - Single `build_workflow_graph(deps, checkpointer, options=WorkflowOptions(...))` engine backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`) for cross-process HITL resume—or multi-host PostgreSQL (`AsyncPostgresSaver` + `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore`, `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog` in `src/batuta/storage/`).
 - **Continuous Worker & Zero-Config CLI UX** (`src/batuta/cli.py`, `src/batuta/cli_diagnostics.py`, `src/batuta/defaults/`):
   - Bundled default YAML configs let you run `batuta init`, `batuta doctor`, `batuta fix "<prompt>"`, `batuta status`, `batuta worker`, and `batuta serve --with-worker` in any external repository without manual YAML copying.
 
@@ -75,7 +75,7 @@ batuta/
 │   ├── architecture.md           # Vision, architecture, Mermaid diagrams & threat model
 │   ├── user-guide.md             # Step-by-step installation & operations guide
 │   ├── configuration.md          # Complete YAML, env var, storage & endpoint reference
-│   ├── limitations.md            # Known v1.2.0 limitations & workarounds
+│   ├── limitations.md            # Known v2.0.0 limitations & workarounds
 │   ├── quick-guide.html          # Self-contained HTML landing page quick guide
 │   └── man/batuta.1              # UNIX manpage for the `batuta` CLI binary
 ├── src/batuta/
@@ -88,7 +88,7 @@ batuta/
 │   ├── deliberation/             # Schemas, prompts, polyglot RepoContextExtractor, personas & peer review
 │   ├── gateway/                  # ModelRegistry (dynamic cost + SSE stream) & ModelGatewayProxy
 │   ├── governance/               # Circuit breakers, policies, HMAC reviewer tokens, audit log & notifier
-│   ├── graph/                    # State, SqliteCheckpointSaver & composable Phase 1–4 workflow engine
+│   ├── graph/                    # TaskInput, BatutaWorkflowState, SqliteCheckpointSaver & build_workflow_graph
 │   ├── knowledge/                # Polyglot AST hashing, semantic retrieval & post-merge curator
 │   ├── mcp_server/               # Transport-agnostic control service, JSON-RPC 2.0 MCP & async HTTP/SSE server
 │   ├── sandbox/                  # Pluggable SandboxManager & multi-toolchain profiles
@@ -99,7 +99,7 @@ batuta/
 │   ├── vcs/                      # DraftPRPublisher & native GitHub/GitLab/Forgejo REST clients
 │   ├── verification/             # Polyglot project detector, 6-gate VerificationGateRunner & DiffSpecValidator
 │   └── workers/                  # HeadlessCodingHarness
-└── tests/                        # 30 test modules covering v1.0–v1.2 (77 unit/integration tests + live Docker test)
+└── tests/                        # 31 test modules (81 unit/integration tests + live Docker test)
 ```
 
 ---
@@ -128,7 +128,7 @@ export BATUTA_CONTROL_TOKEN="replace-with-strong-token"
 # Issue a signed per-reviewer token (optional when require_signed_reviewer_tokens is enabled):
 batuta token issue --reviewer alice@example.com --role reviewer --ttl-hours 24
 
-# Start HTTP/SSE MCP Server + Mobile PWA + continuous Phase 4 worker:
+# Start HTTP/SSE MCP Server + Mobile PWA + continuous autonomous worker:
 batuta serve --host 127.0.0.1 --port 8765 --with-worker --dry-run
 # Open http://127.0.0.1:8765/ on desktop or mobile browser
 ```
@@ -152,6 +152,6 @@ ruff format --check src/ tests/
 # Static type check
 mypy src/batuta/
 
-# Full automated test suite (30 test modules)
+# Full automated test suite (31 test modules)
 pytest -v tests/
 ```
