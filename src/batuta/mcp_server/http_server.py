@@ -3,7 +3,7 @@ import hmac
 import json
 import os
 from typing import Any, Self
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
 from batuta.dashboard import load_static_asset
@@ -79,7 +79,8 @@ class BatutaControlHttpServer:
                 await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
                 return
             method = parts[0].upper()
-            path = parts[1].split("?", 1)[0]
+            path, _, query_str = parts[1].partition("?")
+            query_params = parse_qs(query_str)
 
             headers: dict[str, str] = {}
             while True:
@@ -139,20 +140,63 @@ class BatutaControlHttpServer:
 
             if method == "GET" and path == "/sse":
                 pending = self.service.call_tool("list_pending_approvals", {})
-                events = [
-                    "event: endpoint\ndata: /mcp\n\n",
-                    f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n",
-                ]
-                sse_bytes = "".join(events).encode("utf-8")
+                initial_events = (
+                    "event: endpoint\ndata: /mcp\n\n"
+                    f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n"
+                ).encode()
+                snapshot_only = (
+                    query_params.get("once", ["0"])[0] == "1"
+                    or headers.get("x-sse-mode", "").lower() == "snapshot"
+                )
+                if snapshot_only:
+                    head = (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        f"Content-Length: {len(initial_events)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("latin-1")
+                    writer.write(head + initial_events)
+                    await writer.drain()
+                    return
+
                 head = (
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
-                    f"Content-Length: {len(sse_bytes)}\r\n"
-                    "Connection: close\r\n\r\n"
+                    "Connection: keep-alive\r\n\r\n"
                 ).encode("latin-1")
-                writer.write(head + sse_bytes)
+                writer.write(head + initial_events)
                 await writer.drain()
+
+                queue = self.service.subscribe_events()
+                try:
+                    while True:
+                        try:
+                            evt = await asyncio.wait_for(queue.get(), timeout=15.0)
+                            frame = (
+                                f"event: {evt['event']}\ndata: {json.dumps(evt['data'])}\n\n"
+                            ).encode()
+                            writer.write(frame)
+                        except TimeoutError:
+                            writer.write(b": keepalive\n\n")
+                        await writer.drain()
+                except (ConnectionError, OSError, asyncio.CancelledError):
+                    pass
+                finally:
+                    self.service.unsubscribe_events(queue)
+                return
+
+            if (
+                method == "GET"
+                and path.startswith("/api/v1/tickets/")
+                and path.endswith("/audit-bundle")
+            ):
+                ticket_id = unquote(
+                    path.removeprefix("/api/v1/tickets/").removesuffix("/audit-bundle")
+                )
+                bundle = self.service.read_resource(f"workflow://tickets/{ticket_id}/audit-bundle")
+                await self._send_json(writer, 200, bundle)
                 return
 
             if method == "GET" and path == "/api/v1/approvals":

@@ -19,19 +19,23 @@
     input, textarea, select { background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
     button { border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
     .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-secondary { background: #0b1220; color: var(--text); border: 1px solid var(--border); }
     .btn-ok { background: var(--ok); color: #052e16; }
     .btn-warn { background: var(--warn); color: #451a03; }
     .btn-danger { background: var(--danger); color: #fff; }
     nav { display: flex; gap: 6px; padding: 10px 16px; background: #131c31; border-bottom: 1px solid var(--border); overflow-x: auto; }
     nav button { background: transparent; color: var(--muted); border: 1px solid var(--border); }
     nav button.active { background: var(--accent); color: #082f49; border-color: var(--accent); }
-    main { max-width: 860px; margin: 0 auto; padding: 16px; }
+    main { max-width: 920px; margin: 0 auto; padding: 16px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+    .card-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
     .risk-CRITICAL { background: var(--danger); color: #fff; }
     .risk-HIGH { background: var(--warn); color: #451a03; }
     .risk-MEDIUM { background: var(--accent); color: #082f49; }
     .risk-LOW { background: var(--ok); color: #052e16; }
+    .track-TRACK_A_FEATURE { background: var(--accent); color: #082f49; }
+    .track-TRACK_B_BUG { background: #475569; color: #f8fafc; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
     .metric { background: #0b1220; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
     .metric .label { font-size: 0.78rem; color: var(--muted); }
@@ -39,6 +43,12 @@
     .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
     .hidden { display: none; }
     .muted { color: var(--muted); font-size: 0.88rem; }
+    .drawer { margin-top: 10px; padding: 12px; background: #0b1220; border: 1px solid var(--border); border-radius: 8px; }
+    .diff-pre { margin: 8px 0 0; padding: 10px; background: #050a14; border-radius: 6px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; line-height: 1.45; }
+    .diff-add { color: #4ade80; display: block; }
+    .diff-del { color: #f87171; display: block; }
+    .diff-hunk { color: #38bdf8; display: block; }
+    .diff-ctx { color: #cbd5e1; display: block; }
   </style>
 </head>
 <body>
@@ -53,6 +63,7 @@
 
   <nav>
     <button id="tab-approvals" class="active" onclick="showTab('approvals')">Pending Approvals</button>
+    <button id="tab-backlog" onclick="showTab('backlog')">Backlog &amp; Workers</button>
     <button id="tab-telemetry" onclick="showTab('telemetry')">Telemetry &amp; Budget</button>
     <button id="tab-knowledge" onclick="showTab('knowledge')">Knowledge Hygiene</button>
     <button id="tab-inject" onclick="showTab('inject')">Inject Feature</button>
@@ -60,6 +71,7 @@
 
   <main>
     <section id="panel-approvals"></section>
+    <section id="panel-backlog" class="hidden"></section>
     <section id="panel-telemetry" class="hidden"></section>
     <section id="panel-knowledge" class="hidden"></section>
     <section id="panel-inject" class="hidden">
@@ -86,6 +98,26 @@
     tokenEl.value = sessionStorage.getItem("batuta_token") || "";
     reviewerEl.value = sessionStorage.getItem("batuta_reviewer") || "";
 
+    function esc(v) {
+      const d = document.createElement("div");
+      d.textContent = String(v ?? "");
+      return d.innerHTML;
+    }
+
+    function renderUnifiedDiff(diffText) {
+      if (!diffText || !diffText.trim()) {
+        return '<div class="muted">No workspace diff captured yet.</div>';
+      }
+      const lines = diffText.split("\n").map(line => {
+        let cls = "diff-ctx";
+        if (line.startsWith("@@")) cls = "diff-hunk";
+        else if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-add";
+        else if (line.startsWith("-") && !line.startsWith("---")) cls = "diff-del";
+        return `<span class="${cls}">${esc(line)}</span>`;
+      }).join("");
+      return `<pre class="diff-pre">${lines}</pre>`;
+    }
+
     function saveSession() {
       sessionStorage.setItem("batuta_token", tokenEl.value.trim());
       sessionStorage.setItem("batuta_reviewer", reviewerEl.value.trim());
@@ -105,13 +137,48 @@
     }
 
     function showTab(name) {
-      for (const t of ["approvals", "telemetry", "knowledge", "inject"]) {
+      for (const t of ["approvals", "backlog", "telemetry", "knowledge", "inject"]) {
         document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== name);
         document.getElementById(`tab-${t}`).classList.toggle("active", t === name);
       }
       if (name === "approvals") loadApprovals();
+      if (name === "backlog") loadBacklog();
       if (name === "telemetry") loadTelemetry();
       if (name === "knowledge") loadKnowledge();
+    }
+
+    async function toggleAuditDrawer(threadId, ticketId) {
+      const drawer = document.getElementById(`drawer-${threadId}`);
+      if (!drawer) return;
+      if (!drawer.classList.contains("hidden") && drawer.dataset.loaded === "1") {
+        drawer.classList.add("hidden");
+        return;
+      }
+      drawer.classList.remove("hidden");
+      drawer.innerHTML = '<div class="muted">Loading diff &amp; specification...</div>';
+      try {
+        const b = await api(`/api/v1/tickets/${encodeURIComponent(ticketId)}/audit-bundle`);
+        const spec = b.implementation_spec || {};
+        const tp = b.test_plan || {};
+        const plans = (spec.file_plans || [])
+          .map(fp => `<li><code>${esc(fp.action)}</code> <code>${esc(fp.file_path)}</code>: ${esc(fp.responsibilities)}</li>`)
+          .join("");
+        const steps = (spec.step_by_step_instructions || [])
+          .map(s => `<li>${esc(s)}</li>`)
+          .join("");
+        const criteria = (tp.acceptance_criteria || [])
+          .map(c => `<li>${esc(c)}</li>`)
+          .join("");
+        drawer.innerHTML = `
+          <div><strong>Unified Git Diff</strong>${renderUnifiedDiff(b.git_diff)}</div>
+          ${plans ? `<div style="margin-top:10px;"><strong>File Plans</strong><ul>${plans}</ul></div>` : ""}
+          ${steps ? `<div style="margin-top:10px;"><strong>Implementation Steps</strong><ol>${steps}</ol></div>` : ""}
+          ${criteria ? `<div style="margin-top:10px;"><strong>Acceptance Criteria</strong><ul>${criteria}</ul></div>` : ""}
+        `;
+        drawer.dataset.loaded = "1";
+      } catch (err) {
+        drawer.innerHTML = `<div class="muted">Failed to load audit bundle: ${esc(err.message)}</div>`;
+      }
     }
 
     async function loadApprovals() {
@@ -119,26 +186,51 @@
       try {
         const data = await api("/api/v1/approvals");
         const items = data.pending_approvals || [];
-        if (!items.length) { el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>'; return; }
-        el.innerHTML = items.map(p => `
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong>${p.ticket_id}</strong>
-              <span class="badge risk-${p.risk_level}">${p.risk_level}</span>
+        if (!items.length) {
+          el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>';
+          return;
+        }
+        el.innerHTML = items.map(p => {
+          const tid = esc(p.thread_id);
+          const ticket = esc(p.ticket_id);
+          const risk = esc(p.risk_level);
+          return `
+            <div class="card" id="card-${tid}">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong>${ticket}</strong>
+                <span class="badge risk-${risk}">${risk}</span>
+              </div>
+              <p>${esc(p.trigger_reason)}</p>
+              <p class="muted"><strong>Architecture:</strong> ${esc(p.architectural_summary)}</p>
+              <p class="muted"><strong>Security:</strong> ${esc(p.security_verdict_summary)}</p>
+              <p class="muted"><strong>Diff:</strong> ${esc(p.diff_stat_summary)}</p>
+              <div class="actions">
+                <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
+              </div>
+              <div id="drawer-${tid}" class="drawer hidden"></div>
+              <textarea id="rev-${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
+              <div class="actions">
+                <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE')">Approve</button>
+                <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE')">Request Revision</button>
+                <button class="btn-danger" data-thread="${tid}" onclick="decide(this.dataset.thread,'ABORT')">Abort</button>
+              </div>
             </div>
-            <p>${p.trigger_reason}</p>
-            <p class="muted"><strong>Architecture:</strong> ${p.architectural_summary}</p>
-            <p class="muted"><strong>Security:</strong> ${p.security_verdict_summary}</p>
-            <p class="muted"><strong>Diff:</strong> ${p.diff_stat_summary}</p>
-            <textarea id="rev-${p.thread_id}" rows="2" style="width:100%;" placeholder="Optional revision feedback"></textarea>
-            <div class="actions">
-              <button class="btn-ok" onclick="decide('${p.thread_id}','APPROVE')">Approve</button>
-              <button class="btn-warn" onclick="decide('${p.thread_id}','REVISE')">Request Revision</button>
-              <button class="btn-danger" onclick="decide('${p.thread_id}','ABORT')">Abort</button>
-            </div>
-          </div>
-        `).join("");
-      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+          `;
+        }).join("");
+
+        const targetThread = new URLSearchParams(window.location.search).get("thread");
+        if (targetThread) {
+          const matched = items.find(p => p.thread_id === targetThread);
+          const card = document.getElementById(`card-${targetThread}`);
+          if (card && matched) {
+            card.classList.add("card-highlight");
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+            toggleAuditDrawer(matched.thread_id, matched.ticket_id);
+          }
+        }
+      } catch (err) {
+        el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
+      }
     }
 
     async function decide(threadId, action) {
@@ -151,18 +243,65 @@
       loadApprovals();
     }
 
+    async function loadBacklog() {
+      const el = document.getElementById("panel-backlog");
+      try {
+        const data = await api("/api/v1/backlog");
+        const queue = data.queue || [];
+        const controls = `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+              <strong>Dual-Track Backlog Queue (${queue.length} queued)</strong>
+              <button class="btn-warn" onclick="preemptWorker()">Pause / Preempt Active Track B Worker</button>
+            </div>
+            <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
+          </div>
+        `;
+        if (!queue.length) {
+          el.innerHTML = controls + '<div class="card muted">Backlog queue is currently empty.</div>';
+          return;
+        }
+        el.innerHTML = controls + queue.map(t => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>${esc(t.ticket_id)}: ${esc(t.title)}</strong>
+              <div>
+                <span class="badge track-${esc(t.track)}">${esc(t.track)}</span>
+                <span class="badge">P${esc(t.priority_score)}</span>
+                <span class="badge">${esc(t.status)}</span>
+              </div>
+            </div>
+            <p class="muted">${esc(t.description)}</p>
+          </div>
+        `).join("");
+      } catch (err) {
+        el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
+      }
+    }
+
+    async function preemptWorker() {
+      const res = await api("/api/v1/workers/preempt", {
+        method: "POST",
+        body: JSON.stringify({})
+      });
+      const st = document.getElementById("preemptStatus");
+      if (st) st.textContent = res.preempt_requested ? "Preemption signal dispatched." : "";
+    }
+
     async function loadTelemetry() {
       const el = document.getElementById("panel-telemetry");
       try {
         const m = await api("/api/v1/telemetry/summary");
         el.innerHTML = `<div class="grid">
-          <div class="metric"><div class="label">Total Tokens</div><div class="val">${m.total_tokens}</div></div>
-          <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${Number(m.daily_cost_usd).toFixed(4)}</div></div>
-          <div class="metric"><div class="label">Tokens Saved (Hydration)</div><div class="val">${m.estimated_tokens_saved_by_hydration}</div></div>
-          <div class="metric"><div class="label">Verification Pass Rate</div><div class="val">${(m.verification_pass_rate * 100).toFixed(1)}%</div></div>
-          <div class="metric"><div class="label">Avg Debate Turns</div><div class="val">${m.debate_average_turns}</div></div>
+          <div class="metric"><div class="label">Total Tokens</div><div class="val">${esc(m.total_tokens)}</div></div>
+          <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${esc(Number(m.daily_cost_usd).toFixed(4))}</div></div>
+          <div class="metric"><div class="label">Tokens Saved (Hydration)</div><div class="val">${esc(m.estimated_tokens_saved_by_hydration)}</div></div>
+          <div class="metric"><div class="label">Verification Pass Rate</div><div class="val">${esc((m.verification_pass_rate * 100).toFixed(1))}%</div></div>
+          <div class="metric"><div class="label">Avg Debate Turns</div><div class="val">${esc(m.debate_average_turns)}</div></div>
         </div>`;
-      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+      } catch (err) {
+        el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
+      }
     }
 
     async function loadKnowledge() {
@@ -170,19 +309,27 @@
       try {
         const k = await api("/api/v1/knowledge/status");
         const reviewable = [...(k.suspect || []), ...(k.quarantined || [])];
-        if (!reviewable.length) { el.innerHTML = '<div class="card muted">All knowledge entries are healthy.</div>'; return; }
-        el.innerHTML = reviewable.map(e => `
-          <div class="card">
-            <strong>${e.entry_id}</strong> <span class="badge">${e.state}</span>
-            <p>${e.content}</p>
-            <div class="actions">
-              <button class="btn-ok" onclick="reviewKnowledge('${e.entry_id}','VALIDATE')">Validate</button>
-              <button class="btn-warn" onclick="reviewKnowledge('${e.entry_id}','QUARANTINE')">Quarantine</button>
-              <button class="btn-danger" onclick="reviewKnowledge('${e.entry_id}','PRUNE')">Prune</button>
+        if (!reviewable.length) {
+          el.innerHTML = '<div class="card muted">All knowledge entries are healthy.</div>';
+          return;
+        }
+        el.innerHTML = reviewable.map(e => {
+          const eid = esc(e.entry_id);
+          return `
+            <div class="card">
+              <strong>${eid}</strong> <span class="badge">${esc(e.state)}</span>
+              <p>${esc(e.content)}</p>
+              <div class="actions">
+                <button class="btn-ok" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE')">Validate</button>
+                <button class="btn-warn" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE')">Quarantine</button>
+                <button class="btn-danger" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'PRUNE')">Prune</button>
+              </div>
             </div>
-          </div>
-        `).join("");
-      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+          `;
+        }).join("");
+      } catch (err) {
+        el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
+      }
     }
 
     async function reviewKnowledge(entryId, action) {
@@ -209,6 +356,10 @@
     }
 
     function refreshAll() { loadApprovals(); }
+
+    if (sessionStorage.getItem("batuta_token")) {
+      loadApprovals();
+    }
   </script>
 </body>
 </html>

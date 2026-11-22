@@ -37,6 +37,25 @@ class BatutaControlService:
         self.audit_log = audit_log
         self.notifier = notifier
         self._tracked_threads: set[str] = set()
+        self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
+        """Registers an async queue to receive live control-plane events for SSE streaming."""
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        self._event_subscribers.add(q)
+        return q
+
+    def unsubscribe_events(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._event_subscribers.discard(q)
+
+    def publish_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Broadcasts an event to all active SSE subscribers without blocking."""
+        message = {"event": event_type, "data": data}
+        for q in list(self._event_subscribers):
+            try:
+                q.put_nowait(message)
+            except asyncio.QueueFull:
+                pass
 
     def register_thread(self, thread_id: str) -> None:
         self._tracked_threads.add(thread_id)
@@ -115,6 +134,7 @@ class BatutaControlService:
                 "design_audit_verdict": values.get("design_audit_verdict"),
                 "peer_review_result": values.get("peer_review_result"),
                 "verification_report": values.get("verification_report"),
+                "git_diff": values.get("latest_git_diff"),
                 "pr_url": values.get("pr_url"),
                 "attestations": attestations,
             }
@@ -221,13 +241,15 @@ class BatutaControlService:
 
             attestations = resumed.get("attestation_records") or []
             latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
-            return {
+            out = {
                 "thread_id": thread_id,
                 "ticket_id": ticket_id,
                 "status": resumed.get("status"),
                 "pr_url": resumed.get("pr_url"),
                 "attestation_sha256": latest_hash,
             }
+            self.publish_event("decision_submitted", out)
+            return out
 
         if name == "inject_priority_feature":
             title = str(arguments.get("title") or "").strip()
@@ -248,20 +270,24 @@ class BatutaControlService:
             if "priority" in arguments or ticket.priority_score != clamped_prio:
                 ticket = self.backlog_store.update_priority(ticket.ticket_id, clamped_prio)
             self.register_thread(ticket.thread_id)
-            return {
+            feat_out = {
                 "ticket": ticket.model_dump(exclude={"embedding"}),
                 "preempt_active_track_b": decision.preempt_active_track_b,
             }
+            self.publish_event("feature_injected", feat_out)
+            return feat_out
 
         if name == "pause_or_preempt_worker":
             thread_id_opt = arguments.get("thread_id")
             self.scheduler.preemption.trigger_track_a_preemption(
                 str(thread_id_opt) if thread_id_opt else None
             )
-            return {
+            preempt_out = {
                 "preempt_requested": True,
                 "thread_id": thread_id_opt,
             }
+            self.publish_event("worker_preempted", preempt_out)
+            return preempt_out
 
         if name == "review_knowledge_entry":
             entry_id = str(arguments.get("entry_id") or "")

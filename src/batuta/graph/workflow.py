@@ -1514,6 +1514,10 @@ def build_phase3_graph(
                 "peer_review_rejections": rejections,
             }
         )
+        ws_path = state.get("workspace_path") or "."
+        latest_diff = DiffSpecValidator.extract_workspace_diff(
+            ws_path, max_chars=24000
+        ) or state.get("latest_git_diff")
         return Command(
             goto=next_target,
             update={
@@ -1521,6 +1525,7 @@ def build_phase3_graph(
                 "peer_review_rejections": rejections,
                 "hitl_stage": None if review.approved else "PEER_REVIEW",
                 "session_annotations": annotations,
+                "latest_git_diff": latest_diff,
                 "status": "PEER_APPROVED" if review.approved else "CODE_REVIEW",
             },
         )
@@ -2376,6 +2381,10 @@ def build_phase4_graph(
         next_target: Literal["post_patch_policy_gate", "peer_review_rework", "hitl_escalation"] = (
             "post_patch_policy_gate" if route == "publish_draft_pr" else route
         )
+        ws_path = state.get("workspace_path") or "."
+        latest_diff = DiffSpecValidator.extract_workspace_diff(
+            ws_path, max_chars=24000
+        ) or state.get("latest_git_diff")
         return Command(
             goto=next_target,
             update={
@@ -2383,6 +2392,7 @@ def build_phase4_graph(
                 "peer_review_rejections": rejections,
                 "hitl_stage": None if review.approved else "PEER_REVIEW",
                 "session_annotations": annotations,
+                "latest_git_diff": latest_diff,
                 "status": "PEER_APPROVED" if review.approved else "CODE_REVIEW",
             },
         )
@@ -2418,7 +2428,11 @@ def build_phase4_graph(
         patch_result = state.get("patch_result") or {}
         mod_files = list(patch_result.get("modified_files") or [])
         ws_path = state.get("workspace_path") or "."
-        git_diff = DiffSpecValidator.extract_workspace_diff(ws_path)
+        git_diff = (
+            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000)
+            or state.get("latest_git_diff")
+            or ""
+        )
         triggers = governance_policy.evaluate_post_patch_diff(mod_files, git_diff)
         if triggers:
             return Command(
@@ -2426,9 +2440,10 @@ def build_phase4_graph(
                 update={
                     "hitl_stage": "POST_PATCH_POLICY",
                     "failure_diagnostics": triggers,
+                    "latest_git_diff": git_diff,
                 },
             )
-        return Command(goto="publish_draft_pr")
+        return Command(goto="publish_draft_pr", update={"latest_git_diff": git_diff})
 
     def publish_draft_pr(state: BatutaWorkflowState) -> dict[str, Any]:
         task = state["task"]
@@ -2472,6 +2487,14 @@ def build_phase4_graph(
             for g in gate_results
         )
 
+        ws_path = state.get("workspace_path") or "."
+        diff_text = (
+            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000) if ws_path else "")
+            or state.get("latest_git_diff")
+            or ""
+        )
+        diff_sha256 = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text else ""
+
         # Preserve workspace directory for POST_PATCH_POLICY so APPROVE can still publish_draft_pr
         if state.get("sandbox_id"):
             deps.sandbox_manager.destroy(
@@ -2484,9 +2507,6 @@ def build_phase4_graph(
         review = state.get("peer_review_result") or {}
         patch_result = state.get("patch_result") or {}
         mod_files = patch_result.get("modified_files") or []
-        ws_path = state.get("workspace_path") or "."
-        diff_text = DiffSpecValidator.extract_workspace_diff(ws_path) if ws_path else ""
-        diff_sha256 = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text else ""
 
         if stage == "CIRCUIT_BREAKER":
             risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "HIGH"

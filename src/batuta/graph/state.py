@@ -104,6 +104,7 @@ class BatutaPhase1State(TypedDict):
     policy_gate_approved: NotRequired[bool]
     circuit_breaker_error: NotRequired[str | None]
     attestation_records: NotRequired[list[dict]]
+    latest_git_diff: NotRequired[str | None]
 
 
 BatutaWorkflowState = BatutaPhase1State
