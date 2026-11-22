@@ -2,6 +2,7 @@ import subprocess
 from typing import Any
 
 from batuta.gateway.model_registry import ModelBindingMetadata
+from batuta.vcs.rest_clients import create_pull_request_via_rest
 
 
 class DraftPRPublisher:
@@ -102,6 +103,7 @@ class DraftPRPublisher:
         routing: ModelBindingMetadata,
         attempt_number: int,
         body_override: str | None = None,
+        draft: bool = True,
     ) -> list[str]:
         body = body_override or (
             f"## Batuta Automated Pull Request\n"
@@ -110,20 +112,22 @@ class DraftPRPublisher:
             f"- **Resolved Rank:** Rank {routing.resolved_rank} "
             f"(`{routing.resolved_provider}/{routing.resolved_model}`, fallback_index={routing.fallback_index})\n"
         )
-        return [
-            "gh",
-            "pr",
-            "create",
-            "--draft",
-            "--head",
-            branch_name,
-            "--base",
-            base_branch,
-            "--title",
-            f"[{ticket_id}] {title}",
-            "--body",
-            body,
-        ]
+        cmd = ["gh", "pr", "create"]
+        if draft:
+            cmd.append("--draft")
+        cmd.extend(
+            [
+                "--head",
+                branch_name,
+                "--base",
+                base_branch,
+                "--title",
+                f"[{ticket_id}] {title}",
+                "--body",
+                body,
+            ]
+        )
+        return cmd
 
     def publish(
         self,
@@ -139,6 +143,7 @@ class DraftPRPublisher:
         deliberation_result: dict[str, Any] | None = None,
         peer_review_result: dict[str, Any] | None = None,
         dry_run: bool = False,
+        draft: bool = True,
     ) -> str:
         if not verification_report or not verification_report.get("overall_passed"):
             raise PermissionError("Cannot publish PR when verification gates have not passed.")
@@ -214,6 +219,24 @@ class DraftPRPublisher:
             deliberation_result=deliberation_result,
             peer_review_result=peer_review_result,
         )
+        remote_proc = subprocess.run(
+            ["git", "-C", workspace_path, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+            rest_url = create_pull_request_via_rest(
+                remote_proc.stdout.strip(),
+                head_branch=branch_name,
+                base_branch=base_branch,
+                title=f"[{ticket_id}] {title}",
+                body=body,
+                draft=draft,
+            )
+            if rest_url:
+                return rest_url
+
         gh_cmd = self.build_gh_pr_command(
             branch_name=branch_name,
             base_branch=base_branch,
@@ -222,6 +245,7 @@ class DraftPRPublisher:
             routing=routing,
             attempt_number=attempt_number,
             body_override=body,
+            draft=draft,
         )
         gh_proc = subprocess.run(
             gh_cmd,

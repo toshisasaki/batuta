@@ -9,6 +9,7 @@ from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.scanner.schemas import FindingReport
 from batuta.triage.schemas import IncomingWorkItem
+from batuta.vcs.rest_clients import create_issue_via_rest
 
 _BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 _TICKET_TITLE_RE = re.compile(r"\[([A-Za-z0-9_-]+)\]")
@@ -158,12 +159,33 @@ class GitHubIssueSync:
             digest = hashlib.sha256(finding.finding_id.encode("utf-8")).hexdigest()
             return 1000 + (int(digest[:4], 16) % 9000)
 
+        issue_title = f"[{finding.category}/{finding.severity}] {finding.title}"
+        remote_or_slug = repo_slug
+        if not remote_or_slug:
+            remote_proc = subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+                remote_or_slug = remote_proc.stdout.strip()
+        if remote_or_slug:
+            rest_num = create_issue_via_rest(
+                remote_or_slug,
+                title=issue_title,
+                body=body,
+                labels=["type:bug", "agent:queued"],
+            )
+            if rest_num is not None:
+                return rest_num
+
         cmd = [
             "gh",
             "issue",
             "create",
             "--title",
-            f"[{finding.category}/{finding.severity}] {finding.title}",
+            issue_title,
             "--body",
             body,
             "--label",
