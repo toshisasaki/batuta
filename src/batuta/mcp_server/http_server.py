@@ -123,7 +123,9 @@ class BatutaControlHttpServer:
                     return
                 event_type = headers.get("x-github-event", "issues")
                 payload = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = self.github_sync.handle_webhook_event(event_type, payload)
+                res = await asyncio.to_thread(
+                    self.github_sync.handle_webhook_event, event_type, payload
+                )
                 await self._send_json(writer, 200, res)
                 return
 

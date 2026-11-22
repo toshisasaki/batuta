@@ -28,9 +28,9 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
     skipped: list[str] = []
 
     knowledge_files: dict[str, str] = {
-        "architecture_map.json": json.dumps({"entries": {}}, indent=2) + "\n",
-        "failure_lessons.json": json.dumps({"entries": {}}, indent=2) + "\n",
-        "quarantine.json": json.dumps({"entries": {}}, indent=2) + "\n",
+        "architecture_map.json": json.dumps({"entries": []}, indent=2) + "\n",
+        "failure_lessons.json": json.dumps({"entries": []}, indent=2) + "\n",
+        "quarantine.json": json.dumps({"quarantined_entries": []}, indent=2) + "\n",
         "quirks_and_gotchas.md": (
             "# Repository Quirks & Gotchas\n\n"
             "Document repository-specific build, test, or architectural invariants here.\n"

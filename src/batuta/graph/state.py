@@ -10,8 +10,8 @@ class Phase1TaskInput(BaseModel):
     title: str
     description: str
     target_files: list[str] = Field(default_factory=list)
-    test_commands: list[str] = Field(default_factory=lambda: ["pytest", "-q"])
-    lint_commands: list[str] = Field(default_factory=lambda: ["ruff", "check", "."])
+    test_commands: list[str] = Field(default_factory=list)
+    lint_commands: list[str] = Field(default_factory=list)
     build_commands: list[str] = Field(default_factory=list)
     integration_test_commands: list[str] = Field(default_factory=list)
     initial_rank: int = 1

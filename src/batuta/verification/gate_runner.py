@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from batuta.defaults import resolve_config_path
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
@@ -118,13 +119,14 @@ class VerificationGateRunner:
         task: dict[str, Any],
         driver: DriverKind = "docker",
         test_plan: dict[str, Any] | None = None,
+        workspace_path: str | None = None,
     ) -> list[list[str]]:
-        repo_url = task.get("repo_url")
-        detected = (
-            detect_project_toolchain(repo_url)
-            if isinstance(repo_url, str) and Path(repo_url).is_dir()
-            else None
-        )
+        detect_root: str | None = None
+        if workspace_path and Path(workspace_path).is_dir():
+            detect_root = workspace_path
+        elif isinstance(task.get("repo_url"), str) and Path(task["repo_url"]).is_dir():
+            detect_root = task["repo_url"]
+        detected = detect_project_toolchain(detect_root) if detect_root is not None else None
 
         if gate == "BUILD":
             build_cmds = task.get("build_commands") or []
@@ -148,9 +150,11 @@ class VerificationGateRunner:
         if gate == "SEMGREP_SAST":
             rules_path = "/etc/batuta/semgrep-rules.yaml"
             if driver == "arapuca_process" and not Path(rules_path).exists():
-                local_rules = Path("docker/semgrep-rules.yaml")
-                if local_rules.exists():
-                    rules_path = str(local_rules.resolve())
+                resolved_rules = resolve_config_path(
+                    "docker/semgrep-rules.yaml", "semgrep-rules.yaml"
+                )
+                if resolved_rules.exists():
+                    rules_path = str(resolved_rules.resolve())
             return [["semgrep", "scan", "--config", rules_path, "--error", "--quiet", "."]]
 
         if gate == "UNIT_TESTS":
@@ -162,6 +166,8 @@ class VerificationGateRunner:
                 test_cmds = list(dict.fromkeys([*test_cmds, *safe_plan_cmds]))
             if test_cmds:
                 return [shlex.split(c) for c in test_cmds]
+            if detected is not None:
+                return [shlex.split(c) for c in detected["test_commands"]]
             return [["pytest", "-q"]]
 
         if gate == "INTEGRATION_TESTS":
@@ -244,7 +250,11 @@ class VerificationGateRunner:
 
         def _execute_gate(gate: GateName) -> GateCheckResult:
             commands = self.resolve_gate_commands(
-                gate, task, driver=session.driver, test_plan=test_plan
+                gate,
+                task,
+                driver=session.driver,
+                test_plan=test_plan,
+                workspace_path=session.workspace_path,
             )
             if not commands:
                 return GateCheckResult(

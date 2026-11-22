@@ -44,7 +44,6 @@ class SqliteCheckpointSaver(InMemorySaver):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
-        self._reload_thread(None)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)

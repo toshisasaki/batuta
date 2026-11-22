@@ -122,6 +122,7 @@
       sessionStorage.setItem("batuta_token", tokenEl.value.trim());
       sessionStorage.setItem("batuta_reviewer", reviewerEl.value.trim());
       refreshAll();
+      connectLiveSse();
     }
 
     async function api(path, opts = {}) {
@@ -137,6 +138,7 @@
     }
 
     function showTab(name) {
+      activeTab = name;
       for (const t of ["approvals", "backlog", "telemetry", "knowledge", "inject"]) {
         document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== name);
         document.getElementById(`tab-${t}`).classList.toggle("active", t === name);
@@ -355,10 +357,57 @@
       document.getElementById("featOut").textContent = JSON.stringify(out, null, 2);
     }
 
+    let sseController = null;
+    let activeTab = "approvals";
+
+    async function connectLiveSse() {
+      const tok = sessionStorage.getItem("batuta_token") || "";
+      if (!tok) return;
+      if (sseController) {
+        try { sseController.abort(); } catch (_) {}
+      }
+      sseController = new AbortController();
+      try {
+        const res = await fetch("/sse", {
+          headers: { "Authorization": `Bearer ${tok}` },
+          signal: sseController.signal
+        });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            if (
+              frame.includes("event: hitl_interrupt") ||
+              frame.includes("event: decision_submitted") ||
+              frame.includes("event: feature_injected") ||
+              frame.includes("event: worker_preempted")
+            ) {
+              if (activeTab === "approvals") loadApprovals();
+              else if (activeTab === "backlog") loadBacklog();
+              else if (activeTab === "telemetry") loadTelemetry();
+            }
+          }
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      }
+      setTimeout(() => {
+        if (sessionStorage.getItem("batuta_token")) connectLiveSse();
+      }, 4000);
+    }
+
     function refreshAll() { loadApprovals(); }
 
     if (sessionStorage.getItem("batuta_token")) {
       loadApprovals();
+      connectLiveSse();
     }
   </script>
 </body>
