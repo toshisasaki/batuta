@@ -558,7 +558,28 @@ def _cmd_telemetry(args: argparse.Namespace) -> int:
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
     runner = BenchmarkSuiteRunner(registry)
-    report = runner.run(args.benchmarks_config)
+    if args.live:
+        report = runner.run_live_replay(
+            args.benchmarks_config,
+            sandbox_config=args.sandbox_config,
+            governance_config=args.governance_config,
+            dry_run_sandbox=args.dry_run,
+            write_overrides_path=args.write_overrides,
+        )
+    else:
+        report = runner.run(args.benchmarks_config)
+        if args.write_overrides:
+            import yaml
+
+            out_path = Path(args.write_overrides)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                yaml.safe_dump(
+                    {"agent_overrides": report.recommended_agent_overrides},
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
     print(json.dumps(report.model_dump(), indent=2))
     return 0
 
@@ -1031,6 +1052,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p = sub.add_parser("benchmark", help="Run N-tier routing benchmark optimization suite")
     bench_p.add_argument("--benchmarks-config", default="config/benchmarks.yaml")
     bench_p.add_argument("--models-config", default="config/models.yaml")
+    bench_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    bench_p.add_argument("--governance-config", default="config/governance.yaml")
+    bench_p.add_argument("--live", action="store_true")
+    bench_p.add_argument("--dry-run", action="store_true")
+    bench_p.add_argument("--write-overrides", default=None)
 
     mcp_p = sub.add_parser("mcp-stdio", help="Run MCP Control Server over stdin/stdout")
     mcp_p.add_argument("--backlog-db", default=".batuta/backlog.db")

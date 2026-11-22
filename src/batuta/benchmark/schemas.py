@@ -10,6 +10,10 @@ class BenchmarkCase(BaseModel):
     min_capable_rank: int = Field(ge=1)
     simulated_tokens_per_attempt: int = 3500
     target_files: list[str]
+    description: str = "Resolve benchmark issue and pass verification gates."
+    repo_url: str = "."
+    base_branch: str = "main"
+    test_commands: list[str] = Field(default_factory=list)
 
 
 class RoutingProfileConfig(BaseModel):

@@ -9,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
 from batuta.knowledge.schemas import (
     AnnotationPhase,
     CandidateInsight,
@@ -210,6 +209,8 @@ class KnowledgeStore:
         """Retrieves top-K ACTIVE knowledge entries semantically related to query_text."""
         if not query_text.strip() or top_k <= 0:
             return []
+        from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
+
         excluded = exclude_ids or set()
         embedder = DeterministicHashEmbedder()
         query_vec = embedder.embed(query_text)
