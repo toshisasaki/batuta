@@ -210,12 +210,12 @@ class McpJsonRpcHandler:
             }
 
     async def ahandle_message(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        """Async JSON-RPC dispatcher that offloads blocking tools/call invocations."""
+        """Async JSON-RPC dispatcher supporting async-only checkpointers and non-blocking tools."""
         req_id = request.get("id")
         method = str(request.get("method") or "")
         params = request.get("params") or {}
-        if method == "tools/call":
-            try:
+        try:
+            if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = dict(params.get("arguments") or {})
                 tool_out = await self.service.acall_tool(tool_name, arguments)
@@ -228,12 +228,57 @@ class McpJsonRpcHandler:
                         "isError": False,
                     },
                 }
-            except Exception as exc:
+            if method == "resources/read":
+                uri = str(params.get("uri") or "")
+                data = await self.service.aread_resource(uri)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32000, "message": str(exc)},
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": json.dumps(data),
+                            }
+                        ]
+                    },
                 }
+            if method == "prompts/get":
+                prompt_name = str(params.get("name") or "")
+                p_args = dict(params.get("arguments") or {})
+                if prompt_name != "present_hitl_interrupt":
+                    raise ValueError(f"Unknown prompt: {prompt_name}")
+                ctx = await self.service.acall_tool(
+                    "get_interrupt_context",
+                    {
+                        "thread_id": p_args.get("thread_id", ""),
+                        "modality": p_args.get("modality", "cli"),
+                    },
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "description": "Batuta HITL Interrupt Review Prompt",
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
+                            },
+                            {
+                                "role": "user",
+                                "content": {"type": "text", "text": ctx["formatted_summary"]},
+                            },
+                        ],
+                    },
+                }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": str(exc)},
+            }
         return self.handle_message(request)
 
 

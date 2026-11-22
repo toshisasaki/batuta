@@ -334,6 +334,7 @@ def run_status(
     checkpoints_db: str = ".batuta/checkpoints.db",
     knowledge_dir: str = ".batuta/knowledge",
     governance_config: str = "config/governance.yaml",
+    postgres_dsn: str | None = None,
 ) -> dict[str, Any]:
     """Builds a unified operator status snapshot across checkpoints, backlog, telemetry & memory."""
     repo = Path(repo_path).resolve()
@@ -346,9 +347,12 @@ def run_status(
 
     # Backlog
     b_path = _rel(backlog_db)
-    use_pg = bool(os.environ.get("BATUTA_POSTGRES_DSN"))
+    effective_dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    use_pg = bool(effective_dsn)
     tickets = (
-        create_backlog_store(b_path).list_tickets(limit=50) if (use_pg or b_path.exists()) else []
+        create_backlog_store(b_path, postgres_dsn=effective_dsn).list_tickets(limit=50)
+        if (use_pg or b_path.exists())
+        else []
     )
     track_a = [t for t in tickets if t.track == "TRACK_A_FEATURE"]
     track_b = [t for t in tickets if t.track == "TRACK_B_BUG"]
@@ -386,7 +390,9 @@ def run_status(
     # Telemetry
     t_path = _rel(telemetry_db)
     metrics = (
-        create_telemetry_store(t_path).get_dashboard_metrics().model_dump()
+        create_telemetry_store(t_path, postgres_dsn=effective_dsn)
+        .get_dashboard_metrics()
+        .model_dump()
         if (use_pg or t_path.exists())
         else {
             "total_tickets_tracked": 0,

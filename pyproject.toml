@@ -44,7 +44,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "batuta.dashboard" = ["static/*"]
-"batuta.defaults" = ["*.yaml"]
+"batuta.defaults" = ["*.yaml", "Dockerfile.sandbox", "entrypoint.sh"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -1,10 +1,12 @@
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
-from batuta.defaults import resolve_config_path
+from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.sandbox.manager import CommandResult
 
 SandboxProfile = Literal["python", "node", "rust", "go", "polyglot"]
@@ -20,30 +22,62 @@ def build_sandbox_image(
     docker_dir: str | Path = "docker",
     dry_run: bool = False,
 ) -> CommandResult:
-    """Builds a hardened offline Batuta sandbox image for the requested toolchain profile."""
+    """Builds a hardened offline Batuta sandbox image for the requested toolchain profile.
+
+    If `docker_dir/Dockerfile.sandbox` does not exist locally (e.g. when running inside an
+    external repository), materializes bundled Dockerfile.sandbox, entrypoint.sh, and
+    semgrep-rules.yaml into a temporary Docker build context automatically.
+    """
     effective_tag = tag or default_image_tag_for_profile(profile)
     ddir = Path(docker_dir)
-    cmd = [
-        "docker",
-        "build",
-        "--build-arg",
-        f"PROFILE={profile}",
-        "-f",
-        str(ddir / "Dockerfile.sandbox"),
-        "-t",
-        effective_tag,
-        str(ddir),
-    ]
-    if dry_run:
-        return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return CommandResult(
-        command=cmd,
-        exit_code=proc.returncode,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
-    )
+    if (ddir / "Dockerfile.sandbox").exists():
+        cmd = [
+            "docker",
+            "build",
+            "--build-arg",
+            f"PROFILE={profile}",
+            "-f",
+            str(ddir / "Dockerfile.sandbox"),
+            "-t",
+            effective_tag,
+            str(ddir),
+        ]
+        if dry_run:
+            return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return CommandResult(
+            command=cmd,
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="batuta-docker-ctx-") as tmpdir:
+        ctx = Path(tmpdir)
+        for asset in ("Dockerfile.sandbox", "entrypoint.sh", "semgrep-rules.yaml"):
+            src = get_bundled_default_path(asset)
+            shutil.copyfile(src, ctx / asset)
+        cmd = [
+            "docker",
+            "build",
+            "--build-arg",
+            f"PROFILE={profile}",
+            "-f",
+            str(ctx / "Dockerfile.sandbox"),
+            "-t",
+            effective_tag,
+            str(ctx),
+        ]
+        if dry_run:
+            return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return CommandResult(
+            command=cmd,
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+        )
 
 
 def inspect_sandbox_config(sandbox_config: str | Path = "config/sandbox.yaml") -> dict[str, Any]:

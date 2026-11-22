@@ -77,6 +77,17 @@ class BatutaControlService:
             snapshot = self.graph.get_state({"configurable": {"thread_id": thread_id}})
         except Exception:
             return None
+        return self._payload_from_snapshot(snapshot)
+
+    async def _aextract_interrupt_payload(self, thread_id: str) -> InterruptReviewPayload | None:
+        try:
+            snapshot = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
+        except Exception:
+            return self._extract_interrupt_payload(thread_id)
+        return self._payload_from_snapshot(snapshot)
+
+    @staticmethod
+    def _payload_from_snapshot(snapshot: Any) -> InterruptReviewPayload | None:
         if not snapshot or not getattr(snapshot, "next", None):
             return None
         for task_info in getattr(snapshot, "tasks", []) or []:
@@ -85,6 +96,53 @@ class BatutaControlService:
                 if isinstance(val, dict) and "trigger_reason" in val and "risk_level" in val:
                     return InterruptReviewPayload(**val)
         return None
+
+    async def _acollect_pending_approvals(self) -> list[InterruptReviewPayload]:
+        pending: list[InterruptReviewPayload] = []
+        for tid in self._all_known_thread_ids():
+            payload = await self._aextract_interrupt_payload(tid)
+            if payload is not None:
+                pending.append(payload)
+        return pending
+
+    async def aread_resource(self, uri: str) -> dict[str, Any]:
+        """Async resource reader compatible with async-only checkpointers like AsyncPostgresSaver."""
+        if uri == "workflow://interrupts/pending":
+            pending = [p.model_dump() for p in await self._acollect_pending_approvals()]
+            return {"uri": uri, "pending_interrupts": pending}
+
+        if uri.startswith("workflow://tickets/") and uri.endswith("/audit-bundle"):
+            ticket_id = uri.removeprefix("workflow://tickets/").removesuffix("/audit-bundle")
+            thread_id = f"batuta-{ticket_id}"
+            ticket = self.backlog_store.get_ticket(ticket_id)
+            values: dict[str, Any] = {}
+            try:
+                snap = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
+                if snap and getattr(snap, "values", None):
+                    values = dict(snap.values)
+            except Exception:
+                try:
+                    snap = self.graph.get_state({"configurable": {"thread_id": thread_id}})
+                    if snap and getattr(snap, "values", None):
+                        values = dict(snap.values)
+                except Exception:
+                    pass
+            attestations = [r.model_dump() for r in self.audit_log.list_events(ticket_id)]
+            return {
+                "uri": uri,
+                "ticket_id": ticket_id,
+                "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
+                "implementation_spec": values.get("implementation_spec"),
+                "test_plan": values.get("test_plan"),
+                "design_audit_verdict": values.get("design_audit_verdict"),
+                "peer_review_result": values.get("peer_review_result"),
+                "verification_report": values.get("verification_report"),
+                "git_diff": values.get("latest_git_diff"),
+                "pr_url": values.get("pr_url"),
+                "attestations": attestations,
+            }
+
+        return self.read_resource(uri)
 
     def read_resource(self, uri: str) -> dict[str, Any]:
         if uri == "workflow://threads/active":
@@ -174,9 +232,87 @@ class BatutaControlService:
         return pending
 
     async def acall_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Async wrapper that offloads blocking graph resumes to a worker thread."""
+        """Async tool dispatcher supporting async-only checkpointers and non-blocking resumes."""
+        if name == "list_pending_approvals":
+            return {
+                "pending_approvals": [
+                    p.model_dump() for p in await self._acollect_pending_approvals()
+                ]
+            }
+
+        if name == "get_interrupt_context":
+            thread_id = str(arguments.get("thread_id") or "")
+            modality_raw = str(arguments.get("modality") or "cli")
+            modality: Literal["cli", "mobile", "voice"] = (
+                modality_raw if modality_raw in ("cli", "mobile", "voice") else "cli"  # type: ignore[assignment]
+            )
+            payload = await self._aextract_interrupt_payload(thread_id)
+            if payload is None:
+                raise KeyError(f"No pending HITL interrupt found for thread_id={thread_id}")
+            return {
+                "payload": payload.model_dump(),
+                "formatted_summary": format_interrupt_for_modality(payload, modality=modality),
+            }
+
         if name == "submit_human_decision":
-            return await asyncio.to_thread(self.call_tool, name, arguments)
+            thread_id = str(arguments.get("thread_id") or "")
+            action = str(arguments.get("action") or "")
+            reviewer = str(arguments.get("reviewer_identity") or "").strip()
+            feedback = arguments.get("feedback")
+
+            if not reviewer:
+                raise ValueError("reviewer_identity is required and must be non-empty.")
+            if action not in ("APPROVE", "REVISE", "ABORT"):
+                raise ValueError(f"Invalid action: {action}")
+            if action == "REVISE" and not (feedback and str(feedback).strip()):
+                raise ValueError("feedback is required when action is REVISE.")
+
+            decision = HumanApprovalDecision(
+                thread_id=thread_id,
+                decision=action,  # type: ignore[arg-type]
+                reviewer_identity=reviewer,
+                revision_instructions=str(feedback) if feedback is not None else None,
+            )
+            self.register_thread(thread_id)
+            if hasattr(self.graph, "ainvoke"):
+                resumed: dict[str, Any] = await self.graph.ainvoke(
+                    Command(resume=decision.model_dump()),
+                    config={"configurable": {"thread_id": thread_id}},
+                )
+            else:
+                resumed = await asyncio.to_thread(
+                    self.graph.invoke,
+                    Command(resume=decision.model_dump()),
+                    {"configurable": {"thread_id": thread_id}},
+                )
+
+            ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
+                "batuta-"
+            )
+            if self.backlog_store.get_ticket(ticket_id) is not None:
+                if "__interrupt__" in resumed:
+                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+                elif resumed.get("pr_url"):
+                    self.backlog_store.update_status(
+                        ticket_id, "PR_READY", pr_url=resumed["pr_url"]
+                    )
+                elif resumed.get("status") == "FAILED":
+                    self.backlog_store.update_status(ticket_id, "FAILED")
+                else:
+                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+
+            attestations = resumed.get("attestation_records") or []
+            latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
+            out = {
+                "thread_id": thread_id,
+                "ticket_id": ticket_id,
+                "status": resumed.get("status"),
+                "pr_url": resumed.get("pr_url"),
+                "attestation_sha256": latest_hash,
+            }
+            self.publish_event("decision_submitted", out)
+            return out
+
         return self.call_tool(name, arguments)
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:

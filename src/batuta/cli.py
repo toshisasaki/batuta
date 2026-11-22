@@ -786,6 +786,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         checkpoints_db=args.checkpoints_db,
         knowledge_dir=args.knowledge_dir,
         governance_config=args.governance_config,
+        postgres_dsn=args.postgres_dsn,
     )
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -1018,6 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     scan_p.add_argument("--models-config", default="config/models.yaml")
     scan_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    scan_p.add_argument("--postgres-dsn", default=None)
     scan_p.add_argument("--publish-github-issues", action="store_true")
     scan_p.add_argument("--dry-run", action="store_true")
 
@@ -1030,6 +1032,7 @@ def build_parser() -> argparse.ArgumentParser:
     inj_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     inj_p.add_argument("--models-config", default="config/models.yaml")
     inj_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    inj_p.add_argument("--postgres-dsn", default=None)
     inj_p.add_argument("--dry-run", action="store_true")
 
     wrk_p = sub.add_parser("worker-once", help="Claim and execute the highest-priority queued item")
@@ -1071,10 +1074,12 @@ def build_parser() -> argparse.ArgumentParser:
     pm_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     pm_p.add_argument("--models-config", default="config/models.yaml")
     pm_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    pm_p.add_argument("--postgres-dsn", default=None)
     pm_p.add_argument("--dry-run", action="store_true")
 
     tel_p = sub.add_parser("telemetry", help="Print telemetry dashboard metrics")
     tel_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    tel_p.add_argument("--postgres-dsn", default=None)
     tel_p.add_argument("--export-jsonl", default=None)
 
     bench_p = sub.add_parser("benchmark", help="Run N-tier routing benchmark optimization suite")
@@ -1135,6 +1140,7 @@ def build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     st_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     st_p.add_argument("--governance-config", default="config/governance.yaml")
+    st_p.add_argument("--postgres-dsn", default=None)
     st_p.add_argument("--format", choices=["text", "json"], default="text")
 
     fix_p = sub.add_parser("fix", help="Run an ad-hoc governed fix without writing a task JSON")

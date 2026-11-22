@@ -2,7 +2,7 @@ import asyncio
 import hmac
 import json
 import os
-from typing import Any, Self
+from typing import Any, Literal, Self
 from urllib.parse import parse_qs, unquote
 
 from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
@@ -10,6 +10,21 @@ from batuta.dashboard import load_static_asset
 from batuta.governance.auth import ReviewerClaims, ReviewerTokenManager
 from batuta.mcp_server.protocol import McpJsonRpcHandler
 from batuta.mcp_server.service import BatutaControlService
+
+_ROLE_RANK: dict[str, int] = {
+    "operator": 1,
+    "reviewer": 2,
+    "admin": 3,
+}
+
+
+def _check_role_permission(
+    claims: ReviewerClaims | None,
+    required: Literal["operator", "reviewer", "admin"],
+) -> bool:
+    if claims is None:
+        return True
+    return _ROLE_RANK.get(claims.role, 0) >= _ROLE_RANK[required]
 
 
 class BatutaControlHttpServer:
@@ -157,8 +172,42 @@ class BatutaControlHttpServer:
                 if claims is not None and req_json.get("method") == "tools/call":
                     params = req_json.get("params") or {}
                     tool_name = str(params.get("name") or "")
+                    args = dict(params.get("arguments") or {})
+                    if tool_name == "submit_human_decision" and not _check_role_permission(
+                        claims, "reviewer"
+                    ):
+                        await self._send_json(
+                            writer,
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_json.get("id"),
+                                "error": {
+                                    "code": -32003,
+                                    "message": "Insufficient token role: reviewer or admin required",
+                                },
+                            },
+                        )
+                        return
+                    if tool_name == "review_knowledge_entry":
+                        req_role: Literal["reviewer", "admin"] = (
+                            "admin" if str(args.get("action") or "") == "PRUNE" else "reviewer"
+                        )
+                        if not _check_role_permission(claims, req_role):
+                            await self._send_json(
+                                writer,
+                                200,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_json.get("id"),
+                                    "error": {
+                                        "code": -32003,
+                                        "message": f"Insufficient token role: {req_role} required",
+                                    },
+                                },
+                            )
+                            return
                     if tool_name in ("submit_human_decision", "review_knowledge_entry"):
-                        args = dict(params.get("arguments") or {})
                         args["reviewer_identity"] = claims.sub
                         params["arguments"] = args
                         req_json["params"] = params
@@ -167,7 +216,7 @@ class BatutaControlHttpServer:
                 return
 
             if method == "GET" and path == "/sse":
-                pending = self.service.call_tool("list_pending_approvals", {})
+                pending = await self.service.acall_tool("list_pending_approvals", {})
                 initial_events = (
                     "event: endpoint\ndata: /mcp\n\n"
                     f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n"
@@ -223,20 +272,22 @@ class BatutaControlHttpServer:
                 ticket_id = unquote(
                     path.removeprefix("/api/v1/tickets/").removesuffix("/audit-bundle")
                 )
-                bundle = self.service.read_resource(f"workflow://tickets/{ticket_id}/audit-bundle")
+                bundle = await self.service.aread_resource(
+                    f"workflow://tickets/{ticket_id}/audit-bundle"
+                )
                 await self._send_json(writer, 200, bundle)
                 return
 
             if method == "GET" and path == "/api/v1/approvals":
                 await self._send_json(
-                    writer, 200, self.service.call_tool("list_pending_approvals", {})
+                    writer, 200, await self.service.acall_tool("list_pending_approvals", {})
                 )
                 return
 
             if method == "GET" and path.startswith("/api/v1/interrupts/"):
                 thread_id = unquote(path.removeprefix("/api/v1/interrupts/"))
                 try:
-                    ctx = self.service.call_tool(
+                    ctx = await self.service.acall_tool(
                         "get_interrupt_context", {"thread_id": thread_id, "modality": "mobile"}
                     )
                     await self._send_json(writer, 200, ctx)
@@ -249,6 +300,13 @@ class BatutaControlHttpServer:
                 and path.startswith("/api/v1/approvals/")
                 and path.endswith("/decide")
             ):
+                if not _check_role_permission(claims, "reviewer"):
+                    await self._send_json(
+                        writer,
+                        403,
+                        {"error": "Insufficient token role: reviewer or admin required"},
+                    )
+                    return
                 thread_id = unquote(path.removeprefix("/api/v1/approvals/").removesuffix("/decide"))
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
                 body["thread_id"] = thread_id
@@ -263,25 +321,25 @@ class BatutaControlHttpServer:
 
             if method == "POST" and path == "/api/v1/features":
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = self.service.call_tool("inject_priority_feature", body)
+                res = await self.service.acall_tool("inject_priority_feature", body)
                 await self._send_json(writer, 200, res)
                 return
 
             if method == "POST" and path == "/api/v1/workers/preempt":
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = self.service.call_tool("pause_or_preempt_worker", body)
+                res = await self.service.acall_tool("pause_or_preempt_worker", body)
                 await self._send_json(writer, 200, res)
                 return
 
             if method == "GET" and path == "/api/v1/backlog":
                 await self._send_json(
-                    writer, 200, self.service.read_resource("workflow://backlog/queue")
+                    writer, 200, await self.service.aread_resource("workflow://backlog/queue")
                 )
                 return
 
             if method == "GET" and path == "/api/v1/knowledge/status":
                 await self._send_json(
-                    writer, 200, self.service.read_resource("knowledge://store/status")
+                    writer, 200, await self.service.aread_resource("knowledge://store/status")
                 )
                 return
 
@@ -292,10 +350,20 @@ class BatutaControlHttpServer:
             ):
                 entry_id = unquote(path.removeprefix("/api/v1/knowledge/").removesuffix("/review"))
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
+                req_k_role: Literal["reviewer", "admin"] = (
+                    "admin" if str(body.get("action") or "") == "PRUNE" else "reviewer"
+                )
+                if not _check_role_permission(claims, req_k_role):
+                    await self._send_json(
+                        writer,
+                        403,
+                        {"error": f"Insufficient token role: {req_k_role} required"},
+                    )
+                    return
                 body["entry_id"] = entry_id
                 if claims is not None:
                     body["reviewer_identity"] = claims.sub
-                res = self.service.call_tool("review_knowledge_entry", body)
+                res = await self.service.acall_tool("review_knowledge_entry", body)
                 await self._send_json(writer, 200, res)
                 return
 
@@ -325,6 +393,7 @@ class BatutaControlHttpServer:
             200: "OK",
             400: "Bad Request",
             401: "Unauthorized",
+            403: "Forbidden",
             404: "Not Found",
             500: "Internal Server Error",
             503: "Service Unavailable",
