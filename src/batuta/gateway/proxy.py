@@ -2,11 +2,16 @@ import asyncio
 import json
 import os
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+from batuta.gateway.model_registry import (
+    ModelBindingMetadata,
+    ModelRegistry,
+    active_telemetry_context,
+)
 
 
 @dataclass
@@ -16,6 +21,8 @@ class _SessionRouting:
     rank: int
     agent_name: str | None = "implementer_coder"
     escalated_from_rank: int | None = None
+    ticket_id: str | None = None
+    thread_id: str | None = None
 
 
 class ModelGatewayProxy:
@@ -50,6 +57,8 @@ class ModelGatewayProxy:
         escalated_from_rank: int | None = None,
         agent_name: str | None = "implementer_coder",
         token: str | None = None,
+        ticket_id: str | None = None,
+        thread_id: str | None = None,
     ) -> str:
         existing = self._sessions_by_id.get(session_id)
         active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
@@ -59,6 +68,8 @@ class ModelGatewayProxy:
             rank=rank,
             agent_name=agent_name,
             escalated_from_rank=escalated_from_rank,
+            ticket_id=ticket_id,
+            thread_id=thread_id,
         )
         self._sessions_by_id[session_id] = routing
         self._sessions_by_token[active_token] = routing
@@ -181,20 +192,42 @@ class ModelGatewayProxy:
                 response_format = payload.get("response_format")
                 stream = bool(payload.get("stream", False))
 
-                try:
-                    response_json, metadata = await self.model_registry.achat_completion(
-                        requested_rank=routing.rank,
-                        messages=messages,
-                        agent_name=routing.agent_name,
-                        escalated_from_rank=routing.escalated_from_rank,
-                        temperature=temperature,
-                        response_format=response_format,
+                tel_cm = (
+                    active_telemetry_context(
+                        ticket_id=routing.ticket_id,
+                        thread_id=routing.thread_id or f"batuta-{routing.ticket_id}",
+                        phase="IMPLEMENT",
                     )
-                    self._last_metadata[routing.session_id] = metadata
-                    if stream:
-                        await self._send_sse_completion(writer, response_json)
-                    else:
-                        await self._send_json(writer, 200, response_json)
+                    if routing.ticket_id
+                    else nullcontext()
+                )
+                try:
+                    with tel_cm:
+                        if stream:
+                            (
+                                chunk_iter,
+                                metadata,
+                            ) = await self.model_registry.achat_completion_stream(
+                                requested_rank=routing.rank,
+                                messages=messages,
+                                agent_name=routing.agent_name,
+                                escalated_from_rank=routing.escalated_from_rank,
+                                temperature=temperature,
+                                response_format=response_format,
+                            )
+                            self._last_metadata[routing.session_id] = metadata
+                            await self._send_sse_stream(writer, chunk_iter)
+                        else:
+                            response_json, metadata = await self.model_registry.achat_completion(
+                                requested_rank=routing.rank,
+                                messages=messages,
+                                agent_name=routing.agent_name,
+                                escalated_from_rank=routing.escalated_from_rank,
+                                temperature=temperature,
+                                response_format=response_format,
+                            )
+                            self._last_metadata[routing.session_id] = metadata
+                            await self._send_json(writer, 200, response_json)
                 except Exception as exc:
                     await self._send_json(writer, 502, {"error": str(exc)})
                 return
@@ -211,6 +244,30 @@ class ModelGatewayProxy:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    @staticmethod
+    async def _send_sse_stream(writer: asyncio.StreamWriter, chunk_iter: Any) -> None:
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head)
+        await writer.drain()
+
+        try:
+            async for chunk in chunk_iter:
+                frame = f"data: {json.dumps(chunk)}\n\n".encode()
+                writer.write(frame)
+                await writer.drain()
+        except Exception as exc:
+            err_frame = f"data: {json.dumps({'error': str(exc)})}\n\n".encode()
+            writer.write(err_frame)
+            await writer.drain()
+        finally:
+            writer.write(b"data: [DONE]\n\n")
+            await writer.drain()
 
     @staticmethod
     async def _send_sse_completion(

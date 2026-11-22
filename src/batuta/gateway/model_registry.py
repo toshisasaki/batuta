@@ -5,7 +5,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -96,21 +96,35 @@ def estimate_call_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
 ) -> float:
-    """Estimates USD cost for a completion call using configured or tier-default per-1k rates."""
+    """Estimates USD cost using explicit rates, local $0, dynamic litellm.model_cost, or tier defaults."""
     if (
         endpoint.cost_per_1k_input_tokens is not None
         and endpoint.cost_per_1k_output_tokens is not None
     ):
         in_rate = endpoint.cost_per_1k_input_tokens
         out_rate = endpoint.cost_per_1k_output_tokens
-    elif (
+        return (prompt_tokens / 1000.0) * in_rate + (completion_tokens / 1000.0) * out_rate
+
+    if (
         endpoint.provider == "openai_compatible"
         and endpoint.base_url
         and ("localhost" in endpoint.base_url or "127.0.0.1" in endpoint.base_url)
     ):
-        in_rate, out_rate = 0.0, 0.0
-    else:
-        in_rate, out_rate = _DEFAULT_TIER_RATES_PER_1K.get(rank, (0.003, 0.015))
+        return 0.0
+
+    cost_map = getattr(litellm, "model_cost", None)
+    if isinstance(cost_map, dict):
+        for key in (f"{endpoint.provider}/{endpoint.model}", endpoint.model):
+            info = cost_map.get(key)
+            if isinstance(info, dict):
+                in_per_tok = info.get("input_cost_per_token")
+                out_per_tok = info.get("output_cost_per_token")
+                if in_per_tok is not None and out_per_tok is not None:
+                    return (
+                        float(in_per_tok) * prompt_tokens + float(out_per_tok) * completion_tokens
+                    )
+
+    in_rate, out_rate = _DEFAULT_TIER_RATES_PER_1K.get(rank, (0.003, 0.015))
     return (prompt_tokens / 1000.0) * in_rate + (completion_tokens / 1000.0) * out_rate
 
 
@@ -468,3 +482,108 @@ class ModelRegistry:
             duration_ms=(time.monotonic() - t0) * 1000.0,
         )
         return resp, meta
+
+    async def achat_completion_stream(
+        self,
+        requested_rank: int,
+        messages: list[dict[str, Any]],
+        agent_name: str | None = None,
+        escalated_from_rank: int | None = None,
+        temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
+    ) -> tuple[AsyncIterator[dict[str, Any]], ModelBindingMetadata]:
+        """Streams SSE completion chunks while recording exact or estimated token telemetry."""
+        self._check_breaker()
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
+        effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
+
+        async def _call(endpoint: ModelEndpointConfig) -> Any:
+            params = self.format_litellm_params(endpoint)
+            kwargs: dict[str, Any] = {
+                **params,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+            return await litellm.acompletion(**kwargs)
+
+        raw_stream, meta = await self.invoke_with_failover_async(
+            requested_rank=effective_rank,
+            caller=_call,
+            escalated_from_rank=escalated_from_rank,
+        )
+
+        async def _metered_stream() -> AsyncIterator[dict[str, Any]]:
+            accumulated_parts: list[str] = []
+            seen_usage: dict[str, Any] = {}
+            try:
+                if hasattr(raw_stream, "__aiter__"):
+                    async for raw_chunk in raw_stream:
+                        chunk = (
+                            raw_chunk.model_dump()
+                            if hasattr(raw_chunk, "model_dump")
+                            else (
+                                dict(raw_chunk)
+                                if isinstance(raw_chunk, dict)
+                                else _normalize_litellm_response(raw_chunk)
+                            )
+                        )
+                        if chunk.get("usage"):
+                            seen_usage = dict(chunk["usage"])
+                        for ch in chunk.get("choices") or []:
+                            delta = ch.get("delta") or ch.get("message") or {}
+                            if isinstance(delta, dict) and delta.get("content"):
+                                accumulated_parts.append(str(delta["content"]))
+                        yield chunk
+                else:
+                    norm = _normalize_litellm_response(raw_stream)
+                    if norm.get("usage"):
+                        seen_usage = dict(norm["usage"])
+                    choices = norm.get("choices") or []
+                    first = choices[0] if choices else {}
+                    msg = first.get("message") or {}
+                    content = str(msg.get("content", ""))
+                    if content:
+                        accumulated_parts.append(content)
+                    yield {
+                        "id": norm.get("id", "chatcmpl-batuta"),
+                        "object": "chat.completion.chunk",
+                        "model": norm.get("model", meta.resolved_model),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": content},
+                                "finish_reason": first.get("finish_reason", "stop"),
+                            }
+                        ],
+                        "usage": seen_usage or None,
+                    }
+            finally:
+                accumulated_text = "".join(accumulated_parts)
+                prompt_tokens = int(seen_usage.get("prompt_tokens") or 0)
+                completion_tokens = int(seen_usage.get("completion_tokens") or 0)
+                if prompt_tokens == 0 and completion_tokens == 0:
+                    prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                    prompt_tokens = max(1, prompt_chars // 4) if prompt_chars else 0
+                    completion_tokens = max(1, len(accumulated_text) // 4)
+                synthetic_resp = {
+                    "choices": [{"message": {"content": accumulated_text}}],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                    },
+                }
+                self._record_completion_telemetry(
+                    messages=messages,
+                    response=synthetic_resp,
+                    metadata=meta,
+                    agent_name=agent_name,
+                    started_iso=started_iso,
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+
+        return _metered_stream(), meta
