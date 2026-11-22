@@ -47,6 +47,7 @@ from batuta.mcp_server.http_server import BatutaControlHttpServer
 from batuta.mcp_server.protocol import McpJsonRpcHandler, run_stdio_server
 from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
+from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
 from batuta.telemetry.store import TelemetryStore
 from batuta.triage.file_finder import discover_relevant_files
@@ -896,6 +897,34 @@ def _cmd_token(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_sandbox(args: argparse.Namespace) -> int:
+    if args.sandbox_command == "build":
+        res = build_sandbox_image(
+            profile=args.profile,
+            tag=args.tag,
+            docker_dir=args.docker_dir,
+            dry_run=args.dry_run,
+        )
+        print(
+            json.dumps(
+                {
+                    "event": "sandbox_build_complete",
+                    "profile": args.profile,
+                    "command": res.command,
+                    "exit_code": res.exit_code,
+                    "stdout": res.stdout.strip(),
+                    "stderr": res.stderr.strip(),
+                },
+                indent=2,
+            )
+        )
+        return 0 if res.exit_code == 0 else res.exit_code
+    if args.sandbox_command == "inspect":
+        print(json.dumps(inspect_sandbox_config(args.sandbox_config), indent=2))
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1085,6 +1114,21 @@ def build_parser() -> argparse.ArgumentParser:
     tok_issue.add_argument("--auth-token", default=None)
     tok_issue.add_argument("--format", choices=["text", "json"], default="text")
 
+    sb_p = sub.add_parser("sandbox", help="Build and inspect sandbox container profiles")
+    sb_sub = sb_p.add_subparsers(dest="sandbox_command", required=True)
+    sb_build = sb_sub.add_parser("build", help="Build a hardened Batuta sandbox container image")
+    sb_build.add_argument(
+        "--profile",
+        choices=["python", "node", "rust", "go", "polyglot"],
+        default="python",
+    )
+    sb_build.add_argument("--tag", default=None)
+    sb_build.add_argument("--docker-dir", default="docker")
+    sb_build.add_argument("--dry-run", action="store_true")
+
+    sb_insp = sb_sub.add_parser("inspect", help="Inspect active sandbox configuration & image")
+    sb_insp.add_argument("--sandbox-config", default="config/sandbox.yaml")
+
     return parser
 
 
@@ -1123,6 +1167,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_fix(args))
     if args.command == "token":
         return _cmd_token(args)
+    if args.command == "sandbox":
+        return _cmd_sandbox(args)
     return 1
 
 

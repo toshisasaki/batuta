@@ -310,13 +310,21 @@ class SandboxManager:
             env=self.sanitize_env(env),
             check=False,
         )
+        stderr = proc.stderr
         if proc.returncode == 0:
             session.container_running = True
+        elif "Unable to find image" in stderr or "pull access denied" in stderr:
+            image = self.config["drivers"]["docker"].get("image", "batuta-sandbox:latest")
+            profile = self.config["drivers"]["docker"].get("profile", "python")
+            stderr = (
+                f"{stderr.rstrip()}\nHint: Build the local sandbox image first via: "
+                f"batuta sandbox build --profile {profile} --tag {image}"
+            )
         return CommandResult(
             command=run_cmd,
             exit_code=proc.returncode,
             stdout=proc.stdout,
-            stderr=proc.stderr,
+            stderr=stderr,
         )
 
     def exec_in_sandbox(

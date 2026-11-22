@@ -20,6 +20,19 @@ RUN chmod 0644 /etc/batuta/semgrep-rules.yaml
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
+ARG PROFILE=python
+RUN set -eux; \
+    if [ "$PROFILE" = "node" ] || [ "$PROFILE" = "polyglot" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*; \
+        npm install -g typescript eslint; \
+    fi; \
+    if [ "$PROFILE" = "go" ] || [ "$PROFILE" = "polyglot" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    if [ "$PROFILE" = "rust" ] || [ "$PROFILE" = "polyglot" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends cargo rustc clippy && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 RUN groupadd -g 10001 batuta && useradd -u 10001 -g batuta -m -s /bin/bash batuta
 WORKDIR /workspace
 RUN chown batuta:batuta /workspace

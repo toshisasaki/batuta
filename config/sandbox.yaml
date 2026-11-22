@@ -4,6 +4,7 @@ gvisor_enabled: true
 drivers:
   docker:
     runtime: runsc
+    profile: python
     image: batuta-sandbox:latest
     network_mode: none
     read_only: true
