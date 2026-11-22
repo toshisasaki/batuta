@@ -9,10 +9,14 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
+from batuta.deliberation.peer_review import PostImplementationPeerReviewer
+from batuta.deliberation.schemas import ImplementationSpec, TestPlan
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
 from batuta.graph.state import (
     BatutaPhase1State,
+    BatutaWorkflowState,
     HumanApprovalDecision,
     InterruptReviewPayload,
     Phase1TaskInput,
@@ -38,6 +42,34 @@ class WorkflowDependencies:
     driver_override: DriverKind | None = None
     persist_knowledge: bool = True
     dry_run_vcs: bool = False
+    deliberation_orchestrator: BatutaGroupChatOrchestrator | None = None
+    peer_reviewer: PostImplementationPeerReviewer | None = None
+
+
+def route_after_deliberation(
+    state: BatutaWorkflowState,
+) -> Literal["provision_sandbox", "hitl_escalation"]:
+    """Routes to sandbox provisioning ONLY when unanimous 3-way sign-off holds with no breaking change."""
+    delib = state.get("deliberation_result") or {}
+    if delib.get("converged") is True and not delib.get("requires_breaking_change_hitl", False):
+        return "provision_sandbox"
+    return "hitl_escalation"
+
+
+def route_after_peer_review(
+    state: BatutaWorkflowState,
+    max_peer_rejections: int = 2,
+) -> Literal["publish_draft_pr", "peer_review_rework", "hitl_escalation"]:
+    """Routes after post-implementation Security + QA diff review."""
+    review = state.get("peer_review_result") or {}
+    if review.get("approved") is True:
+        return "publish_draft_pr"
+
+    rejections = state.get("peer_review_rejections", 0)
+    max_attempts = state["task"].get("max_attempts", 3)
+    if rejections >= max_peer_rejections or state["attempt_number"] >= max_attempts:
+        return "hitl_escalation"
+    return "peer_review_rework"
 
 
 def route_after_verification(
@@ -469,6 +501,611 @@ def build_phase1_graph(
     )
     builder.add_edge("retry_same_rank", "run_implementer")
     builder.add_edge("step_up_next_rank", "run_implementer")
+    builder.add_edge("publish_draft_pr", "run_retrospective")
+    builder.add_edge("run_retrospective", END)
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+def build_phase2_graph(
+    deps: WorkflowDependencies,
+    checkpointer: Any | None = None,
+) -> Any:
+    """Compiles the Phase 2 LangGraph state machine with Deliberation Plane & Peer Review Gate."""
+    orchestrator = deps.deliberation_orchestrator or BatutaGroupChatOrchestrator(
+        deps.model_registry, dry_run=deps.sandbox_manager.dry_run
+    )
+    reviewer = deps.peer_reviewer or PostImplementationPeerReviewer(
+        deps.model_registry, dry_run=deps.sandbox_manager.dry_run
+    )
+
+    def ingest_task(state: BatutaWorkflowState) -> dict[str, Any]:
+        task_obj = Phase1TaskInput(**state["task"])
+        return {
+            "task": task_obj.model_dump(),
+            "thread_id": state.get("thread_id") or f"batuta-{task_obj.ticket_id}",
+            "branch_name": state.get("branch_name") or f"batuta/{task_obj.ticket_id}",
+            "current_rank": task_obj.initial_rank,
+            "attempt_number": 1,
+            "failure_diagnostics": [],
+            "session_annotations": list(state.get("session_annotations") or []),
+            "escalated_from_rank": None,
+            "peer_review_rejections": 0,
+            "hitl_stage": None,
+            "status": "INGESTED",
+        }
+
+    def hydrate_context(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        target_files = task["target_files"]
+        repo_url = task["repo_url"]
+
+        blob_shas: dict[str, str] = {}
+        if Path(repo_url).exists():
+            blob_shas = deps.knowledge_store.compute_git_blob_shas(repo_url, target_files)
+
+        hydrated = deps.knowledge_store.hydrate_for_files(
+            target_files, current_blob_shas=blob_shas or None
+        )
+        quirks = deps.knowledge_store.load_quirks_markdown()
+
+        annotations = list(state.get("session_annotations") or [])
+        suspect_ids = [e.entry_id for e in hydrated["suspect"]]
+        if suspect_ids:
+            annotations.append(
+                deps.knowledge_store.record_annotation(
+                    phase="HYDRATE",
+                    attempt=state["attempt_number"],
+                    message=(
+                        f"Flagged SUSPECT knowledge entries on hydration: {', '.join(suspect_ids)}"
+                    ),
+                    target_files=target_files,
+                    suspect_entry_ids=suspect_ids,
+                )
+            )
+
+        return {
+            "hydrated_context": {
+                "active": [e.model_dump() for e in hydrated["active"]],
+                "suspect": [e.model_dump() for e in hydrated["suspect"]],
+                "quirks_markdown": quirks,
+            },
+            "session_annotations": annotations,
+            "status": "CONTEXT_HYDRATED",
+        }
+
+    def run_deliberation(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        repo_path = task["repo_url"] if Path(task["repo_url"]).exists() else None
+        result = orchestrator.run_debate(
+            ticket_id=task["ticket_id"],
+            title=task["title"],
+            description=task["description"],
+            target_files=task["target_files"],
+            repo_path=repo_path,
+            hydrated_context=state.get("hydrated_context"),
+            human_revision_notes=state.get("human_debate_guidance"),
+        )
+
+        annotations = list(state.get("session_annotations") or [])
+        for insight in result.discovered_insights:
+            annotations.append(
+                deps.knowledge_store.record_annotation(
+                    phase="DEBATE",
+                    attempt=state["attempt_number"],
+                    message=insight.summary,
+                    target_files=insight.target_files,
+                )
+            )
+
+        next_rank = state["current_rank"]
+        if result.implementation_spec is not None:
+            next_rank = min(
+                max(state["current_rank"], result.implementation_spec.implementer_min_rank),
+                deps.model_registry.max_rank,
+            )
+
+        hitl_stage: Literal["DEBATE_DEADLOCK", "BREAKING_CHANGE"] | None = None
+        if not result.converged:
+            hitl_stage = "DEBATE_DEADLOCK"
+        elif result.requires_breaking_change_hitl:
+            hitl_stage = "BREAKING_CHANGE"
+
+        status: Literal["SPEC_APPROVED", "DEBATING"] = (
+            "SPEC_APPROVED"
+            if (result.converged and not result.requires_breaking_change_hitl)
+            else "DEBATING"
+        )
+
+        return {
+            "deliberation_result": result.model_dump(),
+            "implementation_spec": (
+                result.implementation_spec.model_dump() if result.implementation_spec else None
+            ),
+            "test_plan": result.test_plan.model_dump() if result.test_plan else None,
+            "design_audit_verdict": (
+                result.audit_verdict.model_dump() if result.audit_verdict else None
+            ),
+            "current_rank": next_rank,
+            "hitl_stage": hitl_stage,
+            "session_annotations": annotations,
+            "status": status,
+        }
+
+    def provision_sandbox(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        ticket_id = task["ticket_id"]
+        branch_name = state["branch_name"]
+
+        if deps.sandbox_manager.dry_run:
+            ws_path = tempfile.mkdtemp(prefix=f"batuta-dryrun-{ticket_id}-")
+            ephemeral = True
+        else:
+            ws_path = deps.sandbox_manager.prepare_workspace(
+                repo_url=task["repo_url"],
+                base_branch=task.get("base_branch", "main"),
+                branch_name=branch_name,
+                ticket_id=ticket_id,
+            )
+            ephemeral = True
+
+        socket_dir = str(deps.proxy.socket_dir) if deps.proxy and deps.proxy.socket_dir else None
+        session = deps.sandbox_manager.provision(
+            ticket_id=ticket_id,
+            workspace_path=ws_path,
+            branch_name=branch_name,
+            driver=deps.driver_override,
+            proxy_socket_dir=socket_dir,
+            ephemeral_workspace=ephemeral,
+        )
+        return {
+            "sandbox_id": session.sandbox_id,
+            "workspace_path": session.workspace_path,
+            "status": "SANDBOX_READY",
+        }
+
+    def run_implementer(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        sandbox_id = state["sandbox_id"]
+        assert sandbox_id is not None
+
+        patch_result = deps.coding_harness.execute_patch(
+            ticket_id=task["ticket_id"],
+            title=task["title"],
+            description=task["description"],
+            target_files=task["target_files"],
+            current_rank=state["current_rank"],
+            attempt_number=state["attempt_number"],
+            sandbox_manager=deps.sandbox_manager,
+            session_id=sandbox_id,
+            model_registry=deps.model_registry,
+            proxy=deps.proxy,
+            hydrated_context=state.get("hydrated_context"),
+            failure_diagnostics=state.get("failure_diagnostics") or None,
+            escalated_from_rank=state.get("escalated_from_rank"),
+            implementation_spec=state.get("implementation_spec"),
+            test_plan=state.get("test_plan"),
+        )
+
+        annotations = list(state.get("session_annotations") or [])
+        for insight in patch_result.discovered_insights:
+            annotations.append(
+                deps.knowledge_store.record_annotation(
+                    phase="IMPLEMENT",
+                    attempt=state["attempt_number"],
+                    message=insight.summary,
+                    target_files=insight.target_files,
+                )
+            )
+
+        return {
+            "patch_result": patch_result.model_dump(),
+            "session_annotations": annotations,
+            "status": "IMPLEMENTING",
+        }
+
+    def run_verification(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        sandbox_id = state["sandbox_id"]
+        assert sandbox_id is not None
+
+        report = deps.gate_runner.run_in_sandbox(
+            ticket_id=task["ticket_id"],
+            attempt_number=state["attempt_number"],
+            current_rank=state["current_rank"],
+            task=task,
+            sandbox_manager=deps.sandbox_manager,
+            session_id=sandbox_id,
+            model_registry=deps.model_registry,
+            test_plan=state.get("test_plan"),
+        )
+        report_dict = report.model_dump()
+        next_route = route_after_verification(
+            {**state, "verification_report": report_dict},
+            max_configured_rank=deps.model_registry.max_rank,
+        )
+        hitl_stage = "VERIFICATION" if next_route == "hitl_escalation" else None
+        return {
+            "verification_report": report_dict,
+            "hitl_stage": hitl_stage,
+            "status": "VERIFYING",
+        }
+
+    def retry_same_rank(state: BatutaWorkflowState) -> dict[str, Any]:
+        update = apply_retry_transition(
+            state, step_up=False, max_configured_rank=deps.model_registry.max_rank
+        )
+        update["escalated_from_rank"] = None
+        return update
+
+    def step_up_next_rank(state: BatutaWorkflowState) -> dict[str, Any]:
+        prev_rank = state["current_rank"]
+        update = apply_retry_transition(
+            state, step_up=True, max_configured_rank=deps.model_registry.max_rank
+        )
+        update["escalated_from_rank"] = prev_rank
+        return update
+
+    def run_peer_review(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        spec_dict = state.get("implementation_spec")
+        tp_dict = state.get("test_plan")
+        assert spec_dict is not None and tp_dict is not None
+        spec = ImplementationSpec(**spec_dict)
+        test_plan = TestPlan(**tp_dict)
+
+        review = reviewer.review_patch(
+            ticket_id=task["ticket_id"],
+            workspace_path=state.get("workspace_path") or ".",
+            spec=spec,
+            test_plan=test_plan,
+            patch_result=state.get("patch_result") or {},
+            verification_report=state.get("verification_report") or {},
+            hydrated_context=state.get("hydrated_context"),
+        )
+
+        annotations = list(state.get("session_annotations") or [])
+        for insight in review.discovered_insights:
+            annotations.append(
+                deps.knowledge_store.record_annotation(
+                    phase="CODE_REVIEW",
+                    attempt=state["attempt_number"],
+                    message=insight.summary,
+                    target_files=insight.target_files,
+                )
+            )
+
+        rejections = state.get("peer_review_rejections", 0) + (0 if review.approved else 1)
+        return {
+            "peer_review_result": review.model_dump(),
+            "peer_review_rejections": rejections,
+            "hitl_stage": None if review.approved else "PEER_REVIEW",
+            "session_annotations": annotations,
+            "status": "PEER_APPROVED" if review.approved else "CODE_REVIEW",
+        }
+
+    def peer_review_rework(state: BatutaWorkflowState) -> dict[str, Any]:
+        review = state.get("peer_review_result") or {}
+        next_attempt = state["attempt_number"] + 1
+        prev_rank = state["current_rank"]
+        next_rank = (
+            min(prev_rank + 1, deps.model_registry.max_rank)
+            if prev_rank < deps.model_registry.max_rank
+            else prev_rank
+        )
+        remediation = list(review.get("actionable_remediation") or [])
+        annotations = list(state.get("session_annotations") or [])
+        for item in remediation:
+            annotations.append({"attempt": state["attempt_number"], "peer_review": item})
+        return {
+            "attempt_number": next_attempt,
+            "current_rank": next_rank,
+            "escalated_from_rank": prev_rank if next_rank > prev_rank else None,
+            "failure_diagnostics": remediation,
+            "session_annotations": annotations,
+            "status": "IMPLEMENTING",
+        }
+
+    def publish_draft_pr(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        patch_result = state.get("patch_result") or {}
+        routing = ModelBindingMetadata(**patch_result["model_routing"])
+        workspace_path = state.get("workspace_path") or "."
+
+        pr_url = deps.pr_publisher.publish(
+            workspace_path=workspace_path,
+            branch_name=state["branch_name"],
+            base_branch=task.get("base_branch", "main"),
+            ticket_id=task["ticket_id"],
+            title=task["title"],
+            routing=routing,
+            attempt_number=state["attempt_number"],
+            verification_report=state.get("verification_report"),
+            patch_result=patch_result,
+            deliberation_result=state.get("deliberation_result"),
+            peer_review_result=state.get("peer_review_result"),
+            dry_run=deps.dry_run_vcs,
+        )
+        if state.get("sandbox_id"):
+            deps.sandbox_manager.destroy(state["sandbox_id"])  # type: ignore[arg-type]
+
+        return {
+            "pr_url": pr_url,
+            "status": "PR_CREATED",
+        }
+
+    def hitl_escalation(
+        state: BatutaWorkflowState,
+    ) -> Command[Literal["run_deliberation", "provision_sandbox", "run_retrospective"]]:
+        task = state["task"]
+        stage = state.get("hitl_stage")
+        report = state.get("verification_report") or {}
+        gate_results = report.get("gate_results") or []
+        gitleaks_failed = any(
+            g.get("gate_name") == "GITLEAKS_SECRETS" and not g.get("passed", True)
+            for g in gate_results
+        )
+
+        if state.get("sandbox_id"):
+            deps.sandbox_manager.destroy(state["sandbox_id"])  # type: ignore[arg-type]
+
+        delib = state.get("deliberation_result") or {}
+        spec = state.get("implementation_spec") or {}
+        review = state.get("peer_review_result") or {}
+        patch_result = state.get("patch_result") or {}
+        mod_files = patch_result.get("modified_files") or []
+
+        if stage == "DEBATE_DEADLOCK":
+            risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "HIGH"
+            trigger_reason = (
+                delib.get("deadlock_reason")
+                or "Deliberation reached 6-turn limit without unanimous 3-way sign-off."
+            )
+            security_summary = (state.get("design_audit_verdict") or {}).get(
+                "veto_reason"
+            ) or "Design consensus not reached."
+        elif stage == "BREAKING_CHANGE":
+            risk_level = "HIGH"
+            trigger_reason = (
+                "Lead Architect flagged breaking_change=True; explicit human approval required "
+                "before sandboxed implementation."
+            )
+            security_summary = (state.get("design_audit_verdict") or {}).get(
+                "standards_compliance_notes"
+            ) or "Pre-implementation design approved."
+        elif stage == "PEER_REVIEW":
+            risk_level = "CRITICAL" if review.get("vetoed") else "HIGH"
+            trigger_reason = (
+                f"Post-implementation peer review rejected diff "
+                f"({state.get('peer_review_rejections', 0)} rejection(s))."
+            )
+            rems = review.get("actionable_remediation") or []
+            security_summary = "; ".join(rems) if rems else "Peer review rejected diff."
+        elif gitleaks_failed:
+            risk_level = "CRITICAL"
+            trigger_reason = (
+                "GITLEAKS_SECRETS detected exposed secret in workspace; branch push blocked."
+            )
+            diags = report.get("actionable_fix_diagnostics") or []
+            security_summary = "; ".join(diags) if diags else "Secret leak detected."
+        else:
+            risk_level = "HIGH"
+            trigger_reason = (
+                f"Verification failed after {state['attempt_number']} attempts "
+                f"(rank={state['current_rank']})."
+            )
+            diags = report.get("actionable_fix_diagnostics") or []
+            security_summary = "; ".join(diags) if diags else "No diagnostics."
+
+        arch_summary = spec.get("architectural_summary") or (
+            f"Target files: {', '.join(task['target_files'])}"
+        )
+        payload = InterruptReviewPayload(
+            thread_id=state["thread_id"],
+            ticket_id=task["ticket_id"],
+            trigger_reason=trigger_reason,
+            risk_level=risk_level,
+            architectural_summary=arch_summary,
+            security_verdict_summary=security_summary,
+            diff_stat_summary=f"Modified {len(mod_files)} file(s): {', '.join(mod_files)}",
+        )
+
+        raw_decision = interrupt(payload.model_dump())
+        decision = HumanApprovalDecision(**raw_decision)
+
+        if decision.decision == "ABORT":
+            return Command(
+                goto="run_retrospective",
+                update={
+                    "hitl_decision": decision.model_dump(),
+                    "status": "FAILED",
+                },
+            )
+
+        if stage == "BREAKING_CHANGE" and decision.decision == "APPROVE":
+            return Command(
+                goto="provision_sandbox",
+                update={
+                    "hitl_decision": decision.model_dump(),
+                    "hitl_stage": None,
+                    "status": "SPEC_APPROVED",
+                },
+            )
+
+        if stage == "DEBATE_DEADLOCK" and decision.decision == "REVISE":
+            return Command(
+                goto="run_deliberation",
+                update={
+                    "hitl_decision": decision.model_dump(),
+                    "human_debate_guidance": decision.revision_instructions,
+                    "hitl_stage": None,
+                    "status": "DEBATING",
+                },
+            )
+
+        if (
+            stage in ("VERIFICATION", "PEER_REVIEW")
+            and decision.decision == "REVISE"
+            and not gitleaks_failed
+        ):
+            new_diags = list(state.get("failure_diagnostics") or [])
+            if decision.revision_instructions:
+                new_diags.append(f"[HITL_REVISION]: {decision.revision_instructions}")
+            return Command(
+                goto="provision_sandbox",
+                update={
+                    "hitl_decision": decision.model_dump(),
+                    "failure_diagnostics": new_diags,
+                    "attempt_number": 1,
+                    "peer_review_rejections": 0,
+                    "hitl_stage": None,
+                    "status": "IMPLEMENTING",
+                },
+            )
+
+        return Command(
+            goto="run_retrospective",
+            update={
+                "hitl_decision": decision.model_dump(),
+                "status": "ESCALATED_HITL",
+            },
+        )
+
+    def run_retrospective(state: BatutaWorkflowState) -> dict[str, Any]:
+        task = state["task"]
+        ticket_id = task["ticket_id"]
+        delib = state.get("deliberation_result") or {}
+        patch_result = state.get("patch_result") or {}
+        report = state.get("verification_report") or {}
+        review = state.get("peer_review_result") or {}
+        hydrated = state.get("hydrated_context") or {}
+
+        insights: list[CandidateInsight] = []
+        for source in (delib, patch_result, report, review):
+            for item in source.get("discovered_insights") or []:
+                insights.append(CandidateInsight(**item))
+
+        if report and not report.get("overall_passed") and not insights:
+            diags = report.get("actionable_fix_diagnostics") or []
+            if diags:
+                insights.append(
+                    CandidateInsight(
+                        category="FAILURE_LESSON",
+                        target_files=task["target_files"],
+                        summary=f"Verification failed on {ticket_id} (attempt {state['attempt_number']})",
+                        evidence="; ".join(diags)[:400],
+                    )
+                )
+
+        invalidated_ids = list(
+            dict.fromkeys(
+                [
+                    *(delib.get("invalidated_knowledge_ids") or []),
+                    *(patch_result.get("invalidated_knowledge_ids") or []),
+                    *(report.get("invalidated_knowledge_ids") or []),
+                    *(review.get("invalidated_knowledge_ids") or []),
+                ]
+            )
+        )
+        validated_ids: list[str] = []
+        if state.get("pr_url"):
+            for bucket in ("active", "suspect"):
+                for entry in hydrated.get(bucket) or []:
+                    eid = entry.get("entry_id")
+                    if eid and eid not in invalidated_ids:
+                        validated_ids.append(eid)
+
+        deps.knowledge_store.record_file_touch(
+            touched_files=task["target_files"],
+            referenced_entry_ids=validated_ids,
+        )
+
+        blob_shas: dict[str, str] = {}
+        repo_candidate = state.get("workspace_path") or task.get("repo_url")
+        if repo_candidate and Path(repo_candidate).exists():
+            blob_shas = deps.knowledge_store.compute_git_blob_shas(
+                repo_candidate, task["target_files"]
+            )
+
+        curator = RetrospectiveCurator(deps.knowledge_store)
+        retro_report = curator.run_retrospective(
+            ticket_id=ticket_id,
+            candidate_insights=insights,
+            invalidated_entry_ids=invalidated_ids,
+            validated_entry_ids=validated_ids,
+            persist=deps.persist_knowledge,
+            session_annotations=state.get("session_annotations") or [],
+            current_blob_shas=blob_shas or None,
+        )
+
+        final_status = (
+            state["status"]
+            if state["status"] in ("ESCALATED_HITL", "FAILED")
+            else "RETROSPECTIVE_COMPLETE"
+        )
+        return {
+            "retrospective_report": retro_report.model_dump(),
+            "status": final_status,
+        }
+
+    def _route_verification_p2(
+        state: BatutaWorkflowState,
+    ) -> Literal["run_peer_review", "hitl_escalation", "retry_same_rank", "step_up_next_rank"]:
+        route = route_after_verification(state, max_configured_rank=deps.model_registry.max_rank)
+        if route == "publish_draft_pr":
+            return "run_peer_review"
+        return route
+
+    builder = StateGraph(BatutaWorkflowState)
+    builder.add_node("ingest_task", ingest_task)
+    builder.add_node("hydrate_context", hydrate_context)
+    builder.add_node("run_deliberation", run_deliberation)
+    builder.add_node("provision_sandbox", provision_sandbox)
+    builder.add_node("run_implementer", run_implementer)
+    builder.add_node("run_verification", run_verification)
+    builder.add_node("retry_same_rank", retry_same_rank)
+    builder.add_node("step_up_next_rank", step_up_next_rank)
+    builder.add_node("run_peer_review", run_peer_review)
+    builder.add_node("peer_review_rework", peer_review_rework)
+    builder.add_node("publish_draft_pr", publish_draft_pr)
+    builder.add_node("hitl_escalation", hitl_escalation)
+    builder.add_node("run_retrospective", run_retrospective)
+
+    builder.add_edge(START, "ingest_task")
+    builder.add_edge("ingest_task", "hydrate_context")
+    builder.add_edge("hydrate_context", "run_deliberation")
+    builder.add_conditional_edges(
+        "run_deliberation",
+        route_after_deliberation,
+        {
+            "provision_sandbox": "provision_sandbox",
+            "hitl_escalation": "hitl_escalation",
+        },
+    )
+    builder.add_edge("provision_sandbox", "run_implementer")
+    builder.add_edge("run_implementer", "run_verification")
+    builder.add_conditional_edges(
+        "run_verification",
+        _route_verification_p2,
+        {
+            "run_peer_review": "run_peer_review",
+            "hitl_escalation": "hitl_escalation",
+            "retry_same_rank": "retry_same_rank",
+            "step_up_next_rank": "step_up_next_rank",
+        },
+    )
+    builder.add_edge("retry_same_rank", "run_implementer")
+    builder.add_edge("step_up_next_rank", "run_implementer")
+    builder.add_conditional_edges(
+        "run_peer_review",
+        route_after_peer_review,
+        {
+            "publish_draft_pr": "publish_draft_pr",
+            "peer_review_rework": "peer_review_rework",
+            "hitl_escalation": "hitl_escalation",
+        },
+    )
+    builder.add_edge("peer_review_rework", "run_implementer")
     builder.add_edge("publish_draft_pr", "run_retrospective")
     builder.add_edge("run_retrospective", END)
 

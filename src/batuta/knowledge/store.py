@@ -4,9 +4,10 @@ import subprocess
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from batuta.knowledge.schemas import (
+    AnnotationPhase,
     CandidateInsight,
     KnowledgeEntry,
     RetrospectiveAction,
@@ -234,7 +235,7 @@ class KnowledgeStore:
 
     @staticmethod
     def record_annotation(
-        phase: Literal["HYDRATE", "IMPLEMENT", "VERIFY", "HITL"],
+        phase: AnnotationPhase,
         attempt: int,
         message: str,
         target_files: list[str] | None = None,

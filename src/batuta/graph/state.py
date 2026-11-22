@@ -42,6 +42,9 @@ class HumanApprovalDecision(BaseModel):
     revision_instructions: str | None = None
 
 
+HitlStage = Literal["DEBATE_DEADLOCK", "BREAKING_CHANGE", "VERIFICATION", "PEER_REVIEW"]
+
+
 class BatutaPhase1State(TypedDict):
     task: dict
     thread_id: str
@@ -58,9 +61,13 @@ class BatutaPhase1State(TypedDict):
     status: Literal[
         "INGESTED",
         "CONTEXT_HYDRATED",
+        "DEBATING",
+        "SPEC_APPROVED",
         "SANDBOX_READY",
         "IMPLEMENTING",
         "VERIFYING",
+        "CODE_REVIEW",
+        "PEER_APPROVED",
         "PR_CREATED",
         "ESCALATED_HITL",
         "RETROSPECTIVE_COMPLETE",
@@ -70,3 +77,14 @@ class BatutaPhase1State(TypedDict):
     workspace_path: NotRequired[str | None]
     escalated_from_rank: NotRequired[int | None]
     hitl_decision: NotRequired[dict | None]
+    deliberation_result: NotRequired[dict | None]
+    implementation_spec: NotRequired[dict | None]
+    test_plan: NotRequired[dict | None]
+    design_audit_verdict: NotRequired[dict | None]
+    peer_review_result: NotRequired[dict | None]
+    peer_review_rejections: NotRequired[int]
+    hitl_stage: NotRequired[HitlStage | None]
+    human_debate_guidance: NotRequired[str | None]
+
+
+BatutaWorkflowState = BatutaPhase1State

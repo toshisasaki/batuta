@@ -15,6 +15,8 @@ class DraftPRPublisher:
         verification_report: dict[str, Any] | None = None,
         patch_result: dict[str, Any] | None = None,
         max_attempts: int | None = None,
+        deliberation_result: dict[str, Any] | None = None,
+        peer_review_result: dict[str, Any] | None = None,
     ) -> str:
         attempts_str = (
             f"{attempt_number} / {max_attempts}"
@@ -41,6 +43,28 @@ class DraftPRPublisher:
             if test_files:
                 lines.append(f"- **Test Files:** {', '.join(f'`{f}`' for f in test_files)}")
 
+        if deliberation_result:
+            spec = deliberation_result.get("implementation_spec") or {}
+            tp = deliberation_result.get("test_plan") or {}
+            audit = deliberation_result.get("audit_verdict") or {}
+            lines.extend(
+                [
+                    "",
+                    "### Architectural Deliberation & Test Strategy",
+                    f"- **Deliberation Turns:** {deliberation_result.get('turns_used', 0)}",
+                    f"- **Architectural Summary:** {spec.get('architectural_summary', 'N/A')}",
+                ]
+            )
+            patterns = spec.get("design_patterns_applied") or []
+            if patterns:
+                lines.append(f"- **Design Patterns:** {', '.join(patterns)}")
+            criteria = tp.get("acceptance_criteria") or []
+            if criteria:
+                lines.append(f"- **Acceptance Criteria:** {'; '.join(criteria)}")
+            lines.append(
+                f"- **Pre-Implementation Security Audit:** `{audit.get('verdict', 'N/A')}`"
+            )
+
         if verification_report and verification_report.get("gate_results"):
             lines.extend(
                 [
@@ -53,6 +77,19 @@ class DraftPRPublisher:
             for gate in verification_report["gate_results"]:
                 status = "PASS" if gate.get("passed") else "FAIL"
                 lines.append(f"| `{gate.get('gate_name')}` | {status} | {gate.get('exit_code')} |")
+
+        if peer_review_result:
+            pr_audit = peer_review_result.get("audit_verdict") or {}
+            pr_qa = peer_review_result.get("qa_verdict") or {}
+            lines.extend(
+                [
+                    "",
+                    "### Post-Implementation Security & QA Diff Review",
+                    f"- **Security Diff Audit (`POST_IMPLEMENTATION_DIFF`):** `{pr_audit.get('verdict', 'N/A')}`",
+                    f"- **Standards Compliance Notes:** {pr_audit.get('standards_compliance_notes', 'N/A')}",
+                    f"- **QA Diff Sign-Off:** `{pr_qa.get('qa_sign_off', 'N/A')}`",
+                ]
+            )
 
         return "\n".join(lines) + "\n"
 
@@ -99,6 +136,8 @@ class DraftPRPublisher:
         attempt_number: int,
         verification_report: dict[str, Any] | None = None,
         patch_result: dict[str, Any] | None = None,
+        deliberation_result: dict[str, Any] | None = None,
+        peer_review_result: dict[str, Any] | None = None,
         dry_run: bool = False,
     ) -> str:
         if not verification_report or not verification_report.get("overall_passed"):
@@ -112,6 +151,11 @@ class DraftPRPublisher:
         if not gitleaks_ok:
             raise PermissionError(
                 "Cannot publish PR when GITLEAKS_SECRETS gate failed or is missing."
+            )
+
+        if peer_review_result is not None and not peer_review_result.get("approved"):
+            raise PermissionError(
+                "Cannot publish PR when post-implementation peer review has not approved the diff."
             )
 
         if dry_run:
@@ -167,6 +211,8 @@ class DraftPRPublisher:
             attempt_number=attempt_number,
             verification_report=verification_report,
             patch_result=patch_result,
+            deliberation_result=deliberation_result,
+            peer_review_result=peer_review_result,
         )
         gh_cmd = self.build_gh_pr_command(
             branch_name=branch_name,

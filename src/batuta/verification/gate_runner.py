@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
+from batuta.verification.diff_validator import DiffSpecValidator
 
 GateName = Literal[
     "BUILD",
@@ -115,6 +116,7 @@ class VerificationGateRunner:
         gate: GateName,
         task: dict[str, Any],
         driver: DriverKind = "docker",
+        test_plan: dict[str, Any] | None = None,
     ) -> list[list[str]]:
         if gate == "BUILD":
             build_cmds = task.get("build_commands") or []
@@ -140,7 +142,12 @@ class VerificationGateRunner:
             return [["semgrep", "scan", "--config", rules_path, "--error", "--quiet", "."]]
 
         if gate == "UNIT_TESTS":
-            test_cmds = task.get("test_commands") or []
+            test_cmds = list(task.get("test_commands") or [])
+            if test_plan and test_plan.get("required_commands"):
+                safe_plan_cmds = DiffSpecValidator.sanitize_test_plan_commands(
+                    list(test_plan["required_commands"])
+                )
+                test_cmds = list(dict.fromkeys([*test_cmds, *safe_plan_cmds]))
             if test_cmds:
                 return [shlex.split(c) for c in test_cmds]
             return [["pytest", "-q"]]
@@ -208,6 +215,7 @@ class VerificationGateRunner:
         sandbox_manager: SandboxManager,
         session_id: str,
         model_registry: ModelRegistry,
+        test_plan: dict[str, Any] | None = None,
     ) -> VerificationReport:
         session = sandbox_manager._active_sessions[session_id]
         candidates = model_registry.get_candidates(1)
@@ -223,7 +231,9 @@ class VerificationGateRunner:
         )
 
         def _execute_gate(gate: GateName) -> GateCheckResult:
-            commands = self.resolve_gate_commands(gate, task, driver=session.driver)
+            commands = self.resolve_gate_commands(
+                gate, task, driver=session.driver, test_plan=test_plan
+            )
             if not commands:
                 return GateCheckResult(
                     gate_name=gate,

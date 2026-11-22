@@ -35,12 +35,54 @@ class HeadlessCodingHarness:
         target_files: list[str],
         hydrated_context: dict[str, Any] | None = None,
         failure_diagnostics: list[str] | None = None,
+        implementation_spec: dict[str, Any] | None = None,
+        test_plan: dict[str, Any] | None = None,
     ) -> str:
         sections: list[str] = [
             f"# Task: {title}",
             description.strip(),
             f"## Scope Constraint\nModify ONLY these target files (plus corresponding unit test files under `tests/`): {', '.join(target_files)}",
         ]
+
+        if implementation_spec:
+            spec_id = implementation_spec.get("spec_id", "SPEC")
+            arch_summary = implementation_spec.get("architectural_summary", "")
+            file_plans = implementation_spec.get("file_plans") or []
+            steps = implementation_spec.get("step_by_step_instructions") or []
+            spec_lines = [f"## Signed-Off ImplementationSpec ({spec_id})"]
+            if arch_summary:
+                spec_lines.append(arch_summary)
+            if file_plans:
+                spec_lines.append("### Planned File Changes")
+                for fp in file_plans:
+                    spec_lines.append(
+                        f"- [{fp.get('action', 'MODIFY')}] {fp.get('file_path')}: "
+                        f"{fp.get('responsibilities', '')}"
+                    )
+            if steps:
+                spec_lines.append("### Step-by-Step Instructions")
+                for idx, step in enumerate(steps, start=1):
+                    spec_lines.append(f"{idx}. {step}")
+            sections.append("\n".join(spec_lines))
+
+        if test_plan:
+            plan_id = test_plan.get("plan_id", "PLAN")
+            criteria = test_plan.get("acceptance_criteria") or []
+            cases = test_plan.get("test_cases") or []
+            tp_lines = [f"## Signed-Off TestPlan ({plan_id})"]
+            if criteria:
+                tp_lines.append("### Acceptance Criteria")
+                for crit in criteria:
+                    tp_lines.append(f"- {crit}")
+            if cases:
+                tp_lines.append("### Required Test Cases")
+                for tc in cases:
+                    tp_lines.append(
+                        f"- [{tc.get('test_type', 'UNIT')}] {tc.get('test_name')} in "
+                        f"{tc.get('target_file')}: GIVEN {tc.get('given_preconditions', '')} "
+                        f"WHEN {tc.get('when_action', '')} THEN {tc.get('then_expected_outcome', '')}"
+                    )
+            sections.append("\n".join(tp_lines))
 
         if hydrated_context:
             active = hydrated_context.get("active") or []
@@ -156,10 +198,25 @@ class HeadlessCodingHarness:
         hydrated_context: dict[str, Any] | None = None,
         failure_diagnostics: list[str] | None = None,
         escalated_from_rank: int | None = None,
+        implementation_spec: dict[str, Any] | None = None,
+        test_plan: dict[str, Any] | None = None,
     ) -> PatchExecutionResult:
         session = sandbox_manager._active_sessions[session_id]
         candidates = model_registry.get_candidates(current_rank)
         primary_model = candidates[0]
+
+        planned_non_delete = [
+            fp["file_path"]
+            for fp in (implementation_spec or {}).get("file_plans", [])
+            if fp.get("file_path") and fp.get("action") != "DELETE"
+        ]
+        planned_all = [
+            fp["file_path"]
+            for fp in (implementation_spec or {}).get("file_plans", [])
+            if fp.get("file_path")
+        ]
+        effective_target_files = list(dict.fromkeys([*target_files, *planned_non_delete]))
+        allowed_scope_files = list(dict.fromkeys([*effective_target_files, *planned_all]))
 
         extra_env: dict[str, str] = {}
         if proxy is not None:
@@ -186,13 +243,15 @@ class HeadlessCodingHarness:
         prompt = self.build_implementer_prompt(
             title=title,
             description=description,
-            target_files=target_files,
+            target_files=effective_target_files,
             hydrated_context=hydrated_context,
             failure_diagnostics=failure_diagnostics,
+            implementation_spec=implementation_spec,
+            test_plan=test_plan,
         )
         # failure_diagnostics already included in build_implementer_prompt
         cmd = self.build_aider_command(
-            target_files=target_files,
+            target_files=effective_target_files,
             prompt=prompt,
             failure_diagnostics=None,
             model_name=primary_model.model,
@@ -202,7 +261,7 @@ class HeadlessCodingHarness:
         checklist: list[str] = []
         tracked, untracked = self._collect_git_changes(session.workspace_path)
         all_changed = list(dict.fromkeys([*tracked, *untracked]))
-        unauthorized = self.validate_diff_scope(all_changed, target_files)
+        unauthorized = self.validate_diff_scope(all_changed, allowed_scope_files)
 
         tracked_set = set(tracked)
         untracked_set = set(untracked)

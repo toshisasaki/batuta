@@ -1,9 +1,19 @@
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 LifecycleState = Literal["ACTIVE", "SUSPECT", "QUARANTINED", "PRUNED"]
 EntryCategory = Literal["INVARIANT", "GOTCHA", "FAILURE_LESSON", "COMPONENT_BOUNDARY"]
+AnnotationPhase = Literal["HYDRATE", "DEBATE", "IMPLEMENT", "VERIFY", "CODE_REVIEW", "HITL"]
+
+_CATEGORY_ALIASES: dict[str, EntryCategory] = {
+    "CONVENTION": "INVARIANT",
+    "ARCHITECTURAL_PATTERN": "INVARIANT",
+    "ARCHITECTURE": "INVARIANT",
+    "TRAP": "GOTCHA",
+    "BOUNDARY": "COMPONENT_BOUNDARY",
+    "MODULE_BOUNDARY": "COMPONENT_BOUNDARY",
+}
 
 
 class KnowledgeEntry(BaseModel):
@@ -28,9 +38,28 @@ class CandidateInsight(BaseModel):
     evidence: str
     confidence_score: float = Field(ge=0.0, le=1.0, default=0.9)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_blueprint_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_cat = str(out.get("category", "")).upper()
+        if raw_cat in _CATEGORY_ALIASES:
+            out["category"] = _CATEGORY_ALIASES[raw_cat]
+        if "target_files" not in out and "target_paths" in out:
+            out["target_files"] = out.pop("target_paths")
+        if "summary" not in out and "observation" in out:
+            out["summary"] = out.pop("observation")
+        if "evidence" not in out and "recommended_rule" in out:
+            out["evidence"] = out.pop("recommended_rule")
+        if "confidence_score" not in out and "confidence" in out:
+            out["confidence_score"] = out.pop("confidence")
+        return out
+
 
 class SessionAnnotation(BaseModel):
-    phase: Literal["HYDRATE", "IMPLEMENT", "VERIFY", "HITL"]
+    phase: AnnotationPhase
     attempt: int
     target_files: list[str] = Field(default_factory=list)
     message: str

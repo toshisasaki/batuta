@@ -9,10 +9,17 @@ from pathlib import Path
 
 from langgraph.types import Command
 
+from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
+from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
 from batuta.graph.state import BatutaPhase1State, HumanApprovalDecision, Phase1TaskInput
-from batuta.graph.workflow import WorkflowDependencies, build_phase1_graph, create_checkpointer
+from batuta.graph.workflow import (
+    WorkflowDependencies,
+    build_phase1_graph,
+    build_phase2_graph,
+    create_checkpointer,
+)
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.vcs.pr_publisher import DraftPRPublisher
@@ -39,6 +46,8 @@ def _build_deps(
         driver_override=driver,
         persist_knowledge=not dry_run,
         dry_run_vcs=dry_run,
+        deliberation_orchestrator=BatutaGroupChatOrchestrator(registry, dry_run=dry_run),
+        peer_reviewer=PostImplementationPeerReviewer(registry, dry_run=dry_run),
     )
 
 
@@ -65,7 +74,11 @@ async def _run_task(args: argparse.Namespace) -> int:
                 proxy=proxy,
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
-                graph = build_phase1_graph(deps, checkpointer=checkpointer)
+                graph = (
+                    build_phase2_graph(deps, checkpointer=checkpointer)
+                    if args.phase == 2
+                    else build_phase1_graph(deps, checkpointer=checkpointer)
+                )
                 initial_state: BatutaPhase1State = {
                     "task": task.model_dump(),
                     "thread_id": thread_id,
@@ -112,20 +125,23 @@ async def _run_task(args: argparse.Namespace) -> int:
                     return 2
 
                 values = snapshot.values
-                print(
-                    json.dumps(
-                        {
-                            "event": "workflow_complete",
-                            "thread_id": thread_id,
-                            "status": values.get("status"),
-                            "pr_url": values.get("pr_url"),
-                            "attempt_number": values.get("attempt_number"),
-                            "current_rank": values.get("current_rank"),
-                            "retrospective_report": values.get("retrospective_report"),
-                        },
-                        indent=2,
+                summary: dict[str, object] = {
+                    "event": "workflow_complete",
+                    "thread_id": thread_id,
+                    "status": values.get("status"),
+                    "pr_url": values.get("pr_url"),
+                    "attempt_number": values.get("attempt_number"),
+                    "current_rank": values.get("current_rank"),
+                    "retrospective_report": values.get("retrospective_report"),
+                }
+                if args.phase == 2:
+                    summary["deliberation_turns"] = (values.get("deliberation_result") or {}).get(
+                        "turns_used"
                     )
-                )
+                    summary["peer_review_approved"] = (values.get("peer_review_result") or {}).get(
+                        "approved"
+                    )
+                print(json.dumps(summary, indent=2))
                 return 0
     finally:
         shutil.rmtree(socket_dir, ignore_errors=True)
@@ -161,7 +177,11 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 proxy=proxy,
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
-                graph = build_phase1_graph(deps, checkpointer=checkpointer)
+                graph = (
+                    build_phase2_graph(deps, checkpointer=checkpointer)
+                    if args.phase == 2
+                    else build_phase1_graph(deps, checkpointer=checkpointer)
+                )
                 async for event in graph.astream(
                     Command(resume=decision.model_dump()), config=config
                 ):
@@ -211,11 +231,12 @@ async def _resume_task(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="batuta", description="Batuta Phase 1 CLI")
+    parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run_p = sub.add_parser("run", help="Execute a Phase 1 JSON task")
+    run_p = sub.add_parser("run", help="Execute a JSON task")
     run_p.add_argument("--task-file", required=True, help="Path to Phase1TaskInput JSON file")
+    run_p.add_argument("--phase", choices=[1, 2], type=int, default=2)
     run_p.add_argument("--models-config", default="config/models.yaml")
     run_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     run_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
@@ -230,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     res_p.add_argument("--decision", choices=["APPROVE", "REVISE", "ABORT"], required=True)
     res_p.add_argument("--reviewer", required=True)
     res_p.add_argument("--instructions", default=None)
+    res_p.add_argument("--phase", choices=[1, 2], type=int, default=2)
     res_p.add_argument("--models-config", default="config/models.yaml")
     res_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     res_p.add_argument("--knowledge-dir", default=".batuta/knowledge")

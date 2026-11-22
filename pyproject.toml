@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batuta"
-version = "0.2.0"
+version = "0.3.0"
 description = "Autonomous Multi-Agent Software Engineering Platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,6 +27,9 @@ dev = [
     "pytest-asyncio>=0.23.0",
     "ruff>=0.4.0",
     "mypy>=1.10.0",
+]
+ag2 = [
+    "ag2>=0.3.0",
 ]
 
 [tool.setuptools.packages.find]

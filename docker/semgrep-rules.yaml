@@ -44,3 +44,35 @@ rules:
     message: Use tempfile.mkstemp() or NamedTemporaryFile instead of insecure temp file APIs.
     languages: [python]
     severity: ERROR
+
+  - id: batuta-tls-verify-disabled
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+    message: TLS certificate verification must not be disabled (CWE-295).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-weak-crypto-hash
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+    message: Avoid weak cryptographic hashes MD5/SHA-1; use SHA-256 or stronger (CWE-327).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-tar-extractall
+    patterns:
+      - pattern: $TAR.extractall(...)
+      - pattern-not: $TAR.extractall(..., filter=..., ...)
+    message: Pass a safe filter argument to tarfile.extractall() to prevent tar-slip (CWE-22).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-xml-etree
+    pattern-either:
+      - pattern: xml.etree.ElementTree.parse(...)
+      - pattern: xml.etree.ElementTree.fromstring(...)
+    message: Use defusedxml instead of xml.etree.ElementTree to prevent XXE (CWE-611).
+    languages: [python]
+    severity: ERROR
