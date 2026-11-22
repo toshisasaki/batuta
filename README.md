@@ -2,6 +2,16 @@
 
 Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a living codebase memory, dual-track autonomous backlog with lossless priority preemption, enterprise governance & circuit breakers, OpenTelemetry/Langfuse observability, a standalone MCP Control Server, and a mobile-first PWA HITL approval dashboard.
 
+## Documentation
+
+- **[Documentation Hub](docs/README.md)** — Full index & reading path
+- **[Quick Guide (HTML Landing Page)](docs/quick-guide.html)** — Self-contained visual guide to install, run, and customize Batuta
+- **[Architecture, Execution Flow & Threat Model](docs/architecture.md)** — Vision, goals, 6-plane architecture, tech stack, Mermaid flow/sequence diagrams, and STRIDE threat model
+- **[Complete User Guide](docs/user-guide.md)** — Step-by-step installation, sandbox image setup, live & dry-run workflows, HITL resume, MCP & Mobile PWA setup
+- **[Configuration Reference](docs/configuration.md)** — Exhaustive schemas for `models.yaml`, `sandbox.yaml`, `governance.yaml`, `benchmarks.yaml`, task JSON, env vars, and API/MCP endpoints
+- **[Current Limitations](docs/limitations.md)** — Known `v1.0.0` constraints and workarounds
+- **[CLI Manpage (`batuta(1)`)](docs/man/batuta.1)** — View locally with `man docs/man/batuta.1`
+
 ---
 
 ## What Is Implemented
@@ -100,6 +110,14 @@ batuta/
 │   ├── Dockerfile.sandbox        # Hardened non-root sandbox image
 │   ├── entrypoint.sh             # UDS-to-loopback bridge & git branch init
 │   └── semgrep-rules.yaml        # Offline 10-rule OWASP/CWE SAST ruleset
+├── docs/
+│   ├── README.md                 # Documentation index
+│   ├── architecture.md           # Vision, architecture, Mermaid diagrams & threat model
+│   ├── user-guide.md             # Step-by-step installation & operations guide
+│   ├── configuration.md          # Complete YAML, env var, storage & endpoint reference
+│   ├── limitations.md            # Known v1.0.0 limitations & workarounds
+│   ├── quick-guide.html          # Self-contained HTML landing page quick guide
+│   └── man/batuta.1              # UNIX manpage for the `batuta` CLI binary
 ├── src/batuta/
 │   ├── cli.py                    # CLI (run, resume, scan, inject-feature, worker-once, post-merge, mcp-stdio, serve, telemetry, benchmark)
 │   ├── backlog/                  # Embeddings, SQLite BacklogStore, GitHubIssueSync & DualTrackScheduler
