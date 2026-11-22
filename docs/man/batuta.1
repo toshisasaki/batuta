@@ -1,4 +1,4 @@
-.TH BATUTA 1 "2026-11-22" "Batuta 1.0.0" "User Commands"
+.TH BATUTA 1 "2026-11-23" "Batuta 1.2.0" "User Commands"
 .SH NAME
 batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .SH SYNOPSIS
@@ -7,95 +7,75 @@ batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .RI [ options ]
 .SH DESCRIPTION
 .B batuta
-orchestrates multi-agent architectural deliberation, isolated sandboxed code
-execution, deterministic 6-gate verification, living codebase memory, dual-track
-autonomous bug discovery with lossless preemption, enterprise governance, an MCP
-Control Server, and a Mobile-first PWA dashboard.
+orchestrates multi-agent architectural deliberation, isolated polyglot sandboxed
+code execution, deterministic 6-gate verification, living codebase memory with
+semantic cross-module retrieval, dual-track autonomous bug discovery with
+lossless preemption, zero-setup SQLite durability + multi-host PostgreSQL
+scaling, cryptographic reviewer tokens, an MCP Control Server, and a live
+Mobile-first PWA dashboard.
 .PP
-All subcommands emit structured JSON (or newline-delimited JSON events) to
-standard output, making
+Bundled default YAML configs allow running
 .B batuta
-composable with CI pipelines, shell scripts, and external schedulers.
+inside any external Git repository without manual configuration copying.
 .SH SUBCOMMANDS
 .TP
-.B run
-Execute a task JSON file through the LangGraph workflow (default: Phase 4).
-.RS
-.TP
-.BI \-\-task\-file " PATH"
-(Required) Path to a
-.I Phase1TaskInput
-JSON file.
-.TP
-.BI \-\-phase " {1,2,3,4}"
-Workflow phase to compile and execute (default:
-.BR 4 ).
-.TP
-.BI \-\-models\-config " PATH"
-Path to N-tier model registry YAML (default:
-.IR config/models.yaml ).
-.TP
-.BI \-\-sandbox\-config " PATH"
-Path to sandbox driver YAML (default:
-.IR config/sandbox.yaml ).
-.TP
-.BI \-\-governance\-config " PATH"
-Path to governance, circuit breaker, and HITL policy YAML (default:
-.IR config/governance.yaml ).
-.TP
-.BI \-\-knowledge\-dir " DIR"
-Directory storing living codebase memory files (default:
-.IR .batuta/knowledge ).
-.TP
-.BI \-\-telemetry\-db " PATH"
-SQLite WAL telemetry ledger path (default:
-.IR .batuta/telemetry.db ).
-.TP
-.BI \-\-audit\-db " PATH"
-SQLite WAL governance attestation ledger path (default:
-.IR .batuta/governance_audit.db ).
-.TP
-.BI \-\-driver " {docker,arapuca_vm,arapuca_process}"
-Override the default sandbox driver configured in
-.IR config/sandbox.yaml .
-.TP
-.BI \-\-postgres\-dsn " DSN"
-PostgreSQL connection string for persistent LangGraph checkpoints. Falls back
+.B init
+Initialize
+.I .batuta/config/
+and
+.I .batuta/knowledge/
+scaffolding inside a repository and append
+.I .batuta/*.db*
 to
-.B BATUTA_POSTGRES_DSN
-or in-memory checkpoints.
+.IR .gitignore .
+Accepts
+.BR "\-\-repo PATH" ,
+.BR \-\-force ,
+and
+.BR "\-\-format {text,json}" .
 .TP
-.B \-\-dry\-run
-Run deterministically without external LLM calls, live Docker containers, or
-GitHub pushes.
-.RE
+.B doctor
+Run non-destructive pre-flight diagnostics (Git worktree, LLM provider keys &
+local Ollama probes, Docker/Arapuca sandbox runtime, VCS auth, and SQLite or
+PostgreSQL storage). Accepts
+.BR "\-\-repo PATH" ,
+.BR "\-\-models\-config PATH" ,
+.BR "\-\-sandbox\-config PATH" ,
+.BR "\-\-checkpoints\-db PATH" ,
+.BR "\-\-postgres\-dsn DSN" ,
+and
+.BR "\-\-format {text,json}" .
 .TP
-.B resume
-Resume a paused Human-in-the-Loop (HITL) LangGraph thread with a signed
-decision.
+.B status
+Show pending HITL interrupts (with copy-paste
+.B batuta resume
+commands), dual-track backlog summary, daily budget/telemetry, and knowledge
+store health. Accepts
+.BR "\-\-repo PATH" ,
+.BR "\-\-backlog\-db PATH" ,
+.BR "\-\-telemetry\-db PATH" ,
+.BR "\-\-checkpoints\-db PATH" ,
+.BR "\-\-knowledge\-dir DIR" ,
+.BR "\-\-governance\-config PATH" ,
+and
+.BR "\-\-format {text,json}" .
+.TP
+.B fix
+Run an ad-hoc governed Phase 4 fix from a natural-language prompt without
+writing a task JSON file, auto-discovering relevant target files.
 .RS
 .TP
-.BI \-\-thread\-id " ID"
-(Required) Thread identifier returned by an
-.I hitl_interrupt
-event (e.g.,
-.IR batuta-FEAT-101 ).
+.I prompt
+(Required) Natural-language description of the fix or change.
 .TP
-.BI \-\-decision " {APPROVE,REVISE,ABORT}"
-(Required) Human decision. Note:
-.B APPROVE
-cannot bypass failed verification gates, leaked secrets, or peer-review vetoes.
-.TP
-.BI \-\-reviewer " IDENTITY"
-(Required) Reviewer identifier recorded in the SHA-256 governance audit log.
-.TP
-.BI \-\-instructions " TEXT"
-Revision guidance (required when
-.B \-\-decision
-is
-.BR REVISE ).
+.BI \-\-files " FILE..."
+Optional explicit target files (auto-discovered if omitted).
 .PP
 Also accepts
+.BR \-\-repo ,
+.BR \-\-title ,
+.BR \-\-ticket\-id ,
+.BR \-\-base\-branch ,
 .BR \-\-phase ,
 .BR \-\-models\-config ,
 .BR \-\-sandbox\-config ,
@@ -103,181 +83,135 @@ Also accepts
 .BR \-\-knowledge\-dir ,
 .BR \-\-telemetry\-db ,
 .BR \-\-audit\-db ,
+.BR \-\-checkpoints\-db ,
 .BR \-\-driver ,
+.BR \-\-postgres\-dsn ,
+.BR \-\-dry\-run ,
+and
+.BR "\-\-format {text,json}" .
+.RE
+.TP
+.B run
+Execute a task JSON file through the LangGraph workflow (default: Phase 4).
+Accepts
+.BR "\-\-task\-file PATH" ,
+.BR "\-\-phase {1,2,3,4}" ,
+.BR \-\-models\-config ,
+.BR \-\-sandbox\-config ,
+.BR \-\-governance\-config ,
+.BR \-\-knowledge\-dir ,
+.BR \-\-telemetry\-db ,
+.BR \-\-audit\-db ,
+.BR \-\-checkpoints\-db ,
+.BR "\-\-driver {docker,arapuca_vm,arapuca_process}" ,
 .BR \-\-postgres\-dsn ,
 and
 .BR \-\-dry\-run .
-.RE
+.TP
+.B resume
+Resume a paused Human-in-the-Loop (HITL) LangGraph thread (persisted in
+.I .batuta/checkpoints.db
+or PostgreSQL). Accepts
+.BR "\-\-thread\-id ID" ,
+.BR "\-\-decision {APPROVE,REVISE,ABORT}" ,
+.BR "\-\-reviewer IDENTITY" ,
+.BR "\-\-instructions TEXT" ,
+plus the same workflow/storage options as
+.BR run .
 .TP
 .B scan
-Scan a repository using Python AST rules (plus optional ruff/semgrep), analyze
-findings with vertical rank step-up, semantically deduplicate, and enqueue
-Track B bug tickets.
-.RS
-.TP
-.BI \-\-repo " PATH"
-Repository path to scan (default:
-.IR . ).
-.TP
-.BI \-\-backlog\-db " PATH"
-SQLite backlog database path (default:
-.IR .batuta/backlog.db ).
-.TP
-.BI \-\-models\-config " PATH"
-Model registry YAML (default:
-.IR config/models.yaml ).
-.TP
-.BI \-\-knowledge\-dir " DIR"
-Knowledge store directory (default:
-.IR .batuta/knowledge ).
-.TP
-.B \-\-publish\-github\-issues
-Publish vetted findings as GitHub issues via
-.BR gh (1).
-.TP
-.B \-\-dry\-run
-Run scanner analysis without live LLM calls or GitHub API writes.
-.RE
-.TP
-.B inject\-feature
-Inject a high-priority Track A feature request (priority 80\(en100) into the
-dual-track backlog, signaling lossless preemption of active Track B work.
-.RS
-.TP
-.BI \-\-ticket\-id " ID"
-Optional ticket ID (auto-generated as
-.I FEAT-XXXXXX
-if omitted).
-.TP
-.BI \-\-title " TEXT"
-(Required) Short feature title.
-.TP
-.BI \-\-description " TEXT"
-(Required) Feature specification and requirements.
-.TP
-.BI \-\-target\-files " FILE..."
-(Required) One or more repository-relative file paths.
-.PP
-Also accepts
+Scan a repository using AST/ruff/semgrep collectors, deduplicate findings, and
+enqueue Track B bug tickets. Accepts
 .BR \-\-repo ,
 .BR \-\-backlog\-db ,
 .BR \-\-models\-config ,
 .BR \-\-knowledge\-dir ,
+.BR \-\-publish\-github\-issues ,
 and
 .BR \-\-dry\-run .
-.RE
+.TP
+.B inject\-feature
+Inject a high-priority Track A feature request (priority 80\(en100) into the
+dual-track backlog, signaling lossless preemption of active Track B work.
 .TP
 .B worker\-once
-Claim and execute the highest-priority queued ticket from the dual-track
-backlog (Track A before Track B), resuming preempted Track B tickets losslessly.
-Accepts
-.BR \-\-backlog\-db ,
-.BR \-\-models\-config ,
-.BR \-\-sandbox\-config ,
-.BR \-\-knowledge\-dir ,
-.BR \-\-driver ,
-.BR \-\-postgres\-dsn ,
-and
-.BR \-\-dry\-run .
+Claim and execute one highest-priority queued ticket through the Phase 4
+governed workflow.
+.TP
+.B worker
+Run a continuous autonomous Phase 4 worker daemon draining queued Track A and
+Track B tickets. Accepts
+.BR "\-\-poll\-interval SECONDS"
+(default
+.IR 2.0 ),
+.BR "\-\-max\-cycles N" ,
+and all
+.B worker\-once
+options.
 .TP
 .B post\-merge
-Synchronize living codebase memory after a Pull Request is merged (validating
-unchanged AST hashes, deprecating deleted files, and indexing new modules).
-.RS
-.TP
-.BI \-\-ticket\-id " ID"
-(Required) Merged ticket identifier.
-.TP
-.BI \-\-repo " PATH"
-Repository path (default:
-.IR . ).
-.TP
-.BI \-\-merge\-sha " SHA"
-Git commit SHA of the merge (default:
-.IR HEAD ).
-.PP
-Also accepts
-.BR \-\-backlog\-db ,
-.BR \-\-models\-config ,
-.BR \-\-knowledge\-dir ,
-and
-.BR \-\-dry\-run .
-.RE
+Synchronize living codebase memory after a PR/MR is merged. Accepts
+.BR "\-\-ticket\-id ID" ,
+.BR \-\-repo ,
+.BR \-\-merge\-sha ,
+and storage/config options.
 .TP
 .B telemetry
-Print aggregated token usage, USD spend, debate turn averages, verification
-pass rates, and avoided re-investigation token savings as JSON.
-.RS
-.TP
-.BI \-\-telemetry\-db " PATH"
-Telemetry SQLite path (default:
-.IR .batuta/telemetry.db ).
-.TP
-.BI \-\-export\-jsonl " PATH"
-Optional file path to export OpenTelemetry-shaped span records as JSONL.
-.RE
+Print aggregated telemetry dashboard metrics as JSON. Accepts
+.BR \-\-telemetry\-db
+and
+.BR "\-\-export\-jsonl PATH" .
 .TP
 .B benchmark
-Evaluate candidate N-tier routing profiles across benchmark cases and output a
-.I RoutingOptimizationReport
-with recommended
-.I agent_overrides .
-.RS
+Evaluate candidate N-tier routing profiles in simulated or live sandbox replay
+mode. Accepts
+.BR \-\-benchmarks\-config ,
+.BR \-\-models\-config ,
+.BR \-\-sandbox\-config ,
+.BR \-\-governance\-config ,
+.BR \-\-live ,
+.BR \-\-dry\-run ,
+and
+.BR "\-\-write\-overrides PATH" .
 .TP
-.BI \-\-benchmarks\-config " PATH"
-Benchmark cases and profiles YAML (default:
-.IR config/benchmarks.yaml ).
+.B token issue
+Issue an HMAC-SHA256 signed per-reviewer bearer token
+.RI ( btk.* )
+binding
+.I reviewer_identity
+cryptographically on the control server. Accepts
+.BR "\-\-reviewer IDENTITY" ,
+.BR "\-\-role {admin,reviewer,operator}" ,
+.BR "\-\-ttl\-hours HOURS" ,
+.BR "\-\-auth\-token SECRET" ,
+and
+.BR "\-\-format {text,json}" .
 .TP
-.BI \-\-models\-config " PATH"
-Model registry YAML (default:
-.IR config/models.yaml ).
-.RE
+.B sandbox build | inspect
+Build hardened multi-toolchain sandbox images
+.RB ( "\-\-profile {python,node,rust,go,polyglot}" ,
+.BR "\-\-tag TAG" ,
+.BR "\-\-docker\-dir DIR" ,
+.BR \-\-dry\-run )
+or inspect active sandbox configuration and image readiness
+.RB ( "\-\-sandbox\-config PATH" ).
 .TP
 .B mcp\-stdio
-Launch the JSON-RPC 2.0 Model Context Protocol (MCP) Control Server over
-standard input/output for IDE and CLI coding assistants (Claude Code, Gemini
-CLI, Codex). Accepts
-.BR \-\-backlog\-db ,
-.BR \-\-telemetry\-db ,
-.BR \-\-audit\-db ,
-.BR \-\-models\-config ,
-.BR \-\-sandbox\-config ,
-.BR \-\-governance\-config ,
-.BR \-\-knowledge\-dir ,
-.BR \-\-postgres\-dsn ,
-and
-.BR \-\-dry\-run .
+Launch the JSON-RPC 2.0 MCP Control Server over stdin/stdout with a live
+.I ModelGatewayProxy
+for IDE and CLI coding assistants.
 .TP
 .B serve
-Launch the authenticated HTTP/1.1 + SSE MCP Control Server, GitHub webhook
-receiver, and installable Mobile-first PWA dashboard.
-.RS
-.TP
-.BI \-\-host " ADDR"
-Bind address (default:
-.IR 127.0.0.1 ).
-.TP
-.BI \-\-port " PORT"
-TCP listen port (default:
-.IR 8765 ).
-.TP
-.BI \-\-auth\-token " TOKEN"
-Bearer authentication token (falls back to
-.BR BATUTA_CONTROL_TOKEN ).
-Fail-closed if unset.
-.PP
-Also accepts
-.BR \-\-backlog\-db ,
-.BR \-\-telemetry\-db ,
-.BR \-\-audit\-db ,
-.BR \-\-models\-config ,
-.BR \-\-sandbox\-config ,
-.BR \-\-governance\-config ,
-.BR \-\-knowledge\-dir ,
-.BR \-\-postgres\-dsn ,
-and
-.BR \-\-dry\-run .
-.RE
+Launch the authenticated HTTP/1.1 + live pub/sub SSE MCP Control Server, GitHub
+webhook receiver, and XSS-hardened Mobile PWA dashboard with a live
+.IR ModelGatewayProxy .
+Accepts
+.BR "\-\-host ADDR" ,
+.BR "\-\-port PORT" ,
+.BR "\-\-auth\-token TOKEN" ,
+.BR \-\-with\-worker ,
+.BR "\-\-poll\-interval SECONDS" ,
+and storage/config options.
 .SH ENVIRONMENT
 .TP
 .B GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY
@@ -287,59 +221,50 @@ in
 .IR config/models.yaml .
 Never passed into execution sandboxes.
 .TP
+.B GITHUB_TOKEN, GH_TOKEN, GITHUB_API_URL, GITLAB_TOKEN, FORGEJO_TOKEN, GITEA_TOKEN
+Native REST API tokens for PR/MR and issue publishing without requiring
+.BR gh (1).
+.TP
 .B BATUTA_CONTROL_TOKEN
-Bearer token required by
+Master Bearer token / HMAC-SHA256 signing secret for
 .B batuta serve
-for
-.IR /mcp ,
-.IR /sse ,
 and
-.IR /api/v1/* .
+.BR "batuta token issue" .
+.TP
+.B BATUTA_WEBHOOK_SECRET
+HMAC-SHA256 signing secret for outbound HITL webhooks
+.RI ( X-Batuta-Signature-256 ).
 .TP
 .B BATUTA_GITHUB_WEBHOOK_SECRET
-HMAC-SHA256 shared secret used to verify
+HMAC-SHA256 secret verifying
 .I X-Hub-Signature-256
-headers on
+on
 .IR "POST /webhooks/github" .
 .TP
 .B BATUTA_POSTGRES_DSN
-Default PostgreSQL DSN for persistent LangGraph checkpoints.
-.TP
-.B LITELLM_LOCAL_MODEL_COST_MAP
-Set to
-.B True
-(defaulted internally by Batuta) to prevent network lookups during LiteLLM
-initialization.
+PostgreSQL DSN enabling multi-host
+.IR AsyncPostgresSaver ,
+.I PostgresBacklogStore
+.RI ( "FOR UPDATE SKIP LOCKED" ),
+.IR PostgresTelemetryStore ,
+and
+.IR PostgresGovernanceAuditLog .
 .SH FILES
 .TP
-.I config/models.yaml
-N-tier model ranking, horizontal fallbacks, and per-agent rank bounds.
+.I config/models.yaml, config/sandbox.yaml, config/governance.yaml, config/benchmarks.yaml
+Primary configuration files (automatically fall back to
+.I .batuta/config/
+and bundled package defaults).
 .TP
-.I config/sandbox.yaml
-Sandbox driver selection (Docker/gVisor, Arapuca VM, Arapuca Process) and quotas.
-.TP
-.I config/governance.yaml
-Circuit breakers, HITL policy patterns, webhook/ntfy notifications, and server settings.
-.TP
-.I config/benchmarks.yaml
-Historical benchmark cases and candidate routing profiles.
-.TP
-.I .batuta/knowledge/
-Living codebase memory JSON and markdown store.
-.TP
-.I .batuta/backlog.db, .batuta/telemetry.db, .batuta/governance_audit.db
-WAL-mode SQLite ledgers for tickets, telemetry spans, and SHA-256 attestations.
+.I .batuta/checkpoints.db, .batuta/backlog.db, .batuta/telemetry.db, .batuta/governance_audit.db
+WAL-mode SQLite databases for checkpoints, tickets, telemetry, and SHA-256 attestations.
 .SH EXIT STATUS
 .TP
 .B 0
 Command or workflow completed successfully.
 .TP
 .B 1
-Invalid arguments, missing required flags (e.g.,
-.B \-\-instructions
-with
-.BR "\-\-decision REVISE" ),
-or runtime error.
+Invalid arguments, pre-flight failure, or runtime error.
 .TP
 .B 2
 Workflow paused at a Human-in-the-Loop (HITL) interrupt; resume via
@@ -347,46 +272,27 @@ Workflow paused at a Human-in-the-Loop (HITL) interrupt; resume via
 or the MCP/PWA control plane.
 .SH EXAMPLES
 .PP
-Run a dry-run Phase 4 workflow:
+Zero-config onboarding in any repository:
 .PP
 .RS
 .nf
-batuta run --phase 4 --dry-run --task-file task.json
+batuta init
+batuta doctor
+batuta fix "Handle whitespace-only tokens in login" --dry-run
+batuta status
 .fi
 .RE
 .PP
-Resume an interrupted thread with approval:
+Build a polyglot sandbox image and start the control server with embedded worker:
 .PP
 .RS
 .nf
-batuta resume --thread-id batuta-FEAT-101 --decision APPROVE \\
-  --reviewer alice@example.com --postgres-dsn "$BATUTA_POSTGRES_DSN"
-.fi
-.RE
-.PP
-Start the authenticated Mobile PWA & MCP HTTP server:
-.PP
-.RS
-.nf
+batuta sandbox build --profile polyglot
 export BATUTA_CONTROL_TOKEN="replace-with-strong-secret"
-batuta serve --host 127.0.0.1 --port 8765
+batuta token issue --reviewer alice@example.com --role reviewer --ttl-hours 24
+batuta serve --host 127.0.0.1 --port 8765 --with-worker
 .fi
 .RE
-.PP
-Evaluate N-tier routing cost vs. resolution rate:
-.PP
-.RS
-.nf
-batuta benchmark --benchmarks-config config/benchmarks.yaml
-.fi
-.RE
-.SH SECURITY
-Sandboxed workers run under
-.B \-\-network=none
-with dropped capabilities, read-only rootfs, non-root UID 10001, stripped
-environment secrets, and a session-scoped proxy bearer token. Place
-.B batuta serve
-behind a TLS-terminating reverse proxy before exposing it beyond loopback.
 .SH SEE ALSO
 .BR git (1),
 .BR docker (1),

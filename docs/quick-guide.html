@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Batuta v1.0.0 — Autonomous Multi-Agent Software Engineering Platform</title>
+  <title>Batuta v1.2.0 — Autonomous Multi-Agent Software Engineering Platform</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -274,7 +274,7 @@
     <div class="nav-wrap">
       <div class="brand">
         <span>Batuta</span>
-        <span class="badge">v1.0.0 Quick Guide</span>
+        <span class="badge">v1.2.0 Quick Guide</span>
       </div>
       <nav>
         <a href="#how-it-works">How It Works</a>
@@ -303,24 +303,24 @@
 
       <div class="pillars">
         <div class="card">
-          <div class="tag">Provider-Agnostic</div>
-          <h3>N-Tier Model Routing</h3>
-          <p>Route by capability rank (1..N) across Ollama, Gemini, OpenAI, and Anthropic with horizontal failover and automatic vertical step-up.</p>
+          <div class="tag">Zero-Config &amp; Polyglot</div>
+          <h3>Adopt in 60 Seconds</h3>
+          <p>Bundled YAML defaults + <code>batuta init/doctor/fix/status</code>, auto-detected Python/Rust/Go/TS toolchains, and zero-setup SQLite checkpoints.</p>
         </div>
         <div class="card">
           <div class="tag">Zero-Trust Sandbox</div>
-          <h3>Air-Gapped Execution</h3>
-          <p>Runs headless Aider inside <code>--network=none</code>, non-root containers using session-scoped proxy tokens so raw API keys never enter sandboxes.</p>
+          <h3>Warm Air-Gapped Containers</h3>
+          <p>Runs headless Aider inside persistent <code>--network=none</code> containers with metered SSE streaming proxy tokens so raw API keys never enter sandboxes.</p>
         </div>
         <div class="card">
-          <div class="tag">Immutable Safety</div>
-          <h3>6 Mandatory Gates + Peer Review</h3>
-          <p>Build, Lint, Gitleaks, offline Semgrep SAST, Unit &amp; Integration tests, plus Security &amp; QA diff sign-off before any draft PR is opened.</p>
+          <div class="tag">Enterprise Governance</div>
+          <h3>Signed Tokens &amp; 6 Gates</h3>
+          <p>HMAC-SHA256 <code>btk.*</code> reviewer tokens, SHA-256 attestations, circuit breakers, 6 offline gates, and native GitHub/GitLab/Forgejo REST publishing.</p>
         </div>
         <div class="card">
-          <div class="tag">Remote Control</div>
-          <h3>MCP Server &amp; Mobile PWA</h3>
-          <p>Approve high-impact diffs, inspect token budgets, or inject priority Track A features from Claude/Gemini CLI or your phone.</p>
+          <div class="tag">Remote Control &amp; Scale</div>
+          <h3>Live Mobile PWA &amp; Postgres</h3>
+          <p>XSS-hardened PWA with unified Diff &amp; Spec drawer, live <code>/sse</code> updates, <code>serve --with-worker</code>, and multi-host Postgres <code>FOR UPDATE SKIP LOCKED</code>.</p>
         </div>
       </div>
     </div>
@@ -385,8 +385,8 @@ pip install -e ".[dev]"
 # Activate pre-commit secret guard &amp; ruff checks
 git config core.hooksPath .githooks
 
-# Build the hardened offline sandbox image (for live runs)
-docker build -f docker/Dockerfile.sandbox -t batuta-sandbox:latest docker/</code></pre>
+# Build a hardened offline sandbox image (python, node, rust, go, or polyglot)
+batuta sandbox build --profile polyglot</code></pre>
       </div>
     </section>
 
@@ -397,53 +397,42 @@ docker build -f docker/Dockerfile.sandbox -t batuta-sandbox:latest docker/</code
 
       <div class="grid-2">
         <div class="card">
-          <div class="tag">Step A — Governed Task Pipeline</div>
-          <h3>Dry-Run a Phase 4 Task</h3>
+          <div class="tag">Step A — Zero-Config Repo Adoption</div>
+          <h3>Init, Doctor, Fix &amp; Status</h3>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-            <pre><code>cat &lt;&lt;'EOF' &gt; task.json
-{
-  "ticket_id": "DEMO-1",
-  "repo_url": ".",
-  "title": "Add gateway healthcheck",
-  "description": "Expose deterministic status.",
-  "target_files": ["src/batuta/cli.py"]
-}
-EOF
-
-batuta run --phase 4 --dry-run --task-file task.json</code></pre>
+            <pre><code>cd /path/to/your-project
+batuta init
+batuta doctor
+batuta fix "Handle whitespace-only tokens" --dry-run
+batuta status</code></pre>
           </div>
         </div>
 
         <div class="card">
-          <div class="tag">Step B — Remote Control &amp; Mobile PWA</div>
-          <h3>Launch Control Server &amp; Dashboard</h3>
+          <div class="tag">Step B — Signed Tokens, PWA &amp; Worker</div>
+          <h3>Launch Control Server + Live Worker</h3>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-            <pre><code># Required Bearer token (fail-closed)
-export BATUTA_CONTROL_TOKEN="replace-with-strong-secret"
+            <pre><code>export BATUTA_CONTROL_TOKEN="replace-with-strong-secret"
+batuta token issue --reviewer alice@org --ttl-hours 24
 
-# Start HTTP/SSE MCP Server + Mobile PWA
-batuta serve --host 127.0.0.1 --port 8765 --dry-run
-
-# Open http://127.0.0.1:8765/ in your browser
-# Or connect Claude/Gemini CLI over stdio:
-batuta mcp-stdio --dry-run</code></pre>
+# Start HTTP/SSE MCP Server + Mobile PWA + Worker
+batuta serve --host 127.0.0.1 --port 8765 --with-worker --dry-run</code></pre>
           </div>
         </div>
       </div>
 
       <div class="card" style="margin-top: 1.25rem;">
-        <div class="tag">Step C — Autonomous Discovery &amp; Benchmarks</div>
-        <h3>Scan, Inject Priority Feature, Execute Worker &amp; Benchmark Routing</h3>
+        <div class="tag">Step C — Autonomous Discovery &amp; Live Benchmarks</div>
+        <h3>Scan, Inject Feature, Run Continuous Worker &amp; Benchmark</h3>
         <div class="code-wrap">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
           <pre><code>batuta scan --repo . --dry-run
 batuta inject-feature --ticket-id FEAT-1 --title "Add metrics" \
   --description "Expose latency stats" --target-files src/batuta/cli.py --dry-run
-batuta worker-once --dry-run
-batuta benchmark --benchmarks-config config/benchmarks.yaml
-batuta telemetry --telemetry-db .batuta/telemetry.db</code></pre>
+batuta worker --max-cycles 2 --dry-run
+batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</code></pre>
         </div>
       </div>
     </section>
@@ -492,16 +481,16 @@ batuta telemetry --telemetry-db .batuta/telemetry.db</code></pre>
           </tr>
         </thead>
         <tbody>
-          <tr><td><code>batuta run --task-file &lt;json&gt;</code></td><td>Execute a task through the LangGraph workflow (default <code>--phase 4</code>; exit code <code>2</code> on HITL interrupt)</td></tr>
+          <tr><td><code>batuta init</code> / <code>batuta doctor</code></td><td>Scaffold <code>.batuta/</code> configs &amp; memory, and verify Git, LLM keys, Docker, VCS, and storage</td></tr>
+          <tr><td><code>batuta fix "&lt;prompt&gt;"</code></td><td>Run an ad-hoc Phase 4 fix without a task JSON (auto-discovers target files &amp; toolchain)</td></tr>
+          <tr><td><code>batuta status</code></td><td>Inspect pending HITL interrupts (with copy-paste resume commands), queue, budget &amp; memory</td></tr>
+          <tr><td><code>batuta run --task-file &lt;json&gt;</code></td><td>Execute a task through the LangGraph workflow (persisted in <code>.batuta/checkpoints.db</code>)</td></tr>
           <tr><td><code>batuta resume --thread-id &lt;id&gt; --decision ...</code></td><td>Submit <code>APPROVE</code>, <code>REVISE</code>, or <code>ABORT</code> to a paused HITL thread (records SHA-256 attestation)</td></tr>
-          <tr><td><code>batuta scan --repo .</code></td><td>Run AST/Ruff/Semgrep scanner, deduplicate findings, and queue Track B bug tickets</td></tr>
-          <tr><td><code>batuta inject-feature ...</code></td><td>Queue a priority Track A feature (80–100) and trigger lossless preemption of active Track B work</td></tr>
-          <tr><td><code>batuta worker-once</code></td><td>Claim and execute the highest-priority ticket from <code>.batuta/backlog.db</code></td></tr>
-          <tr><td><code>batuta post-merge --ticket-id &lt;id&gt;</code></td><td>Re-validate AST hashes, deprecate deleted files, and index new modules in living memory</td></tr>
-          <tr><td><code>batuta serve --port 8765</code></td><td>Start authenticated HTTP/SSE MCP Control Server, GitHub webhooks, and Mobile PWA</td></tr>
-          <tr><td><code>batuta mcp-stdio</code></td><td>Run JSON-RPC 2.0 MCP server over stdin/stdout for IDE &amp; CLI coding agents</td></tr>
-          <tr><td><code>batuta telemetry</code></td><td>Display token/USD/debate/verification metrics and optionally <code>--export-jsonl</code></td></tr>
-          <tr><td><code>batuta benchmark</code></td><td>Compare N-tier routing profiles and output recommended <code>agent_overrides</code></td></tr>
+          <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets continuously or single-shot through the Phase 4 governed workflow</td></tr>
+          <tr><td><code>batuta serve --port 8765 --with-worker</code></td><td>Start authenticated HTTP/SSE MCP Server, live Mobile PWA, webhooks &amp; embedded worker</td></tr>
+          <tr><td><code>batuta token issue --reviewer &lt;id&gt;</code></td><td>Issue an HMAC-SHA256 signed per-reviewer <code>btk.*</code> token preventing identity spoofing</td></tr>
+          <tr><td><code>batuta sandbox build --profile polyglot</code></td><td>Build hardened offline container images (<code>python</code>, <code>node</code>, <code>rust</code>, <code>go</code>, <code>polyglot</code>)</td></tr>
+          <tr><td><code>batuta benchmark --live --write-overrides ...</code></td><td>Run simulated or live sandbox replay routing benchmarks and export <code>agent_overrides</code> YAML</td></tr>
         </tbody>
       </table>
     </section>
@@ -531,7 +520,7 @@ batuta telemetry --telemetry-db .batuta/telemetry.db</code></pre>
   </main>
 
   <footer>
-    Batuta v1.0.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
+    Batuta v1.2.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
     View CLI manual via <code>man docs/man/batuta.1</code>
   </footer>
 

@@ -109,11 +109,13 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | Field | Default | Description |
 | :--- | :--- | :--- |
 | `runtime` | `runsc` | OCI runtime (used when `gvisor_enabled: true` and available) |
+| `profile` | `python` | Toolchain build profile (`python`, `node`, `rust`, `go`, `polyglot`) |
 | `image` | `batuta-sandbox:latest` | Pre-built image from `docker/Dockerfile.sandbox` |
 | `network_mode` | `none` | Disables all outbound/inbound container networking |
 | `read_only` | `true` | Mounts root filesystem read-only (with writable `/tmp` tmpfs) |
 | `cap_drop` | `[ALL]` | Drops all Linux kernel capabilities |
 | `user` | `"10001:10001"` | Unprivileged non-root UID:GID |
+| `reuse_container` | `true` | Starts one persistent detached container per ticket (`docker exec`) instead of cold-booting per gate |
 | `resources.cpus` | `2.0` | CPU core quota |
 | `resources.memory` | `4g` | Memory ceiling |
 | `resources.pids_limit` | `256` | Fork-bomb protection |
@@ -155,9 +157,10 @@ Validated by `GovernanceConfig` (`src/batuta/governance/config.py`). If the file
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | Master toggle for outbound HITL notifications |
-| `webhook_urls` | `list[str]` | `[]` | HTTP endpoints receiving JSON alert cards (signed with `X-Batuta-Signature-256` when a secret is provided) |
-| `ntfy_topic_url` | `str \| null` | `null` | Optional `ntfy` topic URL (e.g., `https://ntfy.sh/batuta-ops`) for mobile push alerts with `?thread=<id>` click links |
+| `webhook_urls` | `list[str]` | `[]` | HTTP endpoints receiving JSON alert cards (signed with `X-Batuta-Signature-256`) |
+| `ntfy_topic_url` | `str \| null` | `null` | Optional `ntfy` topic URL for mobile push alerts with `?thread=<id>` click links |
 | `timeout_seconds` | `int` | `5` | Non-blocking HTTP dispatch timeout |
+| `webhook_secret_env` | `str \| null` | `"BATUTA_WEBHOOK_SECRET"` | Environment variable holding the HMAC-SHA256 signing secret for outbound webhooks |
 
 ### `control_server`
 
@@ -165,7 +168,8 @@ Validated by `GovernanceConfig` (`src/batuta/governance/config.py`). If the file
 | :--- | :--- | :--- | :--- |
 | `host` | `str` | `"127.0.0.1"` | Bind address used for dashboard deep-link generation and default server binding |
 | `port` | `int` | `8765` | Default HTTP/SSE & PWA port |
-| `auth_token_env` | `str` | `"BATUTA_CONTROL_TOKEN"` | Environment variable supplying the Bearer token |
+| `auth_token_env` | `str` | `"BATUTA_CONTROL_TOKEN"` | Environment variable supplying the master Bearer token / HMAC signing secret |
+| `require_signed_reviewer_tokens` | `bool` | `false` | When `true`, rejects static master tokens and requires HMAC-SHA256 signed `btk.*` tokens (binding `reviewer_identity = claims.sub`) |
 
 ---
 
@@ -189,9 +193,9 @@ Passed to `batuta run --task-file <path>`:
 | `base_branch` | `str` | `"main"` | Target base branch for PR creation |
 | `title` | `str` | *required* | Short summary of the engineering task |
 | `description` | `str` | *required* | Detailed requirements, acceptance criteria, or bug report |
-| `target_files` | `list[str]` | *required* | Explicitly permitted files for initial planning/scoping |
-| `test_commands` | `list[str]` | `["pytest", "-q"]` | Command array for the `UNIT_TESTS` verification gate |
-| `lint_commands` | `list[str]` | `["ruff", "check", "."]` | Command array for the `LINTER` verification gate |
+| `target_files` | `list[str]` | `[]` | Permitted files for planning/scoping (auto-discovered via `discover_relevant_files` if omitted) |
+| `test_commands` | `list[str]` | `[]` | Command array for `UNIT_TESTS` (auto-detected from `Cargo.toml`/`go.mod`/`package.json`/`pyproject.toml` if omitted) |
+| `lint_commands` | `list[str]` | `[]` | Command array for `LINTER` (auto-detected from project manifest if omitted) |
 | `build_commands` | `list[str]` | `[]` | Optional command array for the `BUILD` gate |
 | `integration_test_commands` | `list[str]` | `[]` | Optional command array for the `INTEGRATION_TESTS` gate |
 | `initial_rank` | `int` | `1` | Starting N-tier rank (clamped by `agent_overrides`) |
@@ -207,9 +211,13 @@ Passed to `batuta run --task-file <path>`:
 | `OPENAI_API_KEY` | `ModelRegistry` | OpenAI API key (if referenced by `api_key_env`) |
 | `ANTHROPIC_API_KEY` | `ModelRegistry` | Anthropic API key (if referenced by `api_key_env`) |
 | `LITELLM_LOCAL_MODEL_COST_MAP` | `ModelRegistry` | Automatically defaulted to `"True"` to avoid network calls on import |
-| `BATUTA_POSTGRES_DSN` | `create_checkpointer` | PostgreSQL connection string for durable LangGraph checkpoints (fallback when `--postgres-dsn` is omitted) |
-| `BATUTA_CONTROL_TOKEN` | `BatutaControlHttpServer` | Bearer token required for `/mcp`, `/sse`, and `/api/v1/*` routes |
+| `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling multi-host `AsyncPostgresSaver`, `PostgresBacklogStore` (`FOR UPDATE SKIP LOCKED`), `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog` |
+| `BATUTA_CONTROL_TOKEN` | `BatutaControlHttpServer` & `ReviewerTokenManager` | Master Bearer token / HMAC-SHA256 signing secret for `btk.*` reviewer tokens |
+| `BATUTA_WEBHOOK_SECRET` | `InterruptNotifier` | HMAC-SHA256 secret for `X-Batuta-Signature-256` outbound HITL webhook signatures |
 | `BATUTA_GITHUB_WEBHOOK_SECRET` | `BatutaControlHttpServer` | HMAC-SHA256 shared secret for validating `POST /webhooks/github` |
+| `GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_API_URL` | `rest_clients` | Native GitHub / GitHub Enterprise REST API authentication for PRs & issues |
+| `GITLAB_TOKEN` | `rest_clients` | Native GitLab REST API authentication for Merge Requests & issues |
+| `FORGEJO_TOKEN` / `GITEA_TOKEN` | `rest_clients` | Native Forgejo / Gitea REST API authentication for Pull Requests & issues |
 
 ---
 
@@ -221,9 +229,10 @@ Passed to `batuta run --task-file <path>`:
 | `.batuta/knowledge/failure_lessons.json` | JSON | Distilled failure diagnostics & anti-patterns promoted by `RetrospectiveCuratorAgent` |
 | `.batuta/knowledge/quarantine.json` | JSON | Deprecated entries awaiting human restoration or 30-day automatic pruning |
 | `.batuta/knowledge/quirks_and_gotchas.md` | Markdown | Human-readable repository quirks hydrated into agent context |
-| `.batuta/backlog.db` | SQLite (WAL) | Dual-track ticket queue, semantic embeddings, and preemption checkpoints |
-| `.batuta/telemetry.db` | SQLite (WAL) | Per-span and per-ticket token, cost, debate, verification, and savings ledger |
-| `.batuta/governance_audit.db` | SQLite (WAL) | Immutable human approval ledger with `attestation_sha256` digests |
+| `.batuta/checkpoints.db` | SQLite (WAL) | Zero-setup durable LangGraph checkpoints enabling cross-process `batuta run` → `batuta resume` |
+| `.batuta/backlog.db` | SQLite (WAL) | Dual-track ticket queue, semantic embeddings, and preemption checkpoints (or Postgres `batuta_backlog_tickets`) |
+| `.batuta/telemetry.db` | SQLite (WAL) | Per-span and per-ticket token, cost, debate, verification, and savings ledger (or Postgres `batuta_telemetry_spans`) |
+| `.batuta/governance_audit.db` | SQLite (WAL) | Immutable human approval ledger with `attestation_sha256` digests (or Postgres `batuta_governance_audit_events`) |
 
 ---
 
@@ -237,8 +246,9 @@ When running `batuta serve`:
 | `GET /healthz` | Public | Liveness probe (`{"status": "ok", "service": "batuta-control"}`) |
 | `POST /webhooks/github` | `X-Hub-Signature-256` | Receives GitHub `issues` and merged `pull_request` webhooks |
 | `POST /mcp` | `Bearer <token>` | JSON-RPC 2.0 MCP endpoint (resources, tools, prompts) |
-| `GET /sse` | `Bearer <token>` | Server-Sent Events stream for MCP endpoint discovery & pending interrupts |
+| `GET /sse` | `Bearer <token>` | Live pub/sub Server-Sent Events stream (`?once=1` or `X-SSE-Mode: snapshot` for one-shot snapshot) |
 | `GET /api/v1/approvals` | `Bearer <token>` | List pending HITL approval interrupts |
+| `GET /api/v1/tickets/{ticket_id}/audit-bundle` | `Bearer <token>` | Full audit bundle including snapshotted unified `git_diff`, `ImplementationSpec`, `TestPlan`, and attestations |
 | `GET /api/v1/interrupts/{thread_id}` | `Bearer <token>` | Modality-formatted (`mobile`) interrupt context |
 | `POST /api/v1/approvals/{thread_id}/decide` | `Bearer <token>` | Submit `APPROVE`, `REVISE`, or `ABORT` decision |
 | `POST /api/v1/features` | `Bearer <token>` | Inject a priority Track A feature request |
