@@ -1,0 +1,150 @@
+from typing import Any
+
+from langgraph.types import Command
+
+from batuta.backlog.store import BacklogStore, BacklogTicket
+from batuta.triage.deduplicator import BacklogDeduplicator
+from batuta.triage.router import TriageRouterAgent
+from batuta.triage.schemas import IncomingWorkItem, TriageDecision
+
+
+class PreemptionCoordinator:
+    """Coordinates cooperative lossless Track-B preemption when Track-A features arrive."""
+
+    def __init__(self, backlog_store: BacklogStore | None = None) -> None:
+        self.backlog_store = backlog_store
+        self._manual_preempt_flag: bool = False
+
+    def trigger_track_a_preemption(self, ticket_id: str | None = None) -> None:
+        del ticket_id
+        self._manual_preempt_flag = True
+
+    def clear_preemption_flag(self) -> None:
+        self._manual_preempt_flag = False
+
+    def should_preempt_track_b(self) -> bool:
+        if self._manual_preempt_flag:
+            return True
+        return bool(self.backlog_store is not None and self.backlog_store.has_queued_track_a())
+
+
+class DualTrackScheduler:
+    """Manages ingestion, deduplication, priority preemption, and LangGraph execution."""
+
+    def __init__(
+        self,
+        backlog_store: BacklogStore,
+        triage_router: TriageRouterAgent,
+        deduplicator: BacklogDeduplicator | None = None,
+        preemption: PreemptionCoordinator | None = None,
+    ) -> None:
+        self.backlog_store = backlog_store
+        self.triage_router = triage_router
+        self.deduplicator = deduplicator or BacklogDeduplicator()
+        self.preemption = preemption or PreemptionCoordinator(backlog_store)
+
+    def submit_work_item(self, item: IncomingWorkItem) -> tuple[BacklogTicket, TriageDecision]:
+        active = self.backlog_store.list_active_for_dedup()
+        embedding, match = self.deduplicator.check_candidate(item, active)
+        summaries = [
+            {
+                "ticket_id": t.ticket_id,
+                "title": t.title,
+                "target_files": t.target_files,
+                "status": t.status,
+            }
+            for t in active
+        ]
+        decision = self.triage_router.triage(
+            item, dedup_match=match, active_backlog_summaries=summaries
+        )
+        ticket = self.backlog_store.enqueue(item, decision, embedding)
+        if decision.track == "TRACK_A_FEATURE" and not decision.is_duplicate:
+            self.preemption.trigger_track_a_preemption(ticket.ticket_id)
+        return ticket, decision
+
+    @staticmethod
+    def _is_preemption_interrupt(result_state: dict[str, Any]) -> bool:
+        if result_state.get("status") == "PAUSED_PREEMPTED":
+            return True
+        interrupts = result_state.get("__interrupt__") or []
+        for intr in interrupts:
+            val = getattr(intr, "value", intr)
+            if isinstance(val, dict) and val.get("reason") == "PREEMPTED_BY_TRACK_A":
+                return True
+        return False
+
+    def run_next_ticket(self, graph: Any) -> dict[str, Any] | None:
+        claimed = self.backlog_store.claim_next_runnable()
+        if claimed is None:
+            return None
+
+        ticket, prior_status = claimed
+        if ticket.track == "TRACK_A_FEATURE" and not self.backlog_store.has_queued_track_a():
+            self.preemption.clear_preemption_flag()
+
+        config = {"configurable": {"thread_id": ticket.thread_id}}
+
+        if prior_status == "PAUSED_PREEMPTED":
+            result_state: dict[str, Any] = graph.invoke(
+                Command(resume={"action": "RESUME_PREEMPTED"}),
+                config=config,
+            )
+        else:
+            initial_state: dict[str, Any] = {
+                "task": {
+                    "ticket_id": ticket.ticket_id,
+                    "repo_url": ticket.repo_url,
+                    "base_branch": ticket.base_branch,
+                    "title": ticket.title,
+                    "description": ticket.description,
+                    "target_files": ticket.target_files or ["README.md"],
+                    "test_commands": ["pytest -q"],
+                    "lint_commands": ["ruff check ."],
+                    "initial_rank": ticket.assigned_rank,
+                    "max_attempts": 3,
+                },
+                "thread_id": ticket.thread_id,
+                "sandbox_id": None,
+                "branch_name": f"batuta/{ticket.ticket_id}",
+                "current_rank": ticket.assigned_rank,
+                "attempt_number": 1,
+                "hydrated_context": None,
+                "patch_result": None,
+                "verification_report": None,
+                "failure_diagnostics": [],
+                "session_annotations": [],
+                "retrospective_report": None,
+                "status": "INGESTED",
+                "pr_url": None,
+                "track": ticket.track,
+                "priority_score": ticket.priority_score,
+                "requires_triage_hitl": ticket.requires_hitl_gate,
+                "triage_approved": not ticket.requires_hitl_gate,
+            }
+            result_state = graph.invoke(initial_state, config=config)
+
+        if self._is_preemption_interrupt(result_state):
+            self.backlog_store.mark_preempted(ticket.ticket_id)
+            outcome_status = "PAUSED_PREEMPTED"
+        elif "__interrupt__" in result_state:
+            self.backlog_store.update_status(ticket.ticket_id, "ESCALATED_HITL")
+            outcome_status = "ESCALATED_HITL"
+        elif result_state.get("pr_url"):
+            self.backlog_store.update_status(
+                ticket.ticket_id, "PR_READY", pr_url=result_state["pr_url"]
+            )
+            outcome_status = "PR_READY"
+        else:
+            self.backlog_store.update_status(ticket.ticket_id, "FAILED")
+            outcome_status = "FAILED"
+
+        return {
+            "ticket_id": ticket.ticket_id,
+            "track": ticket.track,
+            "priority_score": ticket.priority_score,
+            "resumed_from_preemption": prior_status == "PAUSED_PREEMPTED",
+            "queue_status": outcome_status,
+            "pr_url": result_state.get("pr_url"),
+            "state": result_state,
+        }

@@ -42,7 +42,14 @@ class HumanApprovalDecision(BaseModel):
     revision_instructions: str | None = None
 
 
-HitlStage = Literal["DEBATE_DEADLOCK", "BREAKING_CHANGE", "VERIFICATION", "PEER_REVIEW"]
+HitlStage = Literal[
+    "TRIAGE_GOVERNANCE",
+    "DEBATE_DEADLOCK",
+    "BREAKING_CHANGE",
+    "VERIFICATION",
+    "PEER_REVIEW",
+    "PREEMPTED",
+]
 
 
 class BatutaPhase1State(TypedDict):
@@ -69,6 +76,7 @@ class BatutaPhase1State(TypedDict):
         "CODE_REVIEW",
         "PEER_APPROVED",
         "PR_CREATED",
+        "PAUSED_PREEMPTED",
         "ESCALATED_HITL",
         "RETROSPECTIVE_COMPLETE",
         "FAILED",
@@ -85,6 +93,11 @@ class BatutaPhase1State(TypedDict):
     peer_review_rejections: NotRequired[int]
     hitl_stage: NotRequired[HitlStage | None]
     human_debate_guidance: NotRequired[str | None]
+    track: NotRequired[Literal["TRACK_A_FEATURE", "TRACK_B_BUG"]]
+    priority_score: NotRequired[int]
+    requires_triage_hitl: NotRequired[bool]
+    triage_approved: NotRequired[bool]
+    preempted_at_node: NotRequired[str | None]
 
 
 BatutaWorkflowState = BatutaPhase1State

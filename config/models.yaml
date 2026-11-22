@@ -54,3 +54,12 @@ agent_overrides:
   qa_strategist:
     min_rank: 3
     max_rank: 4
+  triage_router:
+    min_rank: 1
+    max_rank: 4
+  scanner_analyzer:
+    min_rank: 1
+    max_rank: 4
+  knowledge_curator:
+    min_rank: 1
+    max_rank: 4

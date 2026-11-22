@@ -6,9 +6,13 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Any
 
 from langgraph.types import Command
 
+from batuta.backlog.github_sync import GitHubIssueSync
+from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
+from batuta.backlog.store import BacklogStore
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
@@ -18,10 +22,15 @@ from batuta.graph.workflow import (
     WorkflowDependencies,
     build_phase1_graph,
     build_phase2_graph,
+    build_phase3_graph,
     create_checkpointer,
 )
+from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import DriverKind, SandboxManager
+from batuta.scanner.analyzer import ScannerAnalyzerAgent
+from batuta.triage.router import TriageRouterAgent
+from batuta.triage.schemas import IncomingWorkItem
 from batuta.vcs.pr_publisher import DraftPRPublisher
 from batuta.verification.gate_runner import VerificationGateRunner
 from batuta.workers.coding_harness import HeadlessCodingHarness
@@ -34,10 +43,12 @@ def _build_deps(
     driver: DriverKind | None,
     dry_run: bool,
     proxy: ModelGatewayProxy | None,
+    preemption: PreemptionCoordinator | None = None,
 ) -> WorkflowDependencies:
+    knowledge_store = KnowledgeStore(knowledge_dir)
     return WorkflowDependencies(
         model_registry=registry,
-        knowledge_store=KnowledgeStore(knowledge_dir),
+        knowledge_store=knowledge_store,
         sandbox_manager=SandboxManager(sandbox_config, dry_run=dry_run),
         coding_harness=HeadlessCodingHarness(),
         gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
@@ -48,7 +59,19 @@ def _build_deps(
         dry_run_vcs=dry_run,
         deliberation_orchestrator=BatutaGroupChatOrchestrator(registry, dry_run=dry_run),
         peer_reviewer=PostImplementationPeerReviewer(registry, dry_run=dry_run),
+        preemption_coordinator=preemption,
+        curator_agent=RetrospectiveCuratorAgent(
+            knowledge_store, model_registry=registry, dry_run=dry_run
+        ),
     )
+
+
+def _select_graph(phase: int, deps: WorkflowDependencies, checkpointer: Any) -> Any:
+    if phase == 1:
+        return build_phase1_graph(deps, checkpointer=checkpointer)
+    if phase == 2:
+        return build_phase2_graph(deps, checkpointer=checkpointer)
+    return build_phase3_graph(deps, checkpointer=checkpointer)
 
 
 async def _run_task(args: argparse.Namespace) -> int:
@@ -74,11 +97,7 @@ async def _run_task(args: argparse.Namespace) -> int:
                 proxy=proxy,
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
-                graph = (
-                    build_phase2_graph(deps, checkpointer=checkpointer)
-                    if args.phase == 2
-                    else build_phase1_graph(deps, checkpointer=checkpointer)
-                )
+                graph = _select_graph(args.phase, deps, checkpointer)
                 initial_state: BatutaPhase1State = {
                     "task": task.model_dump(),
                     "thread_id": thread_id,
@@ -134,7 +153,7 @@ async def _run_task(args: argparse.Namespace) -> int:
                     "current_rank": values.get("current_rank"),
                     "retrospective_report": values.get("retrospective_report"),
                 }
-                if args.phase == 2:
+                if args.phase >= 2:
                     summary["deliberation_turns"] = (values.get("deliberation_result") or {}).get(
                         "turns_used"
                     )
@@ -177,11 +196,7 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 proxy=proxy,
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
-                graph = (
-                    build_phase2_graph(deps, checkpointer=checkpointer)
-                    if args.phase == 2
-                    else build_phase1_graph(deps, checkpointer=checkpointer)
-                )
+                graph = _select_graph(args.phase, deps, checkpointer)
                 async for event in graph.astream(
                     Command(resume=decision.model_dump()), config=config
                 ):
@@ -230,13 +245,180 @@ async def _resume_task(args: argparse.Namespace) -> int:
         shutil.rmtree(socket_dir, ignore_errors=True)
 
 
+def _cmd_scan(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    knowledge_store = KnowledgeStore(args.knowledge_dir)
+    backlog_store = BacklogStore(args.backlog_db)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
+    scanner = ScannerAnalyzerAgent(
+        model_registry=registry,
+        knowledge_store=knowledge_store,
+        dry_run=args.dry_run,
+    )
+
+    summary = scanner.scan_repository(args.repo)
+    queued_count = 0
+    duplicate_count = 0
+    published_issues: list[int] = []
+
+    for finding in summary.vetted_findings:
+        issue_num: int | None = None
+        if args.publish_github_issues:
+            issue_num = GitHubIssueSync.publish_finding_issue(finding, dry_run=args.dry_run)
+            if issue_num is not None:
+                published_issues.append(issue_num)
+
+        target_files = list(dict.fromkeys(loc.file_path for loc in finding.affected_locations))
+        item = IncomingWorkItem(
+            ticket_id=finding.finding_id,
+            source="AUTONOMOUS_SCANNER",
+            title=finding.title,
+            description=(
+                f"{finding.root_cause_analysis}\n\n"
+                f"Reproduction: {finding.reproduction_hypothesis}\n"
+                f"Fix: {finding.suggested_fix_direction}"
+            ),
+            repo_url=args.repo,
+            target_files=target_files,
+            labels=["type:bug", "agent:queued"],
+            finding_category=finding.category,
+            finding_severity=finding.severity,
+            github_issue_number=issue_num,
+        )
+        ticket, _ = scheduler.submit_work_item(item)
+        if ticket.status == "DUPLICATE":
+            duplicate_count += 1
+        else:
+            queued_count += 1
+
+    print(
+        json.dumps(
+            {
+                "event": "scan_complete",
+                "repo": args.repo,
+                "scanned_files_count": summary.scanned_files_count,
+                "raw_findings_count": summary.raw_findings_count,
+                "vetted_findings_count": len(summary.vetted_findings),
+                "queued_count": queued_count,
+                "duplicate_count": duplicate_count,
+                "published_issues": published_issues,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_inject_feature(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    backlog_store = BacklogStore(args.backlog_db)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
+
+    ticket_id = args.ticket_id or f"FEAT-{uuid.uuid4().hex[:6].upper()}"
+    item = IncomingWorkItem(
+        ticket_id=ticket_id,
+        source="HUMAN_CLI",
+        title=args.title,
+        description=args.description,
+        repo_url=args.repo,
+        target_files=list(args.target_files),
+        labels=["type:feature"],
+    )
+    ticket, decision = scheduler.submit_work_item(item)
+    print(
+        json.dumps(
+            {
+                "event": "feature_injected",
+                "ticket": ticket.model_dump(exclude={"embedding"}),
+                "preempt_active_track_b": decision.preempt_active_track_b,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+async def _cmd_worker_once(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    backlog_store = BacklogStore(args.backlog_db)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    preemption = PreemptionCoordinator(backlog_store)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=triage_router,
+        preemption=preemption,
+    )
+
+    proxy_base = (
+        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
+    )
+    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+
+    try:
+        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+            deps = _build_deps(
+                registry=registry,
+                sandbox_config=args.sandbox_config,
+                knowledge_dir=args.knowledge_dir,
+                driver=args.driver,
+                dry_run=args.dry_run,
+                proxy=proxy,
+                preemption=preemption,
+            )
+            async with create_checkpointer(args.postgres_dsn) as checkpointer:
+                graph = build_phase3_graph(deps, checkpointer=checkpointer)
+                outcome = scheduler.run_next_ticket(graph)
+                if outcome is None:
+                    print(json.dumps({"event": "queue_empty"}, indent=2))
+                    return 0
+                print(
+                    json.dumps(
+                        {
+                            "event": "worker_cycle_complete",
+                            "ticket_id": outcome["ticket_id"],
+                            "track": outcome["track"],
+                            "priority_score": outcome["priority_score"],
+                            "resumed_from_preemption": outcome["resumed_from_preemption"],
+                            "queue_status": outcome["queue_status"],
+                            "pr_url": outcome["pr_url"],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+def _cmd_post_merge(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    knowledge_store = KnowledgeStore(args.knowledge_dir)
+    backlog_store = BacklogStore(args.backlog_db)
+    if backlog_store.get_ticket(args.ticket_id) is not None:
+        backlog_store.update_status(args.ticket_id, "MERGED")
+
+    curator = RetrospectiveCuratorAgent(
+        store=knowledge_store, model_registry=registry, dry_run=args.dry_run
+    )
+    report = curator.sync_merged_pr(
+        ticket_id=args.ticket_id,
+        repo_path=args.repo,
+        merge_commit_sha=args.merge_sha,
+        persist=not args.dry_run,
+    )
+    print(json.dumps(report.model_dump(), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a JSON task")
     run_p.add_argument("--task-file", required=True, help="Path to Phase1TaskInput JSON file")
-    run_p.add_argument("--phase", choices=[1, 2], type=int, default=2)
+    run_p.add_argument("--phase", choices=[1, 2, 3], type=int, default=3)
     run_p.add_argument("--models-config", default="config/models.yaml")
     run_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     run_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
@@ -251,7 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     res_p.add_argument("--decision", choices=["APPROVE", "REVISE", "ABORT"], required=True)
     res_p.add_argument("--reviewer", required=True)
     res_p.add_argument("--instructions", default=None)
-    res_p.add_argument("--phase", choices=[1, 2], type=int, default=2)
+    res_p.add_argument("--phase", choices=[1, 2, 3], type=int, default=3)
     res_p.add_argument("--models-config", default="config/models.yaml")
     res_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     res_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
@@ -260,6 +442,45 @@ def build_parser() -> argparse.ArgumentParser:
     )
     res_p.add_argument("--postgres-dsn", default=None)
     res_p.add_argument("--dry-run", action="store_true")
+
+    scan_p = sub.add_parser("scan", help="Scan repository for autonomous Track B bugs")
+    scan_p.add_argument("--repo", default=".")
+    scan_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    scan_p.add_argument("--models-config", default="config/models.yaml")
+    scan_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    scan_p.add_argument("--publish-github-issues", action="store_true")
+    scan_p.add_argument("--dry-run", action="store_true")
+
+    inj_p = sub.add_parser("inject-feature", help="Inject a priority Track A feature request")
+    inj_p.add_argument("--ticket-id", default=None)
+    inj_p.add_argument("--title", required=True)
+    inj_p.add_argument("--description", required=True)
+    inj_p.add_argument("--target-files", nargs="+", required=True)
+    inj_p.add_argument("--repo", default=".")
+    inj_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    inj_p.add_argument("--models-config", default="config/models.yaml")
+    inj_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    inj_p.add_argument("--dry-run", action="store_true")
+
+    wrk_p = sub.add_parser("worker-once", help="Claim and execute the highest-priority queued item")
+    wrk_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    wrk_p.add_argument("--models-config", default="config/models.yaml")
+    wrk_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    wrk_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    wrk_p.add_argument(
+        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
+    )
+    wrk_p.add_argument("--postgres-dsn", default=None)
+    wrk_p.add_argument("--dry-run", action="store_true")
+
+    pm_p = sub.add_parser("post-merge", help="Synchronize knowledge store after PR merge")
+    pm_p.add_argument("--ticket-id", required=True)
+    pm_p.add_argument("--repo", default=".")
+    pm_p.add_argument("--merge-sha", default="HEAD")
+    pm_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    pm_p.add_argument("--models-config", default="config/models.yaml")
+    pm_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    pm_p.add_argument("--dry-run", action="store_true")
 
     return parser
 
@@ -271,6 +492,14 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run_task(args))
     if args.command == "resume":
         return asyncio.run(_resume_task(args))
+    if args.command == "scan":
+        return _cmd_scan(args)
+    if args.command == "inject-feature":
+        return _cmd_inject_feature(args)
+    if args.command == "worker-once":
+        return asyncio.run(_cmd_worker_once(args))
+    if args.command == "post-merge":
+        return _cmd_post_merge(args)
     return 1
 
 

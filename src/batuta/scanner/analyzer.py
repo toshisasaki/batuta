@@ -1,0 +1,224 @@
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from batuta.deliberation.personas import extract_json_object
+from batuta.deliberation.repo_context import RepoContextExtractor
+from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+from batuta.knowledge.store import KnowledgeStore
+from batuta.scanner.prompts import SCANNER_SYSTEM_PROMPT, build_scanner_slice_prompt
+from batuta.scanner.schemas import CodeLocation, FindingReport, RawStaticFinding, ScanSummary
+from batuta.scanner.static_collectors import StaticAnalysisCollector
+
+
+class ScannerAnalyzerAgent:
+    """Executes static scanning + Rank-1 LLM filtering with confidence < 0.75 vertical step-up."""
+
+    agent_name: str = "scanner_analyzer"
+
+    def __init__(
+        self,
+        model_registry: ModelRegistry,
+        knowledge_store: KnowledgeStore | None = None,
+        collector: StaticAnalysisCollector | None = None,
+        confidence_threshold: float = 0.75,
+        min_publish_confidence: float = 0.60,
+        dry_run: bool = False,
+    ) -> None:
+        self.model_registry = model_registry
+        self.knowledge_store = knowledge_store
+        self.collector = collector or StaticAnalysisCollector()
+        self.confidence_threshold = confidence_threshold
+        self.min_publish_confidence = min_publish_confidence
+        self.dry_run = dry_run
+
+    @staticmethod
+    def _numbered_slice(
+        file_path: Path, start_line: int, end_line: int, padding: int = 25, full_file: bool = False
+    ) -> str:
+        if not file_path.is_file():
+            return ""
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if full_file:
+            s, e = 1, len(lines)
+        else:
+            s = max(1, start_line - padding)
+            e = min(len(lines), end_line + padding)
+        return "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))
+
+    def _invoke_finding_at_rank(
+        self,
+        *,
+        rank: int,
+        escalated_from_rank: int | None,
+        finding_id: str,
+        raw: RawStaticFinding,
+        numbered_slice: str,
+        hydrated_context: dict[str, Any] | None,
+        expanded_call_graph: str | None,
+    ) -> FindingReport:
+        user_prompt = build_scanner_slice_prompt(
+            file_path=raw.file_path,
+            numbered_code_slice=numbered_slice,
+            raw_finding=raw,
+            hydrated_context=hydrated_context,
+            expanded_call_graph=expanded_call_graph,
+        )
+        convo: list[dict[str, Any]] = [
+            {"role": "system", "content": SCANNER_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+        last_err: Exception | None = None
+        for attempt in range(2):
+            resp, metadata = self.model_registry.chat_completion(
+                requested_rank=rank,
+                messages=convo,
+                agent_name=self.agent_name,
+                escalated_from_rank=escalated_from_rank,
+                temperature=0.0,
+            )
+            choices = resp.get("choices") or []
+            raw_text = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+            try:
+                parsed = extract_json_object(raw_text)
+                parsed.setdefault("finding_id", finding_id)
+                parsed.setdefault("category", raw.category)
+                parsed.setdefault("severity", raw.severity)
+                parsed.setdefault(
+                    "affected_locations",
+                    [
+                        {
+                            "file_path": raw.file_path,
+                            "start_line": raw.start_line,
+                            "end_line": raw.end_line,
+                        }
+                    ],
+                )
+                parsed["model_routing"] = metadata.model_dump()
+                return FindingReport(**parsed)
+            except (ValueError, ValidationError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    convo.append({"role": "assistant", "content": raw_text})
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": f"Schema error: {exc}. Return ONLY valid FindingReport JSON.",
+                        }
+                    )
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
+
+    def scan_repository(
+        self, repo_path: str | Path, target_files: list[str] | None = None
+    ) -> ScanSummary:
+        root = Path(repo_path)
+        scanned_files, raw_findings = self.collector.collect_all(root, target_files=target_files)
+        grouped: dict[str, list[RawStaticFinding]] = defaultdict(list)
+        for rf in raw_findings:
+            grouped[rf.file_path].append(rf)
+
+        vetted: list[FindingReport] = []
+        r1_ep = self.model_registry.get_candidates(1)[0]
+        r1_routing = ModelBindingMetadata(
+            requested_rank=1,
+            resolved_rank=1,
+            max_configured_rank=self.model_registry.max_rank,
+            resolved_provider=r1_ep.provider,
+            resolved_model=r1_ep.model,
+            fallback_index=0,
+        )
+
+        finding_counter = 0
+        extractor = RepoContextExtractor()
+
+        for file_path, file_findings in grouped.items():
+            hydrated_ctx: dict[str, Any] | None = None
+            if self.knowledge_store is not None:
+                hyd = self.knowledge_store.hydrate_for_files([file_path])
+                hydrated_ctx = {
+                    "active": [e.model_dump() for e in hyd["active"]],
+                    "suspect": [e.model_dump() for e in hyd["suspect"]],
+                }
+
+            for raw in file_findings:
+                finding_counter += 1
+                fid = f"FIND-{finding_counter:04d}"
+
+                if self.dry_run:
+                    title = f"[{raw.rule_id}] {raw.message}"[:120]
+                    vetted.append(
+                        FindingReport(
+                            model_routing=r1_routing,
+                            finding_id=fid,
+                            category=raw.category,
+                            severity=raw.severity,
+                            confidence_score=0.90,
+                            title=title,
+                            root_cause_analysis=raw.message,
+                            reproduction_hypothesis=(
+                                f"Invoke code path at {raw.file_path}:{raw.start_line}."
+                            ),
+                            affected_locations=[
+                                CodeLocation(
+                                    file_path=raw.file_path,
+                                    start_line=raw.start_line,
+                                    end_line=raw.end_line,
+                                )
+                            ],
+                            suggested_fix_direction=(
+                                f"Remediate {raw.rule_id} in {raw.file_path} safely."
+                            ),
+                            escalated_to_next_rank=False,
+                        )
+                    )
+                    continue
+
+                rank = 1
+                escalated_from: int | None = None
+                code_slice = self._numbered_slice(root / file_path, raw.start_line, raw.end_line)
+                report = self._invoke_finding_at_rank(
+                    rank=rank,
+                    escalated_from_rank=escalated_from,
+                    finding_id=fid,
+                    raw=raw,
+                    numbered_slice=code_slice,
+                    hydrated_context=hydrated_ctx,
+                    expanded_call_graph=None,
+                )
+
+                while (
+                    report.confidence_score < self.confidence_threshold
+                    or report.escalated_to_next_rank
+                ) and rank < self.model_registry.max_rank:
+                    escalated_from = rank
+                    rank += 1
+                    full_slice = self._numbered_slice(
+                        root / file_path, raw.start_line, raw.end_line, full_file=True
+                    )
+                    expanded_ctx = extractor.build_deliberation_context(
+                        repo_path=root, target_files=[file_path], hydrated_context=hydrated_ctx
+                    )
+                    report = self._invoke_finding_at_rank(
+                        rank=rank,
+                        escalated_from_rank=escalated_from,
+                        finding_id=fid,
+                        raw=raw,
+                        numbered_slice=full_slice,
+                        hydrated_context=hydrated_ctx,
+                        expanded_call_graph=expanded_ctx,
+                    )
+
+                if report.confidence_score >= self.min_publish_confidence:
+                    vetted.append(report)
+
+        return ScanSummary(
+            repo_path=str(root),
+            scanned_files_count=len(scanned_files),
+            raw_findings_count=len(raw_findings),
+            vetted_findings=vetted,
+        )

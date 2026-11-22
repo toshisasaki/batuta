@@ -4,7 +4,17 @@ from pydantic import BaseModel, Field, model_validator
 
 LifecycleState = Literal["ACTIVE", "SUSPECT", "QUARANTINED", "PRUNED"]
 EntryCategory = Literal["INVARIANT", "GOTCHA", "FAILURE_LESSON", "COMPONENT_BOUNDARY"]
-AnnotationPhase = Literal["HYDRATE", "DEBATE", "IMPLEMENT", "VERIFY", "CODE_REVIEW", "HITL"]
+AnnotationPhase = Literal[
+    "SCAN",
+    "TRIAGE",
+    "HYDRATE",
+    "DEBATE",
+    "IMPLEMENT",
+    "VERIFY",
+    "CODE_REVIEW",
+    "POST_MERGE",
+    "HITL",
+]
 
 _CATEGORY_ALIASES: dict[str, EntryCategory] = {
     "CONVENTION": "INVARIANT",
@@ -21,6 +31,7 @@ class KnowledgeEntry(BaseModel):
     category: EntryCategory
     target_files: list[str]
     git_blob_sha: str | None = None
+    ast_symbol_hash: str | None = None
     content: str
     state: LifecycleState = "ACTIVE"
     verification_count: int = 0

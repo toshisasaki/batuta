@@ -1,3 +1,5 @@
+import ast
+import hashlib
 import json
 import os
 import subprocess
@@ -82,10 +84,46 @@ class KnowledgeStore:
                     shas[rel_path] = hash_proc.stdout.strip()
         return shas
 
+    @staticmethod
+    def compute_ast_symbol_hashes(repo_path: str | Path, target_files: list[str]) -> dict[str, str]:
+        """Computes canonical AST symbol digests ignoring comments, docstrings, and formatting."""
+        root = Path(repo_path)
+        hashes: dict[str, str] = {}
+        for rel_path in target_files:
+            if not rel_path.endswith(".py"):
+                continue
+            full_file = root / rel_path
+            if not full_file.is_file():
+                continue
+            try:
+                source = full_file.read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(source)
+            except SyntaxError:
+                continue
+
+            signatures: list[str] = []
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    args = ",".join(a.arg for a in node.args.args)
+                    signatures.append(f"func:{node.name}({args})")
+                elif isinstance(node, ast.ClassDef):
+                    bases = ",".join(ast.unparse(b) for b in node.bases)
+                    methods = sorted(
+                        f"{item.name}({','.join(a.arg for a in item.args.args)})"
+                        for item in node.body
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    )
+                    signatures.append(f"class:{node.name}[{bases}]:{','.join(methods)}")
+            signatures.sort()
+            digest = hashlib.sha256("\n".join(signatures).encode("utf-8")).hexdigest()[:16]
+            hashes[rel_path] = digest
+        return hashes
+
     def hydrate_for_files(
         self,
         target_files: list[str],
         current_blob_shas: dict[str, str] | None = None,
+        current_ast_hashes: dict[str, str] | None = None,
     ) -> dict[str, list[KnowledgeEntry]]:
         """Hydrates ACTIVE and SUSPECT knowledge entries matching target_files."""
         target_set = set(target_files)
@@ -101,7 +139,14 @@ class KnowledgeStore:
             if current_blob_shas and entry.git_blob_sha:
                 for tf in entry.target_files:
                     if tf in current_blob_shas and current_blob_shas[tf] != entry.git_blob_sha:
-                        entry.state = "SUSPECT"
+                        if (
+                            current_ast_hashes is not None
+                            and entry.ast_symbol_hash is not None
+                            and current_ast_hashes.get(tf) == entry.ast_symbol_hash
+                        ):
+                            entry.git_blob_sha = current_blob_shas[tf]
+                        else:
+                            entry.state = "SUSPECT"
 
             if entry.state == "ACTIVE":
                 active_matches.append(entry)
@@ -218,12 +263,14 @@ class KnowledgeStore:
         insight: CandidateInsight,
         commit_sha: str = "HEAD",
         git_blob_sha: str | None = None,
+        ast_symbol_hash: str | None = None,
     ) -> KnowledgeEntry:
         entry = KnowledgeEntry(
             entry_id=insight_id,
             category=insight.category,
             target_files=insight.target_files,
             git_blob_sha=git_blob_sha,
+            ast_symbol_hash=ast_symbol_hash,
             content=f"{insight.summary} (Evidence: {insight.evidence})",
             state="ACTIVE",
             verification_count=1,

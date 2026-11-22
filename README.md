@@ -1,6 +1,6 @@
 # Batuta: Autonomous Multi-Agent Software Engineering Platform
 
-Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement, backed by a living codebase memory and continuous retrospective layer.
+Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement, backed by a living codebase memory, dual-track autonomous backlog, lossless priority preemption, and continuous retrospective layer.
 
 ---
 
@@ -19,14 +19,16 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
   - Authenticates sandbox requests using per-session bearer tokens (`Authorization: Bearer <token>`, rejecting unauthorized requests with HTTP `401`) so raw provider API keys never enter sandboxes.
   - Tracks per-session routing metadata (`get_last_routing_metadata`) for accurate PR and audit telemetry.
 
-#### 2. Living Codebase Memory & Phased Lifecycle
-- **Schemas** (`src/batuta/knowledge/schemas.py`): `KnowledgeEntry` (with `git_blob_sha`, `unreferenced_runs`, and `quarantined_at`), `CandidateInsight` (with blueprint alias normalization), `SessionAnnotation` (`HYDRATE`, `DEBATE`, `IMPLEMENT`, `VERIFY`, `CODE_REVIEW`, `HITL`), `RetrospectiveAction`, and `RetrospectiveReport`.
+#### 2. Living Codebase Memory, AST Hashing & Phased Lifecycle
+- **Schemas** (`src/batuta/knowledge/schemas.py`): `KnowledgeEntry` (with `git_blob_sha`, `ast_symbol_hash`, `unreferenced_runs`, and `quarantined_at`), `CandidateInsight` (with blueprint alias normalization), `SessionAnnotation` (`SCAN`, `TRIAGE`, `HYDRATE`, `DEBATE`, `IMPLEMENT`, `VERIFY`, `CODE_REVIEW`, `POST_MERGE`, `HITL`), `RetrospectiveAction`, and `RetrospectiveReport`.
 - **Knowledge Store** (`src/batuta/knowledge/store.py`, `.batuta/knowledge/`):
   - Pre-flight hydration (`hydrate_for_files`) against `architecture_map.json`, `failure_lessons.json`, `quarantine.json`, and `quirks_and_gotchas.md`.
-  - Git blob SHA staleness detection (`compute_git_blob_shas`) using `git rev-parse HEAD:<file>` with `git hash-object` fallback.
+  - Git blob SHA (`compute_git_blob_shas`) and canonical Python AST symbol digest (`compute_ast_symbol_hashes`) staleness detection—comment/formatting edits keep entries `ACTIVE`, while structural signature changes transition them to `SUSPECT`.
   - Strict 4-state phased deprecation lifecycle (`ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED`), including unreferenced-run staleness tracking (`unreferenced_runs >= 5 -> SUSPECT`) and 30-day quarantine expiration (`prune_expired_quarantine`).
   - Atomic JSON persistence (`save()`) using temp-file write + `os.replace`.
-- **Retrospective Curator** (`src/batuta/knowledge/retrospective.py`): Consolidates in-run discoveries, session annotations, validations, invalidations, and quarantine pruning across deliberation, implementation, verification, and peer review.
+- **Retrospective & Post-Merge Curator** (`src/batuta/knowledge/retrospective.py`, `curator_agent.py`):
+  - `RetrospectiveCuratorAgent.curate_post_run()` distills failure diagnostics at Rank 1 and anchors promoted lessons with `git_blob_sha` and `ast_symbol_hash`.
+  - `RetrospectiveCuratorAgent.sync_merged_pr()` inspects merged PR diffs, validates unchanged AST entries, deprecates entries for deleted files through the phased lifecycle, and indexes new `src/*.py` modules as `COMPONENT_BOUNDARY` entries in `architecture_map.json`.
 
 #### 3. Pluggable Ephemeral Sandbox Runtime
 - **Sandbox Manager** (`src/batuta/sandbox/manager.py`, `config/sandbox.yaml`):
@@ -69,17 +71,33 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 - **Post-Implementation Peer Reviewer** (`src/batuta/deliberation/peer_review.py`):
   - `PostImplementationPeerReviewer` gates PR creation on deterministic spec/test diff checks, Security `POST_IMPLEMENTATION_DIFF` audit (`APPROVED` vs `CHANGES_REQUIRED` / `REJECTED_VETO`), and QA diff sign-off.
 
-#### 7. Checkpointed LangGraph Control Plane, Draft PR Publisher & CLI
-- **LangGraph Workflows** (`src/batuta/graph/state.py`, `workflow.py`):
-  - `build_phase2_graph` (default): `ingest_task -> hydrate_context -> run_deliberation -> provision_sandbox -> run_implementer -> run_verification -> run_peer_review -> publish_draft_pr -> run_retrospective -> END`.
-  - Supports stage-aware HITL `interrupt()` & `Command(resume=...)` across `DEBATE_DEADLOCK`, `BREAKING_CHANGE`, `VERIFICATION`, and `PEER_REVIEW` (including sandbox-preserving `peer_review_rework` on 1st rejection and automatic HITL escalation on 2 consecutive peer-review vetoes).
-  - Keeps `build_phase1_graph` fully intact for `--phase 1` and backward compatibility.
-  - Durable checkpointing via `create_checkpointer()` using `AsyncPostgresSaver` (`BATUTA_POSTGRES_DSN`) with `MemorySaver` fallback.
-- **Draft PR Publisher** (`src/batuta/vcs/pr_publisher.py`):
-  - Blocks publishing unless verification passed, `GITLEAKS_SECRETS` explicitly passed, and post-implementation peer review approved the diff; renders deliberation, test plan, verification table, and security/QA diff audit summaries in the PR body.
+---
+
+### Phase 3 — Autonomous Bug Discovery, Dual-Track Backlog & Lossless Preemption
+
+#### 7. Autonomous Repository Scanner & Analyzer (`src/batuta/scanner/`)
+- **Static & AST Collectors** (`static_collectors.py`): Offline Python AST detector (`AST-SEC-EVAL`, `AST-SEC-SHELL-TRUE`, `AST-SEC-UNSAFE-YAML`, `AST-BUG-MUTABLE-DEFAULT`, `AST-BUG-SILENT-EXCEPT`, `AST-PERF-NO-TIMEOUT`, `AST-DEBT-GOD-FUNCTION`) plus optional sanitized `ruff` and `semgrep` JSON collectors.
+- **Scanner Analyzer Agent** (`analyzer.py`, `schemas.py`, `prompts.py`): Evaluates findings on numbered code slices starting at Rank 1, automatically stepping up (`rank + 1`) with expanded local call-graph context when `confidence_score < 0.75` or `escalated_to_next_rank=True`, and filtering low-confidence false positives (`< 0.60`).
+
+#### 8. Embedding-Based Deduplication & Triage Router (`src/batuta/triage/`, `src/batuta/backlog/embeddings.py`)
+- **Offline Embeddings** (`embeddings.py`): Deterministic 256-dim feature-hashing embedder (`DeterministicHashEmbedder`) with `cosine_similarity` and optional `LiteLLMEmbedder` fallback.
+- **Deduplicator** (`deduplicator.py`): Combines exact title/file-set matching with semantic similarity thresholds (`>= 0.88` automatic duplicate; `0.72..0.88` ambiguous band triggering rank step-up adjudication).
+- **Triage Router** (`router.py`, `schemas.py`, `prompts.py`): Enforces `TRACK_A_FEATURE` (`priority_score` `80..100`, `preempt_active_track_b=True`) vs. `TRACK_B_BUG` (`priority_score` `1..79` ordered `CRITICAL SECURITY > HIGH BUG > MEDIUM PERFORMANCE > LOW TECH_DEBT`) and triggers `requires_hitl_gate=True` on sensitive targets (auth, crypto, billing, migrations, schemas, CI/Dockerfiles).
+
+#### 9. Persistent Dual-Track Backlog, GitHub Sync & Lossless Preemption (`src/batuta/backlog/`, `src/batuta/graph/`)
+- **Durable SQLite Queue** (`backlog/store.py`): WAL-mode `BacklogStore` with atomic `claim_next_runnable()` ordering `TRACK_A_FEATURE` ahead of all `TRACK_B_BUG` severities and tracking `PAUSED_PREEMPTED` state.
+- **GitHub Webhook & Issue Sync** (`backlog/github_sync.py`): Constant-time HMAC-SHA256 `verify_github_signature()`, `issues` (`type:feature` / `type:bug` + `agent:queued`) and merged `pull_request` webhook dispatcher, and `publish_finding_issue()`.
+- **Preemption Coordinator & Dual-Track Scheduler** (`backlog/scheduler.py`) + **Phase 3 LangGraph Workflow** (`graph/workflow.py` `build_phase3_graph`):
+  - Adds `triage_governance_gate`, cooperative lossless preemption interrupts (`PREEMPTED_BY_TRACK_A`) that destroy active ephemeral containers while preserving checkpointed deliberation state, and `RetrospectiveCuratorAgent` consolidation.
+  - Keeps `build_phase1_graph` and `build_phase2_graph` intact for `--phase 1` / `--phase 2`.
+- **Draft PR Publisher** (`src/batuta/vcs/pr_publisher.py`): Blocks publishing unless verification passed, `GITLEAKS_SECRETS` explicitly passed, and post-implementation peer review approved the diff; renders deliberation, test plan, verification table, and security/QA diff audit summaries.
 - **CLI Entrypoint** (`src/batuta/cli.py`, `batuta` console script):
-  - `batuta run --phase {1,2} --task-file <path>` (defaults to `--phase 2`, exits `0` on completion and `2` on HITL interrupt).
-  - `batuta resume --phase {1,2} --thread-id <id> --decision {APPROVE,REVISE,ABORT} --reviewer <id>` resumes interrupted HITL threads.
+  - `batuta run --phase {1,2,3} --task-file <path>` (defaults to `--phase 3`).
+  - `batuta resume --phase {1,2,3} --thread-id <id> --decision {APPROVE,REVISE,ABORT} --reviewer <id>`.
+  - `batuta scan --repo <path>` — scans repository and enqueues deduplicated `TRACK_B_BUG` items.
+  - `batuta inject-feature --title <t> --description <d> --target-files ...` — injects a priority `TRACK_A_FEATURE` item.
+  - `batuta worker-once` — claims and executes (or resumes) the highest-priority queued ticket.
+  - `batuta post-merge --ticket-id <id> --repo <path>` — marks ticket `MERGED` and synchronizes `.batuta/knowledge/`.
 
 ---
 
@@ -97,12 +115,15 @@ batuta/
 │   ├── entrypoint.sh             # UDS-to-loopback bridge & git branch init
 │   └── semgrep-rules.yaml        # Offline 10-rule OWASP/CWE SAST ruleset
 ├── src/batuta/
-│   ├── cli.py                    # CLI runner (batuta run / batuta resume, --phase 1|2)
+│   ├── cli.py                    # CLI runner (run, resume, scan, inject-feature, worker-once, post-merge)
+│   ├── backlog/                  # Embeddings, SQLite BacklogStore, GitHubIssueSync & DualTrackScheduler
 │   ├── deliberation/             # Phase 2 schemas, prompts, AST context, personas, group chat & peer review
 │   ├── gateway/                  # ModelRegistry & ModelGatewayProxy
-│   ├── graph/                    # LangGraph state, Phase 1 & Phase 2 graphs, checkpointer & HITL
-│   ├── knowledge/                # Schemas, KnowledgeStore & RetrospectiveCurator
+│   ├── graph/                    # LangGraph state, Phase 1/2/3 graphs, checkpointer, preemption & HITL
+│   ├── knowledge/                # Schemas, AST-aware KnowledgeStore, RetrospectiveCurator & CuratorAgent
 │   ├── sandbox/                  # Pluggable SandboxManager
+│   ├── scanner/                  # Static/AST collectors & ScannerAnalyzerAgent
+│   ├── triage/                   # Deduplicator & TriageRouterAgent
 │   ├── vcs/                      # DraftPRPublisher
 │   ├── verification/             # 6-gate VerificationGateRunner & DiffSpecValidator
 │   └── workers/                  # HeadlessCodingHarness
@@ -115,7 +136,12 @@ batuta/
     ├── test_deliberation_group_chat.py # 6-turn debate, Round-1 exit, deadlock & AST context tests
     ├── test_diff_and_sast_gates.py   # DiffSpecValidator, command sanitizer & 10-rule Semgrep tests
     ├── test_peer_review_gate.py      # Post-implementation peer review & PR gating tests
-    └── test_phase2_workflow_e2e.py   # Phase 2 E2E, deadlock/breaking-change HITL & rework/veto tests
+    ├── test_phase2_workflow_e2e.py   # Phase 2 E2E, deadlock/breaking-change HITL & rework/veto tests
+    ├── test_scanner_and_analyzer.py  # AST collector, confidence step-up & false-positive filtering tests
+    ├── test_triage_and_deduplication.py # Semantic dedup, 0.72..0.88 step-up & priority/governance tests
+    ├── test_dual_track_and_github.py # Track A/B queue ordering, GitHub webhooks & HMAC tests
+    ├── test_preemption_and_phase3_e2e.py # Lossless Track-B preemption & sensitive-module governance tests
+    └── test_post_merge_curator.py    # AST symbol hash hydration & post-merge architecture sync tests
 ```
 
 ---
@@ -129,31 +155,28 @@ pip install -e ".[dev]"
 pip install -e ".[dev,ag2]"
 ```
 
-### Run a Task (Phase 2 Dry-Run Smoke Test)
+### Autonomous Scan, Priority Feature Injection & Worker Cycle (Dry-Run)
 ```bash
-batuta run --phase 2 --dry-run --task-file task.json
-# or
-python -m batuta.cli run --phase 2 --dry-run --task-file task.json
+batuta scan --repo . --dry-run
+batuta inject-feature \
+  --ticket-id FEAT-SMOKE-1 \
+  --title "Add healthcheck endpoint" \
+  --description "Expose deterministic gateway health status" \
+  --target-files src/batuta/gateway/model_registry.py \
+  --dry-run
+batuta worker-once --dry-run
+batuta post-merge --ticket-id FEAT-SMOKE-1 --repo . --dry-run
 ```
 
-Example `task.json`:
-```json
-{
-  "ticket_id": "SMOKE-P2-001",
-  "repo_url": ".",
-  "base_branch": "main",
-  "title": "Verify Phase 2 multi-agent deliberation & peer review pipeline",
-  "description": "Ensure bounded 6-turn debate, spec/test-plan handoff, verification, and diff audit execute cleanly.",
-  "target_files": ["src/batuta/gateway/model_registry.py"],
-  "test_commands": ["pytest -q"],
-  "lint_commands": ["ruff check ."]
-}
+### Run a Single Task Directly
+```bash
+batuta run --phase 3 --dry-run --task-file task.json
 ```
 
 ### Resume an Interrupted HITL Thread
 ```bash
 batuta resume \
-  --phase 2 \
+  --phase 3 \
   --thread-id batuta-TICKET-1 \
   --decision REVISE \
   --reviewer dev@example.com \
@@ -173,6 +196,6 @@ ruff format --check src/ tests/
 # Static type check
 mypy src/batuta/
 
-# Full automated test suite (Phase 1 + Phase 2)
+# Full automated test suite (Phase 1 + Phase 2 + Phase 3)
 pytest -v tests/
 ```

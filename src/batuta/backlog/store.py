@@ -1,0 +1,308 @@
+import json
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from batuta.triage.schemas import IncomingWorkItem, TriageDecision
+
+TicketQueueStatus = Literal[
+    "QUEUED",
+    "IN_PROGRESS",
+    "PAUSED_PREEMPTED",
+    "PR_READY",
+    "MERGED",
+    "DUPLICATE",
+    "ESCALATED_HITL",
+    "FAILED",
+]
+
+
+class BacklogTicket(BaseModel):
+    ticket_id: str
+    track: Literal["TRACK_A_FEATURE", "TRACK_B_BUG"]
+    priority_score: int = Field(ge=1, le=100)
+    status: TicketQueueStatus = "QUEUED"
+    title: str
+    description: str
+    repo_url: str = "."
+    base_branch: str = "main"
+    target_files: list[str] = Field(default_factory=list)
+    assigned_rank: int = 1
+    requires_hitl_gate: bool = False
+    duplicate_of_id: str | None = None
+    github_issue_number: int | None = None
+    thread_id: str
+    pr_url: str | None = None
+    preempted_count: int = 0
+    embedding: list[float] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class BacklogStore:
+    """Durable SQLite-backed dual-track priority queue (Track A Features vs. Track B Bugs)."""
+
+    def __init__(self, db_path: str | Path = ".batuta/backlog.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS backlog_tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    track TEXT NOT NULL,
+                    priority_score INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    repo_url TEXT NOT NULL,
+                    base_branch TEXT NOT NULL,
+                    target_files_json TEXT NOT NULL,
+                    assigned_rank INTEGER NOT NULL,
+                    requires_hitl_gate INTEGER NOT NULL,
+                    duplicate_of_id TEXT,
+                    github_issue_number INTEGER,
+                    thread_id TEXT NOT NULL,
+                    pr_url TEXT,
+                    preempted_count INTEGER NOT NULL DEFAULT 0,
+                    embedding_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_backlog_sched
+                ON backlog_tickets (status, track, priority_score DESC, created_at ASC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_backlog_github_issue
+                ON backlog_tickets (github_issue_number)
+                """
+            )
+
+    @staticmethod
+    def _row_to_ticket(row: sqlite3.Row) -> BacklogTicket:
+        return BacklogTicket(
+            ticket_id=row["ticket_id"],
+            track=row["track"],
+            priority_score=int(row["priority_score"]),
+            status=row["status"],
+            title=row["title"],
+            description=row["description"],
+            repo_url=row["repo_url"],
+            base_branch=row["base_branch"],
+            target_files=json.loads(row["target_files_json"]),
+            assigned_rank=int(row["assigned_rank"]),
+            requires_hitl_gate=bool(row["requires_hitl_gate"]),
+            duplicate_of_id=row["duplicate_of_id"],
+            github_issue_number=row["github_issue_number"],
+            thread_id=row["thread_id"],
+            pr_url=row["pr_url"],
+            preempted_count=int(row["preempted_count"]),
+            embedding=json.loads(row["embedding_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def enqueue(
+        self,
+        item: IncomingWorkItem,
+        decision: TriageDecision,
+        embedding: list[float],
+    ) -> BacklogTicket:
+        now = datetime.now(UTC).isoformat()
+        status: TicketQueueStatus = "DUPLICATE" if decision.is_duplicate else "QUEUED"
+        ticket = BacklogTicket(
+            ticket_id=item.ticket_id,
+            track=decision.track,
+            priority_score=decision.priority_score,
+            status=status,
+            title=item.title,
+            description=item.description,
+            repo_url=item.repo_url,
+            base_branch=item.base_branch,
+            target_files=list(decision.target_modules or item.target_files),
+            assigned_rank=decision.assigned_rank,
+            requires_hitl_gate=decision.requires_hitl_gate,
+            duplicate_of_id=decision.duplicate_of_id if decision.is_duplicate else None,
+            github_issue_number=item.github_issue_number,
+            thread_id=f"batuta-{item.ticket_id}",
+            pr_url=None,
+            preempted_count=0,
+            embedding=embedding,
+            created_at=now,
+            updated_at=now,
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO backlog_tickets (
+                    ticket_id, track, priority_score, status, title, description,
+                    repo_url, base_branch, target_files_json, assigned_rank,
+                    requires_hitl_gate, duplicate_of_id, github_issue_number,
+                    thread_id, pr_url, preempted_count, embedding_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ticket.ticket_id,
+                    ticket.track,
+                    ticket.priority_score,
+                    ticket.status,
+                    ticket.title,
+                    ticket.description,
+                    ticket.repo_url,
+                    ticket.base_branch,
+                    json.dumps(ticket.target_files),
+                    ticket.assigned_rank,
+                    1 if ticket.requires_hitl_gate else 0,
+                    ticket.duplicate_of_id,
+                    ticket.github_issue_number,
+                    ticket.thread_id,
+                    ticket.pr_url,
+                    ticket.preempted_count,
+                    json.dumps(ticket.embedding),
+                    ticket.created_at,
+                    ticket.updated_at,
+                ),
+            )
+        return ticket
+
+    def has_queued_track_a(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM backlog_tickets
+                WHERE track = 'TRACK_A_FEATURE' AND status = 'QUEUED'
+                LIMIT 1
+                """
+            ).fetchone()
+            return row is not None
+
+    def peek_next_runnable(self) -> BacklogTicket | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM backlog_tickets
+                WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                ORDER BY
+                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  priority_score DESC,
+                  created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            return self._row_to_ticket(row) if row is not None else None
+
+    def claim_next_runnable(self) -> tuple[BacklogTicket, TicketQueueStatus] | None:
+        """Atomically claims highest-priority runnable ticket and returns (ticket, prior_status)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT * FROM backlog_tickets
+                WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                ORDER BY
+                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  priority_score DESC,
+                  created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+
+            prior_status: TicketQueueStatus = row["status"]
+            now = datetime.now(UTC).isoformat()
+            conn.execute(
+                "UPDATE backlog_tickets SET status = 'IN_PROGRESS', updated_at = ? WHERE ticket_id = ?",
+                (now, row["ticket_id"]),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (row["ticket_id"],)
+            ).fetchone()
+            conn.commit()
+            assert updated_row is not None
+            return self._row_to_ticket(updated_row), prior_status
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def mark_preempted(self, ticket_id: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE backlog_tickets
+                SET status = 'PAUSED_PREEMPTED',
+                    preempted_count = preempted_count + 1,
+                    updated_at = ?
+                WHERE ticket_id = ?
+                """,
+                (now, ticket_id),
+            )
+
+    def update_status(
+        self,
+        ticket_id: str,
+        status: TicketQueueStatus,
+        pr_url: str | None = None,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            if pr_url is not None:
+                conn.execute(
+                    """
+                    UPDATE backlog_tickets
+                    SET status = ?, pr_url = ?, updated_at = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (status, pr_url, now, ticket_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE backlog_tickets
+                    SET status = ?, updated_at = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (status, now, ticket_id),
+                )
+
+    def list_active_for_dedup(self) -> list[BacklogTicket]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM backlog_tickets
+                WHERE status NOT IN ('MERGED', 'DUPLICATE', 'FAILED')
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+            return [self._row_to_ticket(r) for r in rows]
+
+    def get_ticket(self, ticket_id: str) -> BacklogTicket | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            return self._row_to_ticket(row) if row is not None else None

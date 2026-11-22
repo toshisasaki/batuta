@@ -18,6 +18,7 @@ class RetrospectiveCurator:
         persist: bool = False,
         session_annotations: list[dict] | None = None,
         current_blob_shas: dict[str, str] | None = None,
+        current_ast_hashes: dict[str, str] | None = None,
     ) -> RetrospectiveReport:
         actions: list[RetrospectiveAction] = []
 
@@ -31,13 +32,18 @@ class RetrospectiveCurator:
             new_id = f"LES-{ticket_id}-{next_idx}"
             next_idx += 1
             blob_sha = None
-            if current_blob_shas and len(insight.target_files) == 1:
-                blob_sha = current_blob_shas.get(insight.target_files[0])
+            ast_hash = None
+            if len(insight.target_files) == 1:
+                if current_blob_shas:
+                    blob_sha = current_blob_shas.get(insight.target_files[0])
+                if current_ast_hashes:
+                    ast_hash = current_ast_hashes.get(insight.target_files[0])
             self.store.add_insight(
                 new_id,
                 insight,
                 commit_sha=commit_sha,
                 git_blob_sha=blob_sha,
+                ast_symbol_hash=ast_hash,
             )
             actions.append(
                 RetrospectiveAction(
