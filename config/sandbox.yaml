@@ -9,6 +9,7 @@ drivers:
     read_only: true
     cap_drop: [ALL]
     user: "10001:10001"
+    reuse_container: true
     resources:
       cpus: 2.0
       memory: 4g

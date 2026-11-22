@@ -6,7 +6,17 @@ from pathlib import Path
 from batuta.deliberation.schemas import ImplementationSpec, TestPlan
 
 _FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n")
-_ALLOWED_SINGLE_BINARIES = {"pytest", "ruff", "mypy"}
+_ALLOWED_SINGLE_BINARIES = {
+    "pytest",
+    "ruff",
+    "mypy",
+    "cargo",
+    "go",
+    "npm",
+    "npx",
+    "vitest",
+    "jest",
+}
 
 
 class DiffSpecValidator:

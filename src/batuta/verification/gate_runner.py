@@ -10,6 +10,7 @@ from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.verification.diff_validator import DiffSpecValidator
+from batuta.verification.project_detector import detect_project_toolchain
 
 GateName = Literal[
     "BUILD",
@@ -118,16 +119,27 @@ class VerificationGateRunner:
         driver: DriverKind = "docker",
         test_plan: dict[str, Any] | None = None,
     ) -> list[list[str]]:
+        repo_url = task.get("repo_url")
+        detected = (
+            detect_project_toolchain(repo_url)
+            if isinstance(repo_url, str) and Path(repo_url).is_dir()
+            else None
+        )
+
         if gate == "BUILD":
             build_cmds = task.get("build_commands") or []
             if build_cmds:
                 return [shlex.split(c) for c in build_cmds]
+            if detected is not None:
+                return [shlex.split(c) for c in detected["build_commands"]]
             return [["python", "-m", "compileall", "-q", "."]]
 
         if gate == "LINTER":
             lint_cmds = task.get("lint_commands") or []
             if lint_cmds:
                 return [shlex.split(c) for c in lint_cmds]
+            if detected is not None:
+                return [shlex.split(c) for c in detected["lint_commands"]]
             return [["ruff", "check", "."]]
 
         if gate == "GITLEAKS_SECRETS":

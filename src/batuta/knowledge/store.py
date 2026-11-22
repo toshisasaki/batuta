@@ -2,6 +2,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -85,35 +86,76 @@ class KnowledgeStore:
         return shas
 
     @staticmethod
+    def _extract_polyglot_signatures(source: str, suffix: str) -> list[str]:
+        # Strip C-style /* ... */ and // ... comments before extracting structural signatures
+        no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+        cleaned = re.sub(r"//[^\n]*", "", no_block)
+        sigs: list[str] = []
+        if suffix in (".ts", ".tsx", ".js", ".jsx"):
+            for m in re.finditer(
+                r"^\s*export\s+(?:default\s+)?(?:async\s+)?(function|class|interface|type)\s+([A-Za-z0-9_$]+)\s*(\([^)]*\))?",
+                cleaned,
+                flags=re.MULTILINE,
+            ):
+                kind, name, params = m.group(1), m.group(2), (m.group(3) or "").strip()
+                compact = re.sub(r"\s+", "", params)
+                sigs.append(f"ts:{kind}:{name}{compact}")
+        elif suffix == ".rs":
+            for m in re.finditer(
+                r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(fn|struct|enum|trait)\s+([A-Za-z0-9_]+)\s*(\([^)]*\))?",
+                cleaned,
+                flags=re.MULTILINE,
+            ):
+                kind, name, params = m.group(1), m.group(2), (m.group(3) or "").strip()
+                compact = re.sub(r"\s+", "", params)
+                sigs.append(f"rs:{kind}:{name}{compact}")
+        elif suffix == ".go":
+            for m in re.finditer(
+                r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Za-z0-9_]+)\s*(\([^)]*\))",
+                cleaned,
+                flags=re.MULTILINE,
+            ):
+                name, params = m.group(1), m.group(2)
+                compact = re.sub(r"\s+", "", params)
+                sigs.append(f"go:func:{name}{compact}")
+        return sigs
+
+    @staticmethod
     def compute_ast_symbol_hashes(repo_path: str | Path, target_files: list[str]) -> dict[str, str]:
-        """Computes canonical AST symbol digests ignoring comments, docstrings, and formatting."""
+        """Computes canonical AST/structural symbol digests ignoring comments and formatting."""
         root = Path(repo_path)
         hashes: dict[str, str] = {}
+        polyglot_exts = {".ts", ".tsx", ".js", ".jsx", ".rs", ".go"}
         for rel_path in target_files:
-            if not rel_path.endswith(".py"):
+            suffix = Path(rel_path).suffix.lower()
+            if suffix != ".py" and suffix not in polyglot_exts:
                 continue
             full_file = root / rel_path
             if not full_file.is_file():
                 continue
-            try:
-                source = full_file.read_text(encoding="utf-8", errors="replace")
-                tree = ast.parse(source)
-            except SyntaxError:
-                continue
+            source = full_file.read_text(encoding="utf-8", errors="replace")
 
-            signatures: list[str] = []
-            for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    args = ",".join(a.arg for a in node.args.args)
-                    signatures.append(f"func:{node.name}({args})")
-                elif isinstance(node, ast.ClassDef):
-                    bases = ",".join(ast.unparse(b) for b in node.bases)
-                    methods = sorted(
-                        f"{item.name}({','.join(a.arg for a in item.args.args)})"
-                        for item in node.body
-                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    )
-                    signatures.append(f"class:{node.name}[{bases}]:{','.join(methods)}")
+            if suffix == ".py":
+                try:
+                    tree = ast.parse(source)
+                except SyntaxError:
+                    continue
+                signatures: list[str] = []
+                for node in tree.body:
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        args = ",".join(a.arg for a in node.args.args)
+                        signatures.append(f"func:{node.name}({args})")
+                    elif isinstance(node, ast.ClassDef):
+                        bases = ",".join(ast.unparse(b) for b in node.bases)
+                        methods = sorted(
+                            f"{item.name}({','.join(a.arg for a in item.args.args)})"
+                            for item in node.body
+                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        )
+                        signatures.append(f"class:{node.name}[{bases}]:{','.join(methods)}")
+            else:
+                signatures = KnowledgeStore._extract_polyglot_signatures(source, suffix)
+
             signatures.sort()
             digest = hashlib.sha256("\n".join(signatures).encode("utf-8")).hexdigest()[:16]
             hashes[rel_path] = digest

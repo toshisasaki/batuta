@@ -1,9 +1,11 @@
 import ast
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 _IGNORED_PARTS = {".venv", "venv", "__pycache__", ".git", "node_modules", ".pytest_cache"}
+_POLYGLOT_EXTS = {".ts", ".tsx", ".js", ".jsx", ".rs", ".go"}
 
 
 class RepoContextExtractor:
@@ -46,6 +48,22 @@ class RepoContextExtractor:
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 lines.append(f"- {_format_func_sig(node)}")
 
+        return "\n".join(lines[:35])
+
+    @staticmethod
+    def summarize_polyglot_symbols(source: str, rel_path: str) -> str:
+        """Summarizes exported functions/classes/structs/traits for TS/JS/Rust/Go files."""
+        no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+        cleaned = re.sub(r"//[^\n]*", "", no_block)
+        lines: list[str] = [f"### {rel_path}"]
+        pattern = re.compile(
+            r"^\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)"
+            r"|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)"
+            r"|func(?:\s+\([^)]*\))?)\s+[A-Za-z0-9_$]+[^\n{]*",
+            flags=re.MULTILINE,
+        )
+        for m in pattern.finditer(cleaned):
+            lines.append(f"- {m.group(0).strip()}")
         return "\n".join(lines[:35])
 
     @staticmethod
@@ -122,14 +140,18 @@ class RepoContextExtractor:
                 sibling_dirs = {Path(tf).parent for tf in target_files}
                 ast_summaries: list[str] = []
                 for rel_str in tracked:
-                    if not rel_str.endswith(".py"):
-                        continue
                     rel_p = Path(rel_str)
+                    ext = rel_p.suffix.lower()
+                    if ext != ".py" and ext not in _POLYGLOT_EXTS:
+                        continue
                     if rel_str in target_set or rel_p.parent in sibling_dirs:
                         full = root / rel_p
                         if full.is_file():
                             src = full.read_text(encoding="utf-8", errors="replace")
-                            ast_summaries.append(self.summarize_python_ast(src, rel_str))
+                            if ext == ".py":
+                                ast_summaries.append(self.summarize_python_ast(src, rel_str))
+                            else:
+                                ast_summaries.append(self.summarize_polyglot_symbols(src, rel_str))
                     if len(ast_summaries) >= 12:
                         break
                 if ast_summaries:
