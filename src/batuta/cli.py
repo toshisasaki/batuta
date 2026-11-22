@@ -13,7 +13,6 @@ from langgraph.types import Command
 
 from batuta.backlog.github_sync import GitHubIssueSync
 from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator, run_worker_loop
-from batuta.backlog.store import BacklogStore
 from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.cli_diagnostics import (
     format_doctor_text,
@@ -49,6 +48,7 @@ from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
+from batuta.storage import create_audit_log, create_backlog_store, create_telemetry_store
 from batuta.telemetry.store import TelemetryStore
 from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
@@ -69,6 +69,7 @@ def _build_deps(
     governance_config_path: str = "config/governance.yaml",
     telemetry_db: str | None = None,
     audit_db: str | None = None,
+    postgres_dsn: str | None = None,
     enable_phase4: bool = False,
 ) -> WorkflowDependencies:
     knowledge_store = KnowledgeStore(knowledge_dir)
@@ -80,10 +81,14 @@ def _build_deps(
 
     if enable_phase4:
         gov_cfg = load_governance_config(governance_config_path)
-        telemetry_store = TelemetryStore(telemetry_db or ".batuta/telemetry.db")
+        telemetry_store = create_telemetry_store(
+            telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
+        )
         circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
         governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
-        audit_log = GovernanceAuditLog(audit_db or ".batuta/governance_audit.db")
+        audit_log = create_audit_log(
+            audit_db or ".batuta/governance_audit.db", postgres_dsn=postgres_dsn
+        )
         notifier = InterruptNotifier(
             gov_cfg.notifications,
             dashboard_base_url=f"http://{gov_cfg.control_server.host}:{gov_cfg.control_server.port}",
@@ -148,6 +153,7 @@ async def _run_task(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(
@@ -253,6 +259,7 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(
@@ -310,7 +317,9 @@ async def _resume_task(args: argparse.Namespace) -> int:
 def _cmd_scan(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
     knowledge_store = KnowledgeStore(args.knowledge_dir)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
     scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
     scanner = ScannerAnalyzerAgent(
@@ -374,7 +383,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _cmd_inject_feature(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
     scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
 
@@ -404,7 +415,9 @@ def _cmd_inject_feature(args: argparse.Namespace) -> int:
 
 async def _cmd_worker_once(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
@@ -431,6 +444,7 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=True,
             )
             async with create_checkpointer(
@@ -462,7 +476,9 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
 
 async def _cmd_worker(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
@@ -505,6 +521,7 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=True,
             )
             async with create_checkpointer(
@@ -526,7 +543,9 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
 def _cmd_post_merge(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
     knowledge_store = KnowledgeStore(args.knowledge_dir)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     if backlog_store.get_ticket(args.ticket_id) is not None:
         backlog_store.update_status(args.ticket_id, "MERGED")
 
@@ -544,7 +563,9 @@ def _cmd_post_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_telemetry(args: argparse.Namespace) -> int:
-    store = TelemetryStore(args.telemetry_db)
+    store = create_telemetry_store(
+        args.telemetry_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     metrics = store.get_dashboard_metrics()
     out = metrics.model_dump()
     if args.export_jsonl:
@@ -586,7 +607,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
@@ -611,6 +634,7 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=True,
             )
             async with create_checkpointer(
@@ -635,7 +659,9 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
 
 async def _cmd_serve(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    backlog_store = BacklogStore(args.backlog_db)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
@@ -660,6 +686,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=True,
             )
             async with create_checkpointer(
@@ -806,6 +833,7 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
                 governance_config_path=args.governance_config,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
+                postgres_dsn=args.postgres_dsn,
                 enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(

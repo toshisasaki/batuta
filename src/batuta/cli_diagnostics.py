@@ -7,13 +7,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from batuta.backlog.store import BacklogStore
 from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
 from batuta.knowledge.store import KnowledgeStore
-from batuta.telemetry.store import TelemetryStore
+from batuta.storage import create_backlog_store, create_telemetry_store
 
 
 def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
@@ -347,7 +346,10 @@ def run_status(
 
     # Backlog
     b_path = _rel(backlog_db)
-    tickets = BacklogStore(b_path).list_tickets(limit=50) if b_path.exists() else []
+    use_pg = bool(os.environ.get("BATUTA_POSTGRES_DSN"))
+    tickets = (
+        create_backlog_store(b_path).list_tickets(limit=50) if (use_pg or b_path.exists()) else []
+    )
     track_a = [t for t in tickets if t.track == "TRACK_A_FEATURE"]
     track_b = [t for t in tickets if t.track == "TRACK_B_BUG"]
     queued = [t for t in tickets if t.status in ("QUEUED", "PAUSED_PREEMPTED", "IN_PROGRESS")]
@@ -384,8 +386,8 @@ def run_status(
     # Telemetry
     t_path = _rel(telemetry_db)
     metrics = (
-        TelemetryStore(t_path).get_dashboard_metrics().model_dump()
-        if t_path.exists()
+        create_telemetry_store(t_path).get_dashboard_metrics().model_dump()
+        if (use_pg or t_path.exists())
         else {
             "total_tickets_tracked": 0,
             "total_tokens": 0,
