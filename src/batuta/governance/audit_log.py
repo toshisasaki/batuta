@@ -1,0 +1,168 @@
+import hashlib
+import sqlite3
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from pydantic import BaseModel
+
+
+class AuditAttestationRecord(BaseModel):
+    audit_event_id: str
+    thread_id: str
+    ticket_id: str
+    hitl_stage: str
+    decision: str
+    reviewer_identity: str
+    revision_instructions: str | None = None
+    diff_sha256: str = ""
+    attestation_sha256: str
+    created_at: str
+
+
+def compute_attestation_sha256(
+    *,
+    thread_id: str,
+    ticket_id: str,
+    hitl_stage: str,
+    decision: str,
+    reviewer_identity: str,
+    revision_instructions: str | None,
+    diff_sha256: str,
+    created_at: str,
+) -> str:
+    payload = (
+        f"{thread_id}|{ticket_id}|{hitl_stage}|{decision}|"
+        f"{reviewer_identity}|{revision_instructions or ''}|{diff_sha256}|{created_at}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class GovernanceAuditLog:
+    """Immutable SQLite audit trail recording human approval attestations with SHA-256 digests."""
+
+    def __init__(self, db_path: str | Path = ".batuta/governance_audit.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS governance_audit_events (
+                    audit_event_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    hitl_stage TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    reviewer_identity TEXT NOT NULL,
+                    revision_instructions TEXT,
+                    diff_sha256 TEXT NOT NULL,
+                    attestation_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gov_audit_ticket
+                ON governance_audit_events (ticket_id, created_at)
+                """
+            )
+
+    def record_decision(
+        self,
+        *,
+        thread_id: str,
+        ticket_id: str,
+        hitl_stage: str,
+        decision: str,
+        reviewer_identity: str,
+        revision_instructions: str | None = None,
+        diff_sha256: str = "",
+    ) -> AuditAttestationRecord:
+        created_at = datetime.now(UTC).isoformat()
+        event_id = f"AUD-{uuid.uuid4().hex[:12]}"
+        digest = compute_attestation_sha256(
+            thread_id=thread_id,
+            ticket_id=ticket_id,
+            hitl_stage=hitl_stage,
+            decision=decision,
+            reviewer_identity=reviewer_identity,
+            revision_instructions=revision_instructions,
+            diff_sha256=diff_sha256,
+            created_at=created_at,
+        )
+        record = AuditAttestationRecord(
+            audit_event_id=event_id,
+            thread_id=thread_id,
+            ticket_id=ticket_id,
+            hitl_stage=hitl_stage,
+            decision=decision,
+            reviewer_identity=reviewer_identity,
+            revision_instructions=revision_instructions,
+            diff_sha256=diff_sha256,
+            attestation_sha256=digest,
+            created_at=created_at,
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO governance_audit_events (
+                    audit_event_id, thread_id, ticket_id, hitl_stage, decision,
+                    reviewer_identity, revision_instructions, diff_sha256,
+                    attestation_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.audit_event_id,
+                    record.thread_id,
+                    record.ticket_id,
+                    record.hitl_stage,
+                    record.decision,
+                    record.reviewer_identity,
+                    record.revision_instructions,
+                    record.diff_sha256,
+                    record.attestation_sha256,
+                    record.created_at,
+                ),
+            )
+        return record
+
+    def list_events(self, ticket_id: str | None = None) -> list[AuditAttestationRecord]:
+        with self._connect() as conn:
+            if ticket_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM governance_audit_events
+                    WHERE ticket_id = ?
+                    ORDER BY created_at ASC
+                    """,
+                    (ticket_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM governance_audit_events ORDER BY created_at ASC"
+                ).fetchall()
+            return [AuditAttestationRecord(**dict(r)) for r in rows]
+
+    @staticmethod
+    def verify_record(record: AuditAttestationRecord) -> bool:
+        expected = compute_attestation_sha256(
+            thread_id=record.thread_id,
+            ticket_id=record.ticket_id,
+            hitl_stage=record.hitl_stage,
+            decision=record.decision,
+            reviewer_identity=record.reviewer_identity,
+            revision_instructions=record.revision_instructions,
+            diff_sha256=record.diff_sha256,
+            created_at=record.created_at,
+        )
+        return expected == record.attestation_sha256

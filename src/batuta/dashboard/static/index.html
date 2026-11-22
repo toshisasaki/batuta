@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#1e293b" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>Batuta HITL Control</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc;
+      --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+    header h1 { margin: 0; font-size: 1.1rem; }
+    .auth-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, textarea, select { background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
+    button { border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
+    .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-ok { background: var(--ok); color: #052e16; }
+    .btn-warn { background: var(--warn); color: #451a03; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    nav { display: flex; gap: 6px; padding: 10px 16px; background: #131c31; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    nav button { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+    nav button.active { background: var(--accent); color: #082f49; border-color: var(--accent); }
+    main { max-width: 860px; margin: 0 auto; padding: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+    .risk-CRITICAL { background: var(--danger); color: #fff; }
+    .risk-HIGH { background: var(--warn); color: #451a03; }
+    .risk-MEDIUM { background: var(--accent); color: #082f49; }
+    .risk-LOW { background: var(--ok); color: #052e16; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    .metric { background: #0b1220; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .metric .label { font-size: 0.78rem; color: var(--muted); }
+    .metric .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .hidden { display: none; }
+    .muted { color: var(--muted); font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Batuta HITL Control</h1>
+    <div class="auth-bar">
+      <input id="tokenInput" type="password" placeholder="Control Bearer Token" />
+      <input id="reviewerInput" type="text" placeholder="Reviewer ID (e.g. dev@org)" />
+      <button class="btn-primary" onclick="saveSession()">Connect</button>
+    </div>
+  </header>
+
+  <nav>
+    <button id="tab-approvals" class="active" onclick="showTab('approvals')">Pending Approvals</button>
+    <button id="tab-telemetry" onclick="showTab('telemetry')">Telemetry &amp; Budget</button>
+    <button id="tab-knowledge" onclick="showTab('knowledge')">Knowledge Hygiene</button>
+    <button id="tab-inject" onclick="showTab('inject')">Inject Feature</button>
+  </nav>
+
+  <main>
+    <section id="panel-approvals"></section>
+    <section id="panel-telemetry" class="hidden"></section>
+    <section id="panel-knowledge" class="hidden"></section>
+    <section id="panel-inject" class="hidden">
+      <div class="card">
+        <h3>Inject Priority Track A Feature</h3>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <input id="featTitle" placeholder="Feature title" />
+          <textarea id="featSpec" rows="3" placeholder="Technical specification"></textarea>
+          <input id="featFiles" placeholder="Target files (comma-separated, e.g. src/app.py)" />
+          <input id="featPrio" type="number" min="80" max="100" value="90" />
+          <button class="btn-primary" onclick="injectFeature()">Submit Priority Feature</button>
+        </div>
+        <pre id="featOut" class="muted"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    const tokenEl = document.getElementById("tokenInput");
+    const reviewerEl = document.getElementById("reviewerInput");
+    tokenEl.value = sessionStorage.getItem("batuta_token") || "";
+    reviewerEl.value = sessionStorage.getItem("batuta_reviewer") || "";
+
+    function saveSession() {
+      sessionStorage.setItem("batuta_token", tokenEl.value.trim());
+      sessionStorage.setItem("batuta_reviewer", reviewerEl.value.trim());
+      refreshAll();
+    }
+
+    async function api(path, opts = {}) {
+      const tok = sessionStorage.getItem("batuta_token") || "";
+      const headers = Object.assign(
+        { "Authorization": `Bearer ${tok}`, "Content-Type": "application/json" },
+        opts.headers || {}
+      );
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function showTab(name) {
+      for (const t of ["approvals", "telemetry", "knowledge", "inject"]) {
+        document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== name);
+        document.getElementById(`tab-${t}`).classList.toggle("active", t === name);
+      }
+      if (name === "approvals") loadApprovals();
+      if (name === "telemetry") loadTelemetry();
+      if (name === "knowledge") loadKnowledge();
+    }
+
+    async function loadApprovals() {
+      const el = document.getElementById("panel-approvals");
+      try {
+        const data = await api("/api/v1/approvals");
+        const items = data.pending_approvals || [];
+        if (!items.length) { el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>'; return; }
+        el.innerHTML = items.map(p => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>${p.ticket_id}</strong>
+              <span class="badge risk-${p.risk_level}">${p.risk_level}</span>
+            </div>
+            <p>${p.trigger_reason}</p>
+            <p class="muted"><strong>Architecture:</strong> ${p.architectural_summary}</p>
+            <p class="muted"><strong>Security:</strong> ${p.security_verdict_summary}</p>
+            <p class="muted"><strong>Diff:</strong> ${p.diff_stat_summary}</p>
+            <textarea id="rev-${p.thread_id}" rows="2" style="width:100%;" placeholder="Optional revision feedback"></textarea>
+            <div class="actions">
+              <button class="btn-ok" onclick="decide('${p.thread_id}','APPROVE')">Approve</button>
+              <button class="btn-warn" onclick="decide('${p.thread_id}','REVISE')">Request Revision</button>
+              <button class="btn-danger" onclick="decide('${p.thread_id}','ABORT')">Abort</button>
+            </div>
+          </div>
+        `).join("");
+      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+    }
+
+    async function decide(threadId, action) {
+      const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "").trim();
+      const feedback = (document.getElementById(`rev-${threadId}`)?.value || "").trim() || null;
+      await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
+        method: "POST",
+        body: JSON.stringify({ action, reviewer_identity: reviewer, feedback })
+      });
+      loadApprovals();
+    }
+
+    async function loadTelemetry() {
+      const el = document.getElementById("panel-telemetry");
+      try {
+        const m = await api("/api/v1/telemetry/summary");
+        el.innerHTML = `<div class="grid">
+          <div class="metric"><div class="label">Total Tokens</div><div class="val">${m.total_tokens}</div></div>
+          <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${Number(m.daily_cost_usd).toFixed(4)}</div></div>
+          <div class="metric"><div class="label">Tokens Saved (Hydration)</div><div class="val">${m.estimated_tokens_saved_by_hydration}</div></div>
+          <div class="metric"><div class="label">Verification Pass Rate</div><div class="val">${(m.verification_pass_rate * 100).toFixed(1)}%</div></div>
+          <div class="metric"><div class="label">Avg Debate Turns</div><div class="val">${m.debate_average_turns}</div></div>
+        </div>`;
+      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+    }
+
+    async function loadKnowledge() {
+      const el = document.getElementById("panel-knowledge");
+      try {
+        const k = await api("/api/v1/knowledge/status");
+        const reviewable = [...(k.suspect || []), ...(k.quarantined || [])];
+        if (!reviewable.length) { el.innerHTML = '<div class="card muted">All knowledge entries are healthy.</div>'; return; }
+        el.innerHTML = reviewable.map(e => `
+          <div class="card">
+            <strong>${e.entry_id}</strong> <span class="badge">${e.state}</span>
+            <p>${e.content}</p>
+            <div class="actions">
+              <button class="btn-ok" onclick="reviewKnowledge('${e.entry_id}','VALIDATE')">Validate</button>
+              <button class="btn-warn" onclick="reviewKnowledge('${e.entry_id}','QUARANTINE')">Quarantine</button>
+              <button class="btn-danger" onclick="reviewKnowledge('${e.entry_id}','PRUNE')">Prune</button>
+            </div>
+          </div>
+        `).join("");
+      } catch (err) { el.innerHTML = `<div class="card muted">Error: ${err.message}</div>`; }
+    }
+
+    async function reviewKnowledge(entryId, action) {
+      const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "reviewer").trim();
+      await api(`/api/v1/knowledge/${encodeURIComponent(entryId)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ action, reviewer_identity: reviewer })
+      });
+      loadKnowledge();
+    }
+
+    async function injectFeature() {
+      const files = document.getElementById("featFiles").value.split(",").map(s => s.trim()).filter(Boolean);
+      const out = await api("/api/v1/features", {
+        method: "POST",
+        body: JSON.stringify({
+          title: document.getElementById("featTitle").value,
+          spec: document.getElementById("featSpec").value,
+          target_files: files,
+          priority: Number(document.getElementById("featPrio").value || 90)
+        })
+      });
+      document.getElementById("featOut").textContent = JSON.stringify(out, null, 2);
+    }
+
+    function refreshAll() { loadApprovals(); }
+  </script>
+</body>
+</html>

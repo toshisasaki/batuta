@@ -1,0 +1,271 @@
+import asyncio
+import hmac
+import json
+import os
+from typing import Any, Self
+from urllib.parse import unquote
+
+from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
+from batuta.dashboard import load_static_asset
+from batuta.mcp_server.protocol import McpJsonRpcHandler
+from batuta.mcp_server.service import BatutaControlService
+
+
+class BatutaControlHttpServer:
+    """Authenticated async HTTP/1.1 + SSE server hosting MCP, REST APIs, webhooks & Mobile PWA."""
+
+    def __init__(
+        self,
+        service: BatutaControlService,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+        github_sync: GitHubIssueSync | None = None,
+        github_webhook_secret: str | None = None,
+    ) -> None:
+        self.service = service
+        self.rpc_handler = McpJsonRpcHandler(service)
+        self.host = host
+        self.port = port
+        self.auth_token = auth_token or os.environ.get("BATUTA_CONTROL_TOKEN") or ""
+        self.github_sync = github_sync
+        self.github_webhook_secret = github_webhook_secret or os.environ.get(
+            "BATUTA_GITHUB_WEBHOOK_SECRET", ""
+        )
+        self._server: asyncio.AbstractServer | None = None
+        self.bound_port: int | None = None
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(
+            self._handle_client, host=self.host, port=self.port
+        )
+        sockets = list(self._server.sockets or ())
+        if sockets:
+            self.bound_port = int(sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+            self.bound_port = None
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.stop()
+
+    def _is_authorized(self, headers: dict[str, str]) -> bool:
+        if not self.auth_token:
+            return False
+        auth = headers.get("authorization", "")
+        if not auth.lower().startswith("bearer "):
+            return False
+        supplied = auth[7:].strip()
+        return hmac.compare_digest(supplied, self.auth_token)
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            req_line = await reader.readline()
+            if not req_line:
+                return
+            parts = req_line.decode("latin-1").strip().split(" ")
+            if len(parts) < 2:
+                await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
+                return
+            method = parts[0].upper()
+            path = parts[1].split("?", 1)[0]
+
+            headers: dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                decoded = line.decode("latin-1").strip()
+                if ":" in decoded:
+                    k, v = decoded.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            content_length = int(headers.get("content-length", "0") or "0")
+            body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
+
+            # Public PWA shell & health routes
+            if method == "GET" and path == "/":
+                data, ctype = load_static_asset("index.html")
+                await self._send_bytes(writer, 200, data, ctype)
+                return
+            if method == "GET" and path == "/manifest.webmanifest":
+                data, ctype = load_static_asset("manifest.webmanifest")
+                await self._send_bytes(writer, 200, data, ctype)
+                return
+            if method == "GET" and path == "/sw.js":
+                data, ctype = load_static_asset("sw.js")
+                await self._send_bytes(writer, 200, data, ctype)
+                return
+            if method == "GET" and path == "/healthz":
+                await self._send_json(writer, 200, {"status": "ok", "service": "batuta-control"})
+                return
+
+            # GitHub Webhook route (HMAC-SHA256 authenticated)
+            if method == "POST" and path == "/webhooks/github":
+                sig = headers.get("x-hub-signature-256")
+                if not verify_github_signature(body_bytes, sig, self.github_webhook_secret):
+                    await self._send_json(writer, 401, {"error": "Invalid GitHub signature"})
+                    return
+                if self.github_sync is None:
+                    await self._send_json(writer, 503, {"error": "GitHub sync not configured"})
+                    return
+                event_type = headers.get("x-github-event", "issues")
+                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                res = self.github_sync.handle_webhook_event(event_type, payload)
+                await self._send_json(writer, 200, res)
+                return
+
+            # All MCP, SSE, and /api/v1/* routes require Bearer token
+            if not self._is_authorized(headers):
+                await self._send_json(writer, 401, {"error": "Unauthorized"})
+                return
+
+            if method == "POST" and path == "/mcp":
+                req_json = json.loads(body_bytes.decode("utf-8") or "{}")
+                resp_json = self.rpc_handler.handle_message(req_json)
+                await self._send_json(writer, 200, resp_json or {"jsonrpc": "2.0", "result": None})
+                return
+
+            if method == "GET" and path == "/sse":
+                pending = self.service.call_tool("list_pending_approvals", {})
+                events = [
+                    "event: endpoint\ndata: /mcp\n\n",
+                    f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n",
+                ]
+                sse_bytes = "".join(events).encode("utf-8")
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    f"Content-Length: {len(sse_bytes)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                writer.write(head + sse_bytes)
+                await writer.drain()
+                return
+
+            if method == "GET" and path == "/api/v1/approvals":
+                await self._send_json(
+                    writer, 200, self.service.call_tool("list_pending_approvals", {})
+                )
+                return
+
+            if method == "GET" and path.startswith("/api/v1/interrupts/"):
+                thread_id = unquote(path.removeprefix("/api/v1/interrupts/"))
+                try:
+                    ctx = self.service.call_tool(
+                        "get_interrupt_context", {"thread_id": thread_id, "modality": "mobile"}
+                    )
+                    await self._send_json(writer, 200, ctx)
+                except KeyError as exc:
+                    await self._send_json(writer, 404, {"error": str(exc)})
+                return
+
+            if (
+                method == "POST"
+                and path.startswith("/api/v1/approvals/")
+                and path.endswith("/decide")
+            ):
+                thread_id = unquote(path.removeprefix("/api/v1/approvals/").removesuffix("/decide"))
+                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                body["thread_id"] = thread_id
+                try:
+                    res = self.service.call_tool("submit_human_decision", body)
+                    await self._send_json(writer, 200, res)
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                return
+
+            if method == "POST" and path == "/api/v1/features":
+                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                res = self.service.call_tool("inject_priority_feature", body)
+                await self._send_json(writer, 200, res)
+                return
+
+            if method == "POST" and path == "/api/v1/workers/preempt":
+                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                res = self.service.call_tool("pause_or_preempt_worker", body)
+                await self._send_json(writer, 200, res)
+                return
+
+            if method == "GET" and path == "/api/v1/backlog":
+                await self._send_json(
+                    writer, 200, self.service.read_resource("workflow://backlog/queue")
+                )
+                return
+
+            if method == "GET" and path == "/api/v1/knowledge/status":
+                await self._send_json(
+                    writer, 200, self.service.read_resource("knowledge://store/status")
+                )
+                return
+
+            if (
+                method == "POST"
+                and path.startswith("/api/v1/knowledge/")
+                and path.endswith("/review")
+            ):
+                entry_id = unquote(path.removeprefix("/api/v1/knowledge/").removesuffix("/review"))
+                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                body["entry_id"] = entry_id
+                res = self.service.call_tool("review_knowledge_entry", body)
+                await self._send_json(writer, 200, res)
+                return
+
+            if method == "GET" and path == "/api/v1/telemetry/summary":
+                metrics = self.service.telemetry_store.get_dashboard_metrics().model_dump()
+                await self._send_json(writer, 200, metrics)
+                return
+
+            await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
+        except Exception as exc:
+            try:
+                await self._send_json(writer, 500, {"error": str(exc)})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _send_bytes(
+        writer: asyncio.StreamWriter, status_code: int, body: bytes, content_type: str
+    ) -> None:
+        reasons = {
+            200: "OK",
+            400: "Bad Request",
+            401: "Unauthorized",
+            404: "Not Found",
+            500: "Internal Server Error",
+            503: "Service Unavailable",
+        }
+        reason = reasons.get(status_code, "Unknown")
+        head = (
+            f"HTTP/1.1 {status_code} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head + body)
+        await writer.drain()
+
+    @classmethod
+    async def _send_json(
+        cls, writer: asyncio.StreamWriter, status_code: int, body: dict[str, Any]
+    ) -> None:
+        encoded = json.dumps(body).encode("utf-8")
+        await cls._send_bytes(writer, status_code, encoded, "application/json")

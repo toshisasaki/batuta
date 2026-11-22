@@ -1,0 +1,42 @@
+circuit_breakers:
+  max_tokens_per_ticket: 120000
+  max_cost_usd_per_ticket: 2.50
+  max_wall_time_seconds_per_ticket: 1800
+  max_daily_cost_usd: 50.00
+
+hitl_policies:
+  require_approval_on_schema_migration: true
+  require_approval_on_dependency_change: true
+  require_approval_on_security_module_change: true
+  schema_migration_patterns:
+    - "migrations/"
+    - "alembic/"
+    - "schema.sql"
+  dependency_manifest_files:
+    - "pyproject.toml"
+    - "requirements.txt"
+    - "poetry.lock"
+    - "uv.lock"
+    - "package.json"
+    - "Cargo.toml"
+    - "Dockerfile"
+    - "docker/Dockerfile.sandbox"
+  security_module_patterns:
+    - "auth"
+    - "crypto"
+    - "rbac"
+    - "jwt"
+    - "oauth"
+    - "secrets"
+    - ".github/workflows/"
+
+notifications:
+  enabled: true
+  webhook_urls: []
+  ntfy_topic_url: null
+  timeout_seconds: 5
+
+control_server:
+  host: "127.0.0.1"
+  port: 8765
+  auth_token_env: "BATUTA_CONTROL_TOKEN"

@@ -1,0 +1,10 @@
+{
+  "name": "Batuta HITL Control",
+  "short_name": "Batuta",
+  "description": "Mobile-first Human-in-the-Loop approval, telemetry, and knowledge hygiene dashboard for Batuta.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#1e293b",
+  "icons": []
+}

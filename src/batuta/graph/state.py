@@ -48,6 +48,8 @@ HitlStage = Literal[
     "BREAKING_CHANGE",
     "VERIFICATION",
     "PEER_REVIEW",
+    "POST_PATCH_POLICY",
+    "CIRCUIT_BREAKER",
     "PREEMPTED",
 ]
 
@@ -77,6 +79,7 @@ class BatutaPhase1State(TypedDict):
         "PEER_APPROVED",
         "PR_CREATED",
         "PAUSED_PREEMPTED",
+        "CIRCUIT_BREAKER_TRIPPED",
         "ESCALATED_HITL",
         "RETROSPECTIVE_COMPLETE",
         "FAILED",
@@ -98,6 +101,9 @@ class BatutaPhase1State(TypedDict):
     requires_triage_hitl: NotRequired[bool]
     triage_approved: NotRequired[bool]
     preempted_at_node: NotRequired[str | None]
+    policy_gate_approved: NotRequired[bool]
+    circuit_breaker_error: NotRequired[str | None]
+    attestation_records: NotRequired[list[dict]]
 
 
 BatutaWorkflowState = BatutaPhase1State

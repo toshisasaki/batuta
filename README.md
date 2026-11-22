@@ -1,6 +1,6 @@
-# Batuta: Autonomous Multi-Agent Software Engineering Platform
+# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v1.0.0`)
 
-Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement, backed by a living codebase memory, dual-track autonomous backlog, lossless priority preemption, and continuous retrospective layer.
+Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a living codebase memory, dual-track autonomous backlog with lossless priority preemption, enterprise governance & circuit breakers, OpenTelemetry/Langfuse observability, a standalone MCP Control Server, and a mobile-first PWA HITL approval dashboard.
 
 ---
 
@@ -13,91 +13,75 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
   - Resolves all LLM calls via relative capability ranks (`1..N`) without hardcoding vendor SDKs.
   - Supports LiteLLM normalization for `google` (`gemini/...`), `openai` (`openai/...`), `anthropic` (`anthropic/...`), and `openai_compatible` (local Ollama/vLLM endpoints with `api_base`).
   - Enforces `agent_overrides` rank clamping (`resolve_rank_for_agent`), error classification (`rate_limit`, `server_error`, `timeout`, `missing_credentials`), horizontal intra-rank failover (`invoke_with_failover`, `invoke_with_failover_async`), and vertical step-up rank promotion (`step_up_rank`).
-  - Provides high-level sync/async `chat_completion` and `achat_completion` helpers with `ModelBindingMetadata` telemetry.
+  - Supports optional per-1k token cost estimation (`estimate_call_cost_usd`) and zero-overhead `active_telemetry_context` + `attach_telemetry` hooks for telemetry and circuit breakers.
 - **Local OpenAI-Compatible Sandbox Proxy** (`src/batuta/gateway/proxy.py`):
   - Exposes `POST /v1/chat/completions` (JSON and SSE streaming) and `GET /v1/models` over a host Unix Domain Socket (`gateway.sock`) and/or loopback TCP (`127.0.0.1:<port>`), with automatic loopback TCP fallback on Windows.
   - Authenticates sandbox requests using per-session bearer tokens (`Authorization: Bearer <token>`, rejecting unauthorized requests with HTTP `401`) so raw provider API keys never enter sandboxes.
-  - Tracks per-session routing metadata (`get_last_routing_metadata`) for accurate PR and audit telemetry.
 
 #### 2. Living Codebase Memory, AST Hashing & Phased Lifecycle
-- **Schemas** (`src/batuta/knowledge/schemas.py`): `KnowledgeEntry` (with `git_blob_sha`, `ast_symbol_hash`, `unreferenced_runs`, and `quarantined_at`), `CandidateInsight` (with blueprint alias normalization), `SessionAnnotation` (`SCAN`, `TRIAGE`, `HYDRATE`, `DEBATE`, `IMPLEMENT`, `VERIFY`, `CODE_REVIEW`, `POST_MERGE`, `HITL`), `RetrospectiveAction`, and `RetrospectiveReport`.
-- **Knowledge Store** (`src/batuta/knowledge/store.py`, `.batuta/knowledge/`):
+- **Schemas & Store** (`src/batuta/knowledge/schemas.py`, `store.py`, `.batuta/knowledge/`):
   - Pre-flight hydration (`hydrate_for_files`) against `architecture_map.json`, `failure_lessons.json`, `quarantine.json`, and `quirks_and_gotchas.md`.
   - Git blob SHA (`compute_git_blob_shas`) and canonical Python AST symbol digest (`compute_ast_symbol_hashes`) staleness detection—comment/formatting edits keep entries `ACTIVE`, while structural signature changes transition them to `SUSPECT`.
-  - Strict 4-state phased deprecation lifecycle (`ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED`), including unreferenced-run staleness tracking (`unreferenced_runs >= 5 -> SUSPECT`) and 30-day quarantine expiration (`prune_expired_quarantine`).
-  - Atomic JSON persistence (`save()`) using temp-file write + `os.replace`.
+  - Strict 4-state phased deprecation lifecycle (`ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED`), unreferenced-run staleness (`unreferenced_runs >= 5 -> SUSPECT`), 30-day quarantine expiration, and atomic JSON persistence (`save()`).
 - **Retrospective & Post-Merge Curator** (`src/batuta/knowledge/retrospective.py`, `curator_agent.py`):
   - `RetrospectiveCuratorAgent.curate_post_run()` distills failure diagnostics at Rank 1 and anchors promoted lessons with `git_blob_sha` and `ast_symbol_hash`.
-  - `RetrospectiveCuratorAgent.sync_merged_pr()` inspects merged PR diffs, validates unchanged AST entries, deprecates entries for deleted files through the phased lifecycle, and indexes new `src/*.py` modules as `COMPONENT_BOUNDARY` entries in `architecture_map.json`.
+  - `RetrospectiveCuratorAgent.sync_merged_pr()` inspects merged PR diffs, validates unchanged AST entries, deprecates entries for deleted files through the phased lifecycle, and indexes new `src/*.py` modules as `COMPONENT_BOUNDARY` entries.
 
-#### 3. Pluggable Ephemeral Sandbox Runtime
-- **Sandbox Manager** (`src/batuta/sandbox/manager.py`, `config/sandbox.yaml`):
-  - Supports `docker` (`runsc` gVisor with automatic fallback to host `runc`/`crun`), `arapuca_vm` (libkrun microVM flags), and `arapuca_process` (OS-native fail-closed process isolation).
-  - Enforces hardened container controls: `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user=10001:10001`, writable `--tmpfs` mounts (`/tmp`, `/home/batuta`), resource quotas (`--cpus`, `--memory`, `--memory-swap`, `--pids-limit`), and execution timeouts (`exit_code=124`).
-  - Strips host secrets (`ARAPUCA_*`, `*API_KEY*`, `*SECRET*`, `*TOKEN*`) via `sanitize_env()`.
-  - Supports isolated git workspace cloning (`prepare_workspace`), both one-shot (`docker run --rm`) and persistent detached container execution (`start_container` + `docker exec`), and full cleanup (`destroy`).
-- **Offline Container Toolchain** (`docker/`):
-  - `docker/Dockerfile.sandbox`: Non-root `batuta` (`10001:10001`) image pre-installed with `aider-chat`, `ruff`, `mypy`, `pytest`, `semgrep`, `gitleaks`, and `socat`.
-  - `docker/entrypoint.sh`: Bridges `/run/batuta/gateway.sock` to `127.0.0.1:18080` inside `--network=none` containers, configures git `safe.directory`, and checks out the task branch.
-  - `docker/semgrep-rules.yaml`: Pre-cached offline 10-rule OWASP/CWE SAST ruleset (`subprocess-shell-true`, `eval-injection`, `unsafe-yaml-load`, `unsafe-pickle-loads`, `sql-string-format`, `hardcoded-temp-file`, `tls-verify-disabled`, `weak-crypto-hash`, `unsafe-tar-extractall`, `unsafe-xml-etree`).
-
-#### 4. Headless Coding Worker Harness & Deterministic Verification Gates
-- **Coding Harness** (`src/batuta/workers/coding_harness.py`):
-  - Builds token-disciplined prompts (`build_implementer_prompt`) with ticket specs, signed-off `ImplementationSpec` and `TestPlan`, strict file scope constraints, `[ACTIVE]`/`[SUSPECT]` hydrated knowledge, repository quirks, and prior failure diagnostics.
-  - Executes headless `aider` inside the sandbox routed through `ModelGatewayProxy` (`execute_patch`) and automatically reverts unauthorized edits outside allowed target/planned files.
-- **6-Gate Verification Runner** (`src/batuta/verification/gate_runner.py`):
-  - Executes all 6 mandatory gates in strict sequence: `BUILD -> LINTER -> GITLEAKS_SECRETS -> SEMGREP_SAST -> UNIT_TESTS -> INTEGRATION_TESTS`.
-  - Safely merges allowlisted `TestPlan.required_commands` into `UNIT_TESTS` (`DiffSpecValidator.sanitize_test_plan_commands`) while blocking shell metacharacters and arbitrary executables.
-  - Compresses noisy terminal output into token-bounded diagnostics (`extract_concise_error_summary`) and computes deterministic retry/escalation routing (immediate `ESCALATE_HITL` on any `GITLEAKS_SECRETS` failure).
+#### 3. Pluggable Ephemeral Sandbox Runtime & Deterministic Verification Gates
+- **Sandbox Manager** (`src/batuta/sandbox/manager.py`, `config/sandbox.yaml`, `docker/`):
+  - Supports `docker` (`runsc` gVisor with automatic fallback to host `runc`/`crun`), `arapuca_vm`, and `arapuca_process`.
+  - Enforces `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user=10001:10001`, writable `--tmpfs` mounts, resource quotas, timeouts (`exit_code=124`), secret stripping (`sanitize_env()`), and offline 10-rule OWASP/CWE `docker/semgrep-rules.yaml`.
+- **Headless Coding Harness & 6-Gate Verification Runner** (`src/batuta/workers/coding_harness.py`, `src/batuta/verification/gate_runner.py`):
+  - Executes headless `aider` inside the sandbox routed through `ModelGatewayProxy`, automatically reverting unauthorized edits outside allowed target/planned files.
+  - Runs all 6 mandatory gates in strict sequence (`BUILD -> LINTER -> GITLEAKS_SECRETS -> SEMGREP_SAST -> UNIT_TESTS -> INTEGRATION_TESTS`) with safe allowlisted `TestPlan.required_commands` merging and immediate `ESCALATE_HITL` on any `GITLEAKS_SECRETS` failure.
 
 ---
 
 ### Phase 2 — Multi-Agent Deliberation Plane & Post-Implementation Peer Review
 
-#### 5. Bounded 6-Turn Deliberation Plane & Unanimous 3-Way Consensus Gate
-- **Structured Contracts & Prompts** (`src/batuta/deliberation/schemas.py`, `prompts.py`):
-  - Defines Pydantic v2 contracts for `ImplementationSpec`, `FileModificationPlan`, `TestPlan`, `TestCaseSpec`, `AuditVerdict`, `SecurityFinding`, `QADiffReviewVerdict`, `DebateTurnRecord`, `DeliberationResult`, and `PeerReviewResult`.
-  - Enforces the hard `is_unanimous_consensus` predicate requiring `ImplementationSpec.consensus_status == "FINALIZED"`, `TestPlan.qa_sign_off == "APPROVED"`, and `AuditVerdict.verdict == "APPROVED"` (`PRE_IMPLEMENTATION_DESIGN`).
-- **Repository Map & AST Compression** (`src/batuta/deliberation/repo_context.py`):
-  - `RepoContextExtractor` builds compact tracked file trees, Python `ast` symbol outlines, bounded target file slices, and pre-hydrated `[ACTIVE]`/`[SUSPECT]` knowledge sections.
-- **Provider-Agnostic Personas & Bounded Group Chat** (`src/batuta/deliberation/personas.py`, `group_chat.py`):
-  - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` run at Top Rank (`max_rank`) via `ModelRegistry` with code-fence JSON extraction and 1 inline self-repair retry.
-  - `BatutaGroupChatOrchestrator` enforces the strict 6-turn (2-round) cap with Round-1 early exit upon unanimous 3-way sign-off, breaking-change HITL flagging, deadlock diagnostics, and offline `--dry-run` mode.
-  - `AG2GroupChatAdapter` provides optional AutoGen / AG2 (`pip install -e ".[ag2]"`) group-chat execution with seamless native fallback.
-
-#### 6. Deterministic Diff-vs-Spec Validator & Post-Implementation Peer Critique Gate
-- **Diff & Test Validator** (`src/batuta/verification/diff_validator.py`):
-  - `DiffSpecValidator` extracts full workspace git diffs (including newly created untracked files), verifies all modified/created/deleted files against `ImplementationSpec.file_plans`, verifies required `TestPlan.test_cases` files and test functions exist, and sanitizes `TestPlan.required_commands`.
-- **Post-Implementation Peer Reviewer** (`src/batuta/deliberation/peer_review.py`):
-  - `PostImplementationPeerReviewer` gates PR creation on deterministic spec/test diff checks, Security `POST_IMPLEMENTATION_DIFF` audit (`APPROVED` vs `CHANGES_REQUIRED` / `REJECTED_VETO`), and QA diff sign-off.
+- **Bounded 6-Turn Deliberation Plane** (`src/batuta/deliberation/`):
+  - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` debate up to 6 turns (2 rounds) with Round-1 early exit upon unanimous 3-way sign-off (`ImplementationSpec.consensus_status == "FINALIZED"`, `TestPlan.qa_sign_off == "APPROVED"`, `AuditVerdict.verdict == "APPROVED"`), AST-compressed repo context (`RepoContextExtractor`), breaking-change HITL flagging, and optional `AG2GroupChatAdapter`.
+- **Deterministic Diff-vs-Spec Validator & Post-Implementation Peer Review** (`src/batuta/verification/diff_validator.py`, `src/batuta/deliberation/peer_review.py`, `src/batuta/vcs/pr_publisher.py`):
+  - Verifies workspace diffs against `ImplementationSpec.file_plans` and required `TestPlan.test_cases`, runs Security `POST_IMPLEMENTATION_DIFF` and QA diff review, supports 1st-rejection rework and 2-strike veto escalation, and renders full deliberation/audit telemetry in draft PR bodies.
 
 ---
 
 ### Phase 3 — Autonomous Bug Discovery, Dual-Track Backlog & Lossless Preemption
 
-#### 7. Autonomous Repository Scanner & Analyzer (`src/batuta/scanner/`)
-- **Static & AST Collectors** (`static_collectors.py`): Offline Python AST detector (`AST-SEC-EVAL`, `AST-SEC-SHELL-TRUE`, `AST-SEC-UNSAFE-YAML`, `AST-BUG-MUTABLE-DEFAULT`, `AST-BUG-SILENT-EXCEPT`, `AST-PERF-NO-TIMEOUT`, `AST-DEBT-GOD-FUNCTION`) plus optional sanitized `ruff` and `semgrep` JSON collectors.
-- **Scanner Analyzer Agent** (`analyzer.py`, `schemas.py`, `prompts.py`): Evaluates findings on numbered code slices starting at Rank 1, automatically stepping up (`rank + 1`) with expanded local call-graph context when `confidence_score < 0.75` or `escalated_to_next_rank=True`, and filtering low-confidence false positives (`< 0.60`).
+- **Autonomous Repository Scanner & Analyzer** (`src/batuta/scanner/`):
+  - Offline Python AST detector (`AST-SEC-EVAL`, `AST-SEC-SHELL-TRUE`, `AST-SEC-UNSAFE-YAML`, `AST-BUG-MUTABLE-DEFAULT`, `AST-BUG-SILENT-EXCEPT`, `AST-PERF-NO-TIMEOUT`, `AST-DEBT-GOD-FUNCTION`), optional `ruff`/`semgrep` JSON collectors, and `ScannerAnalyzerAgent` with vertical rank step-up when `confidence_score < 0.75`.
+- **Embeddings, Deduplication & Triage Router** (`src/batuta/backlog/embeddings.py`, `src/batuta/triage/`):
+  - Offline `DeterministicHashEmbedder` (+ optional `LiteLLMEmbedder`), exact + semantic deduplication (`>= 0.88` duplicate; `0.72..0.88` ambiguous-band step-up), Track A (`80..100`, `preempt_active_track_b=True`) vs. Track B (`1..79` ordered by severity), and sensitive-module governance detection.
+- **Persistent Dual-Track Queue, GitHub Sync & Lossless Preemption** (`src/batuta/backlog/`):
+  - WAL-mode SQLite `BacklogStore`, HMAC-SHA256 `GitHubIssueSync` (`issues` & merged `pull_request` webhooks), `PreemptionCoordinator`, and `DualTrackScheduler` coordinating lossless Track-B pause/resume checkpoints when Track-A features arrive.
 
-#### 8. Embedding-Based Deduplication & Triage Router (`src/batuta/triage/`, `src/batuta/backlog/embeddings.py`)
-- **Offline Embeddings** (`embeddings.py`): Deterministic 256-dim feature-hashing embedder (`DeterministicHashEmbedder`) with `cosine_similarity` and optional `LiteLLMEmbedder` fallback.
-- **Deduplicator** (`deduplicator.py`): Combines exact title/file-set matching with semantic similarity thresholds (`>= 0.88` automatic duplicate; `0.72..0.88` ambiguous band triggering rank step-up adjudication).
-- **Triage Router** (`router.py`, `schemas.py`, `prompts.py`): Enforces `TRACK_A_FEATURE` (`priority_score` `80..100`, `preempt_active_track_b=True`) vs. `TRACK_B_BUG` (`priority_score` `1..79` ordered `CRITICAL SECURITY > HIGH BUG > MEDIUM PERFORMANCE > LOW TECH_DEBT`) and triggers `requires_hitl_gate=True` on sensitive targets (auth, crypto, billing, migrations, schemas, CI/Dockerfiles).
+---
 
-#### 9. Persistent Dual-Track Backlog, GitHub Sync & Lossless Preemption (`src/batuta/backlog/`, `src/batuta/graph/`)
-- **Durable SQLite Queue** (`backlog/store.py`): WAL-mode `BacklogStore` with atomic `claim_next_runnable()` ordering `TRACK_A_FEATURE` ahead of all `TRACK_B_BUG` severities and tracking `PAUSED_PREEMPTED` state.
-- **GitHub Webhook & Issue Sync** (`backlog/github_sync.py`): Constant-time HMAC-SHA256 `verify_github_signature()`, `issues` (`type:feature` / `type:bug` + `agent:queued`) and merged `pull_request` webhook dispatcher, and `publish_finding_issue()`.
-- **Preemption Coordinator & Dual-Track Scheduler** (`backlog/scheduler.py`) + **Phase 3 LangGraph Workflow** (`graph/workflow.py` `build_phase3_graph`):
-  - Adds `triage_governance_gate`, cooperative lossless preemption interrupts (`PREEMPTED_BY_TRACK_A`) that destroy active ephemeral containers while preserving checkpointed deliberation state, and `RetrospectiveCuratorAgent` consolidation.
-  - Keeps `build_phase1_graph` and `build_phase2_graph` intact for `--phase 1` / `--phase 2`.
-- **Draft PR Publisher** (`src/batuta/vcs/pr_publisher.py`): Blocks publishing unless verification passed, `GITLEAKS_SECRETS` explicitly passed, and post-implementation peer review approved the diff; renders deliberation, test plan, verification table, and security/QA diff audit summaries.
-- **CLI Entrypoint** (`src/batuta/cli.py`, `batuta` console script):
-  - `batuta run --phase {1,2,3} --task-file <path>` (defaults to `--phase 3`).
-  - `batuta resume --phase {1,2,3} --thread-id <id> --decision {APPROVE,REVISE,ABORT} --reviewer <id>`.
-  - `batuta scan --repo <path>` — scans repository and enqueues deduplicated `TRACK_B_BUG` items.
-  - `batuta inject-feature --title <t> --description <d> --target-files ...` — injects a priority `TRACK_A_FEATURE` item.
-  - `batuta worker-once` — claims and executes (or resumes) the highest-priority queued ticket.
-  - `batuta post-merge --ticket-id <id> --repo <path>` — marks ticket `MERGED` and synchronizes `.batuta/knowledge/`.
+### Phase 4 — Observability, Enterprise Governance, MCP Control Server & Mobile PWA
+
+#### 4. Observability & Token-Savings Telemetry (`src/batuta/telemetry/`)
+- **Telemetry Store** (`store.py`, `schemas.py`): WAL-mode SQLite `.batuta/telemetry.db` tracking per-span and per-ticket token usage, USD cost, daily spend, debate average turns & deadlock rate, verification pass rate, per-role breakdowns, and avoided re-investigation token savings (`record_hydration_savings`).
+- **Exporters** (`exporters.py`): `JsonlFileExporter`, `OtlpHttpSpanExporter` (OpenTelemetry OTLP `/v1/traces` with `gen_ai.*` & `batuta.*` attributes), and `LangfuseHttpExporter` (`/api/public/ingestion`).
+
+#### 5. Circuit Breakers, High-Impact HITL Policies, Audit Log & Push Alerts (`src/batuta/governance/`, `config/governance.yaml`)
+- **Circuit Breakers** (`circuit_breaker.py`): `TicketCircuitBreaker` enforces per-ticket token (`max_tokens_per_ticket`), USD (`max_cost_usd_per_ticket`), wall-time (`max_wall_time_seconds_per_ticket`), and daily spend (`max_daily_cost_usd`) limits—immediately tearing down active sandboxes and pausing at `CIRCUIT_BREAKER` HITL on trip.
+- **Policy Engine** (`policies.py`): `GovernancePolicyEngine` checks both pre-flight targets and post-patch diffs (`ALTER TABLE`, `DROP TABLE`, `DROP COLUMN`, `op.drop_table`, dependency manifests, and security/CI paths).
+- **Immutable Audit Trail & Notifications** (`audit_log.py`, `notifications.py`):
+  - `GovernanceAuditLog` persists every human approval decision in `.batuta/governance_audit.db` with a deterministic SHA-256 attestation digest (`attestation_sha256`).
+  - `InterruptNotifier` dispatches signed `X-Batuta-Signature-256` webhooks and `ntfy` mobile push notifications with `?thread=<thread_id>` deep links.
+
+#### 6. Hardened Phase 4 Workflow, Standalone MCP Control Server & Mobile PWA (`src/batuta/graph/`, `mcp_server/`, `dashboard/`)
+- **Phase 4 LangGraph Workflow** (`graph/workflow.py` `build_phase4_graph`, default `--phase 4`):
+  - Wraps execution in `active_telemetry_context`, enforces circuit breakers, adds `post_patch_policy_gate` before `publish_draft_pr`, persists SHA-256 attestations, and enforces **immutable safety-gate verification** (external `"APPROVE"` never bypasses failed verification, `GITLEAKS_SECRETS`, or peer-review vetoes).
+  - Keeps `build_phase1_graph`, `build_phase2_graph`, and `build_phase3_graph` intact.
+- **MCP Control Server** (`src/batuta/mcp_server/`):
+  - Exposes 5 MCP resources (`workflow://threads/active`, `workflow://interrupts/pending`, `workflow://backlog/queue`, `workflow://tickets/{ticket_id}/audit-bundle`, `knowledge://store/status`), 6 MCP tools (`list_pending_approvals`, `get_interrupt_context`, `submit_human_decision`, `inject_priority_feature`, `pause_or_preempt_worker`, `review_knowledge_entry`), and modality-aware prompts (`cli`, `mobile`, `voice`).
+  - Supports both JSON-RPC 2.0 `stdio` (`batuta mcp-stdio`) and authenticated Streamable HTTP + SSE (`batuta serve`, Bearer token enforced with `401 Unauthorized` on unauthenticated calls).
+- **Mobile-First PWA Dashboard** (`src/batuta/dashboard/static/{index.html,manifest.webmanifest,sw.js}`):
+  - Self-contained installable PWA served at `/` with zero Node/npm build dependencies, featuring Pending Approvals cards, Telemetry & Budget metrics, Knowledge Hygiene review controls, Quick Feature Injection, offline shell caching, and push notification click handling.
+
+#### 7. N-Tier Routing Benchmark & Optimization Suite (`src/batuta/benchmark/`, `config/benchmarks.yaml`)
+- `BenchmarkSuiteRunner` evaluates candidate N-tier routing profiles (`local_first_step_up`, `mid_tier_baseline`, `top_rank_only`) across historical benchmark cases and outputs a `RoutingOptimizationReport` with recommended `agent_overrides` optimizing resolution rate and cost per resolved case.
 
 ---
 
@@ -109,39 +93,32 @@ batuta/
 ├── .githooks/pre-commit          # Pre-commit secret guard, ruff check & ruff format check
 ├── config/
 │   ├── models.yaml               # Provider-agnostic N-tier ranking, fallbacks & agent overrides
-│   └── sandbox.yaml              # Docker / Arapuca driver & resource quota config
+│   ├── sandbox.yaml              # Docker / Arapuca driver & resource quota config
+│   ├── governance.yaml           # Circuit breakers, HITL policies, notifications & control server
+│   └── benchmarks.yaml           # Historical benchmark cases & candidate routing profiles
 ├── docker/
 │   ├── Dockerfile.sandbox        # Hardened non-root sandbox image
 │   ├── entrypoint.sh             # UDS-to-loopback bridge & git branch init
 │   └── semgrep-rules.yaml        # Offline 10-rule OWASP/CWE SAST ruleset
 ├── src/batuta/
-│   ├── cli.py                    # CLI runner (run, resume, scan, inject-feature, worker-once, post-merge)
+│   ├── cli.py                    # CLI (run, resume, scan, inject-feature, worker-once, post-merge, mcp-stdio, serve, telemetry, benchmark)
 │   ├── backlog/                  # Embeddings, SQLite BacklogStore, GitHubIssueSync & DualTrackScheduler
+│   ├── benchmark/                # BenchmarkSuiteRunner & RoutingOptimizationReport
+│   ├── dashboard/                # Mobile-first PWA HITL dashboard static assets
 │   ├── deliberation/             # Phase 2 schemas, prompts, AST context, personas, group chat & peer review
-│   ├── gateway/                  # ModelRegistry & ModelGatewayProxy
-│   ├── graph/                    # LangGraph state, Phase 1/2/3 graphs, checkpointer, preemption & HITL
+│   ├── gateway/                  # ModelRegistry (with cost/telemetry hooks) & ModelGatewayProxy
+│   ├── governance/               # Circuit breakers, HITL policy engine, SHA-256 audit log & notifier
+│   ├── graph/                    # LangGraph state & Phase 1/2/3/4 compiled graphs
 │   ├── knowledge/                # Schemas, AST-aware KnowledgeStore, RetrospectiveCurator & CuratorAgent
+│   ├── mcp_server/               # Transport-agnostic control service, JSON-RPC 2.0 MCP & HTTP/SSE server
 │   ├── sandbox/                  # Pluggable SandboxManager
 │   ├── scanner/                  # Static/AST collectors & ScannerAnalyzerAgent
+│   ├── telemetry/                # SQLite TelemetryStore & JSONL/OTLP/Langfuse exporters
 │   ├── triage/                   # Deduplicator & TriageRouterAgent
 │   ├── vcs/                      # DraftPRPublisher
 │   ├── verification/             # 6-gate VerificationGateRunner & DiffSpecValidator
 │   └── workers/                  # HeadlessCodingHarness
-└── tests/
-    ├── test_phase1_pipeline.py       # Phase 1 core unit & regression tests
-    ├── test_gateway_and_proxy.py     # Failover, overrides, UDS/TCP & SSE proxy tests
-    ├── test_knowledge_lifecycle.py   # Atomic save, git blob SHA & 4-state lifecycle tests
-    ├── test_workflow_checkpoint.py   # Phase 1 LangGraph E2E, crash-resume & HITL tests
-    ├── test_docker_integration.py    # Env secret stripping, quotas & Docker inspect tests
-    ├── test_deliberation_group_chat.py # 6-turn debate, Round-1 exit, deadlock & AST context tests
-    ├── test_diff_and_sast_gates.py   # DiffSpecValidator, command sanitizer & 10-rule Semgrep tests
-    ├── test_peer_review_gate.py      # Post-implementation peer review & PR gating tests
-    ├── test_phase2_workflow_e2e.py   # Phase 2 E2E, deadlock/breaking-change HITL & rework/veto tests
-    ├── test_scanner_and_analyzer.py  # AST collector, confidence step-up & false-positive filtering tests
-    ├── test_triage_and_deduplication.py # Semantic dedup, 0.72..0.88 step-up & priority/governance tests
-    ├── test_dual_track_and_github.py # Track A/B queue ordering, GitHub webhooks & HMAC tests
-    ├── test_preemption_and_phase3_e2e.py # Lossless Track-B preemption & sensitive-module governance tests
-    └── test_post_merge_curator.py    # AST symbol hash hydration & post-merge architecture sync tests
+└── tests/                        # 19 test modules covering Phases 1–4 (56 unit/integration tests + live Docker test)
 ```
 
 ---
@@ -151,11 +128,28 @@ batuta/
 ### Installation
 ```bash
 pip install -e ".[dev]"
-# Optional AutoGen / AG2 group chat adapter:
-pip install -e ".[dev,ag2]"
+# Optional extras:
+pip install -e ".[dev,ag2,mcp,otel]"
 ```
 
-### Autonomous Scan, Priority Feature Injection & Worker Cycle (Dry-Run)
+### Run Governed Phase 4 Pipeline, Benchmark & Telemetry
+```bash
+batuta benchmark --benchmarks-config config/benchmarks.yaml
+batuta telemetry --telemetry-db .batuta/telemetry.db
+batuta run --phase 4 --dry-run --task-file task.json
+```
+
+### Launch Remote MCP Control Server & Mobile PWA Dashboard
+```bash
+export BATUTA_CONTROL_TOKEN="replace-with-strong-token"
+batuta serve --host 127.0.0.1 --port 8765 --dry-run
+# Open http://127.0.0.1:8765/ on desktop or mobile browser
+
+# Or launch stdio MCP server for IDE/CLI agents (Claude Code, Gemini CLI, Codex):
+batuta mcp-stdio --dry-run
+```
+
+### Autonomous Scan, Priority Feature Injection & Worker Cycle
 ```bash
 batuta scan --repo . --dry-run
 batuta inject-feature \
@@ -166,22 +160,6 @@ batuta inject-feature \
   --dry-run
 batuta worker-once --dry-run
 batuta post-merge --ticket-id FEAT-SMOKE-1 --repo . --dry-run
-```
-
-### Run a Single Task Directly
-```bash
-batuta run --phase 3 --dry-run --task-file task.json
-```
-
-### Resume an Interrupted HITL Thread
-```bash
-batuta resume \
-  --phase 3 \
-  --thread-id batuta-TICKET-1 \
-  --decision REVISE \
-  --reviewer dev@example.com \
-  --instructions "Handle empty input edge case" \
-  --postgres-dsn "$BATUTA_POSTGRES_DSN"
 ```
 
 ---
@@ -196,6 +174,6 @@ ruff format --check src/ tests/
 # Static type check
 mypy src/batuta/
 
-# Full automated test suite (Phase 1 + Phase 2 + Phase 3)
+# Full automated test suite (Phases 1–4)
 pytest -v tests/
 ```

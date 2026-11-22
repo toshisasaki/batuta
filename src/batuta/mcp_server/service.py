@@ -1,0 +1,286 @@
+import uuid
+from typing import Any, Literal
+
+from langgraph.types import Command
+
+from batuta.backlog.scheduler import DualTrackScheduler
+from batuta.backlog.store import BacklogStore
+from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.governance.notifications import InterruptNotifier
+from batuta.graph.state import HumanApprovalDecision, InterruptReviewPayload
+from batuta.knowledge.store import KnowledgeStore
+from batuta.mcp_server.prompts import format_interrupt_for_modality
+from batuta.telemetry.store import TelemetryStore
+from batuta.triage.schemas import IncomingWorkItem
+
+
+class BatutaControlService:
+    """Transport-agnostic control plane service backing MCP stdio, HTTP/SSE, and Mobile PWA."""
+
+    def __init__(
+        self,
+        *,
+        graph: Any,
+        backlog_store: BacklogStore,
+        scheduler: DualTrackScheduler,
+        knowledge_store: KnowledgeStore,
+        telemetry_store: TelemetryStore,
+        audit_log: GovernanceAuditLog,
+        notifier: InterruptNotifier | None = None,
+    ) -> None:
+        self.graph = graph
+        self.backlog_store = backlog_store
+        self.scheduler = scheduler
+        self.knowledge_store = knowledge_store
+        self.telemetry_store = telemetry_store
+        self.audit_log = audit_log
+        self.notifier = notifier
+        self._tracked_threads: set[str] = set()
+
+    def register_thread(self, thread_id: str) -> None:
+        self._tracked_threads.add(thread_id)
+
+    def _all_known_thread_ids(self) -> list[str]:
+        ids = set(self._tracked_threads)
+        for ticket in self.backlog_store.list_active_for_dedup():
+            ids.add(ticket.thread_id)
+        return sorted(ids)
+
+    def _extract_interrupt_payload(self, thread_id: str) -> InterruptReviewPayload | None:
+        try:
+            snapshot = self.graph.get_state({"configurable": {"thread_id": thread_id}})
+        except Exception:
+            return None
+        if not snapshot or not getattr(snapshot, "next", None):
+            return None
+        for task_info in getattr(snapshot, "tasks", []) or []:
+            for intr in getattr(task_info, "interrupts", []) or []:
+                val = getattr(intr, "value", intr)
+                if isinstance(val, dict) and "trigger_reason" in val and "risk_level" in val:
+                    return InterruptReviewPayload(**val)
+        return None
+
+    def read_resource(self, uri: str) -> dict[str, Any]:
+        if uri == "workflow://threads/active":
+            active_tickets = [
+                t.model_dump(exclude={"embedding"})
+                for t in self.backlog_store.list_active_for_dedup()
+                if t.status in ("IN_PROGRESS", "PAUSED_PREEMPTED", "ESCALATED_HITL")
+            ]
+            return {"uri": uri, "threads": active_tickets}
+
+        if uri == "workflow://interrupts/pending":
+            pending = [p.model_dump() for p in self._collect_pending_approvals()]
+            return {"uri": uri, "pending_interrupts": pending}
+
+        if uri == "workflow://backlog/queue":
+            queued = [
+                t.model_dump(exclude={"embedding"})
+                for t in self.backlog_store.list_active_for_dedup()
+                if t.status in ("QUEUED", "PAUSED_PREEMPTED")
+            ]
+            queued.sort(
+                key=lambda t: (
+                    0 if t["track"] == "TRACK_A_FEATURE" else 1,
+                    -int(t["priority_score"]),
+                )
+            )
+            return {"uri": uri, "queue": queued}
+
+        if uri.startswith("workflow://tickets/") and uri.endswith("/audit-bundle"):
+            ticket_id = uri.removeprefix("workflow://tickets/").removesuffix("/audit-bundle")
+            thread_id = f"batuta-{ticket_id}"
+            ticket = self.backlog_store.get_ticket(ticket_id)
+            values: dict[str, Any] = {}
+            try:
+                snap = self.graph.get_state({"configurable": {"thread_id": thread_id}})
+                if snap and getattr(snap, "values", None):
+                    values = dict(snap.values)
+            except Exception:
+                pass
+            attestations = [r.model_dump() for r in self.audit_log.list_events(ticket_id)]
+            return {
+                "uri": uri,
+                "ticket_id": ticket_id,
+                "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
+                "implementation_spec": values.get("implementation_spec"),
+                "test_plan": values.get("test_plan"),
+                "design_audit_verdict": values.get("design_audit_verdict"),
+                "peer_review_result": values.get("peer_review_result"),
+                "verification_report": values.get("verification_report"),
+                "pr_url": values.get("pr_url"),
+                "attestations": attestations,
+            }
+
+        if uri == "knowledge://store/status":
+            active = [
+                e.model_dump() for e in self.knowledge_store.entries.values() if e.state == "ACTIVE"
+            ]
+            suspect = [
+                e.model_dump()
+                for e in self.knowledge_store.entries.values()
+                if e.state == "SUSPECT"
+            ]
+            quarantined = [e.model_dump() for e in self.knowledge_store.quarantined.values()]
+            metrics = self.telemetry_store.get_dashboard_metrics()
+            return {
+                "uri": uri,
+                "counts": {
+                    "active": len(active),
+                    "suspect": len(suspect),
+                    "quarantined": len(quarantined),
+                },
+                "active": active,
+                "suspect": suspect,
+                "quarantined": quarantined,
+                "estimated_tokens_saved_by_hydration": metrics.estimated_tokens_saved_by_hydration,
+            }
+
+        raise ValueError(f"Unknown MCP resource URI: {uri}")
+
+    def _collect_pending_approvals(self) -> list[InterruptReviewPayload]:
+        pending: list[InterruptReviewPayload] = []
+        for tid in self._all_known_thread_ids():
+            payload = self._extract_interrupt_payload(tid)
+            if payload is not None:
+                pending.append(payload)
+        return pending
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "list_pending_approvals":
+            return {
+                "pending_approvals": [p.model_dump() for p in self._collect_pending_approvals()]
+            }
+
+        if name == "get_interrupt_context":
+            thread_id = str(arguments.get("thread_id") or "")
+            modality_raw = str(arguments.get("modality") or "cli")
+            modality: Literal["cli", "mobile", "voice"] = (
+                modality_raw if modality_raw in ("cli", "mobile", "voice") else "cli"  # type: ignore[assignment]
+            )
+            payload = self._extract_interrupt_payload(thread_id)
+            if payload is None:
+                raise KeyError(f"No pending HITL interrupt found for thread_id={thread_id}")
+            return {
+                "payload": payload.model_dump(),
+                "formatted_summary": format_interrupt_for_modality(payload, modality=modality),
+            }
+
+        if name == "submit_human_decision":
+            thread_id = str(arguments.get("thread_id") or "")
+            action = str(arguments.get("action") or "")
+            reviewer = str(arguments.get("reviewer_identity") or "").strip()
+            feedback = arguments.get("feedback")
+
+            if not reviewer:
+                raise ValueError("reviewer_identity is required and must be non-empty.")
+            if action not in ("APPROVE", "REVISE", "ABORT"):
+                raise ValueError(f"Invalid action: {action}")
+            if action == "REVISE" and not (feedback and str(feedback).strip()):
+                raise ValueError("feedback is required when action is REVISE.")
+
+            decision = HumanApprovalDecision(
+                thread_id=thread_id,
+                decision=action,  # type: ignore[arg-type]
+                reviewer_identity=reviewer,
+                revision_instructions=str(feedback) if feedback is not None else None,
+            )
+            self.register_thread(thread_id)
+            resumed: dict[str, Any] = self.graph.invoke(
+                Command(resume=decision.model_dump()),
+                config={"configurable": {"thread_id": thread_id}},
+            )
+
+            ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
+                "batuta-"
+            )
+            if self.backlog_store.get_ticket(ticket_id) is not None:
+                if "__interrupt__" in resumed:
+                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+                elif resumed.get("pr_url"):
+                    self.backlog_store.update_status(
+                        ticket_id, "PR_READY", pr_url=resumed["pr_url"]
+                    )
+                elif resumed.get("status") == "FAILED":
+                    self.backlog_store.update_status(ticket_id, "FAILED")
+                else:
+                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+
+            attestations = resumed.get("attestation_records") or []
+            latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
+            return {
+                "thread_id": thread_id,
+                "ticket_id": ticket_id,
+                "status": resumed.get("status"),
+                "pr_url": resumed.get("pr_url"),
+                "attestation_sha256": latest_hash,
+            }
+
+        if name == "inject_priority_feature":
+            title = str(arguments.get("title") or "").strip()
+            spec = str(arguments.get("spec") or "").strip()
+            target_files = [str(f) for f in (arguments.get("target_files") or [])]
+            raw_prio = int(arguments.get("priority", 90))
+            clamped_prio = max(80, min(raw_prio, 100))
+            ticket_id = str(arguments.get("ticket_id") or f"FEAT-{uuid.uuid4().hex[:6].upper()}")
+            item = IncomingWorkItem(
+                ticket_id=ticket_id,
+                source="HUMAN_CLI",
+                title=title,
+                description=spec,
+                target_files=target_files,
+                labels=["type:feature"],
+            )
+            ticket, decision = self.scheduler.submit_work_item(item)
+            if ticket.priority_score != clamped_prio:
+                ticket.priority_score = clamped_prio
+            self.register_thread(ticket.thread_id)
+            return {
+                "ticket": ticket.model_dump(exclude={"embedding"}),
+                "preempt_active_track_b": decision.preempt_active_track_b,
+            }
+
+        if name == "pause_or_preempt_worker":
+            thread_id_opt = arguments.get("thread_id")
+            self.scheduler.preemption.trigger_track_a_preemption(
+                str(thread_id_opt) if thread_id_opt else None
+            )
+            return {
+                "preempt_requested": True,
+                "thread_id": thread_id_opt,
+            }
+
+        if name == "review_knowledge_entry":
+            entry_id = str(arguments.get("entry_id") or "")
+            action = str(arguments.get("action") or "")
+            reviewer = str(arguments.get("reviewer_identity") or "").strip()
+            if not reviewer:
+                raise ValueError("reviewer_identity is required.")
+            if action == "VALIDATE":
+                retro_action = self.knowledge_store.transition_entry(entry_id, validated=True)
+            elif action == "QUARANTINE":
+                if (
+                    entry_id in self.knowledge_store.entries
+                    and self.knowledge_store.entries[entry_id].state == "ACTIVE"
+                ):
+                    self.knowledge_store.transition_entry(entry_id, mark_suspect=True)
+                retro_action = self.knowledge_store.transition_entry(entry_id, validated=False)
+            elif action == "PRUNE":
+                retro_action = self.knowledge_store.transition_entry(entry_id, prune_confirmed=True)
+            else:
+                raise ValueError(f"Unsupported knowledge review action: {action}")
+
+            self.knowledge_store.save()
+            audit_rec = self.audit_log.record_decision(
+                thread_id=f"knowledge-{entry_id}",
+                ticket_id=entry_id,
+                hitl_stage="KNOWLEDGE_REVIEW",
+                decision=action,
+                reviewer_identity=reviewer,
+            )
+            return {
+                "action": retro_action.model_dump(),
+                "attestation_sha256": audit_rec.attestation_sha256,
+            }
+
+        raise ValueError(f"Unknown MCP tool: {name}")

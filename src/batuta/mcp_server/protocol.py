@@ -1,0 +1,269 @@
+import importlib.util
+import json
+import sys
+from typing import Any
+
+from batuta.mcp_server.prompts import MCP_BRIDGE_SYSTEM_PROMPT
+from batuta.mcp_server.service import BatutaControlService
+
+_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "list_pending_approvals",
+        "description": "List all LangGraph workflow threads paused at HITL interrupts.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_interrupt_context",
+        "description": "Fetch full InterruptReviewPayload and modality-formatted summary for a thread.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string"},
+                "modality": {"type": "string", "enum": ["cli", "mobile", "voice"]},
+            },
+            "required": ["thread_id"],
+        },
+    },
+    {
+        "name": "submit_human_decision",
+        "description": "Submit APPROVE, REVISE, or ABORT decision with reviewer identity attestation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["APPROVE", "REVISE", "ABORT"]},
+                "reviewer_identity": {"type": "string"},
+                "feedback": {"type": "string"},
+            },
+            "required": ["thread_id", "action", "reviewer_identity"],
+        },
+    },
+    {
+        "name": "inject_priority_feature",
+        "description": "Inject a Track A feature request (priority 80..100) and preempt active Track B.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "spec": {"type": "string"},
+                "target_files": {"type": "array", "items": {"type": "string"}},
+                "priority": {"type": "integer", "minimum": 80, "maximum": 100},
+            },
+            "required": ["title", "spec", "target_files"],
+        },
+    },
+    {
+        "name": "pause_or_preempt_worker",
+        "description": "Signal active Track B workers to pause cleanly at the next node boundary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"thread_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "review_knowledge_entry",
+        "description": "Validate, quarantine, or prune an entry in .batuta/knowledge/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entry_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["VALIDATE", "QUARANTINE", "PRUNE"]},
+                "reviewer_identity": {"type": "string"},
+            },
+            "required": ["entry_id", "action", "reviewer_identity"],
+        },
+    },
+]
+
+_RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "uri": "workflow://threads/active",
+        "name": "Active Workflow Threads",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "workflow://interrupts/pending",
+        "name": "Pending HITL Interrupts",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "workflow://backlog/queue",
+        "name": "Dual-Track Backlog Queue",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "knowledge://store/status",
+        "name": "Living Codebase Memory Status",
+        "mimeType": "application/json",
+    },
+]
+
+_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "workflow://tickets/{ticket_id}/audit-bundle",
+        "name": "Ticket Audit Bundle",
+        "mimeType": "application/json",
+    }
+]
+
+
+class McpJsonRpcHandler:
+    """JSON-RPC 2.0 Model Context Protocol handler for stdio and Streamable HTTP transports."""
+
+    def __init__(self, service: BatutaControlService) -> None:
+        self.service = service
+
+    def handle_message(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        req_id = request.get("id")
+        method = str(request.get("method") or "")
+        params = request.get("params") or {}
+
+        if method == "notifications/initialized":
+            return None
+
+        try:
+            if method == "initialize":
+                result: dict[str, Any] = {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                    "serverInfo": {"name": "batuta-mcp-control", "version": "1.0.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": _TOOL_DEFINITIONS}
+            elif method == "tools/call":
+                tool_name = str(params.get("name") or "")
+                arguments = dict(params.get("arguments") or {})
+                tool_out = self.service.call_tool(tool_name, arguments)
+                result = {
+                    "content": [{"type": "text", "text": json.dumps(tool_out)}],
+                    "structuredContent": tool_out,
+                    "isError": False,
+                }
+            elif method == "resources/list":
+                result = {"resources": _RESOURCE_DEFINITIONS}
+            elif method == "resources/templates/list":
+                result = {"resourceTemplates": _RESOURCE_TEMPLATES}
+            elif method == "resources/read":
+                uri = str(params.get("uri") or "")
+                data = self.service.read_resource(uri)
+                result = {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": json.dumps(data),
+                        }
+                    ]
+                }
+            elif method == "prompts/list":
+                result = {
+                    "prompts": [
+                        {
+                            "name": "present_hitl_interrupt",
+                            "description": "Format a pending HITL interrupt for cli, mobile, or voice.",
+                            "arguments": [
+                                {"name": "thread_id", "required": True},
+                                {"name": "modality", "required": False},
+                            ],
+                        }
+                    ]
+                }
+            elif method == "prompts/get":
+                prompt_name = str(params.get("name") or "")
+                p_args = dict(params.get("arguments") or {})
+                if prompt_name != "present_hitl_interrupt":
+                    raise ValueError(f"Unknown prompt: {prompt_name}")
+                ctx = self.service.call_tool(
+                    "get_interrupt_context",
+                    {
+                        "thread_id": p_args.get("thread_id", ""),
+                        "modality": p_args.get("modality", "cli"),
+                    },
+                )
+                result = {
+                    "description": "Batuta HITL Interrupt Review Prompt",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
+                        },
+                        {
+                            "role": "user",
+                            "content": {"type": "text", "text": ctx["formatted_summary"]},
+                        },
+                    ],
+                }
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": str(exc)},
+            }
+
+
+def run_stdio_server(handler: McpJsonRpcHandler) -> None:
+    """Runs newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = handler.handle_message(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+
+
+def build_fastmcp_server(service: BatutaControlService) -> Any:
+    """Optional FastMCP server wrapper when the `mcp` SDK extra is installed."""
+    if importlib.util.find_spec("mcp") is None:
+        return McpJsonRpcHandler(service)
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("batuta-mcp-control")
+
+    @server.tool()
+    def list_pending_approvals() -> dict[str, Any]:
+        return service.call_tool("list_pending_approvals", {})
+
+    @server.tool()
+    def get_interrupt_context(thread_id: str, modality: str = "cli") -> dict[str, Any]:
+        return service.call_tool(
+            "get_interrupt_context", {"thread_id": thread_id, "modality": modality}
+        )
+
+    @server.tool()
+    def submit_human_decision(
+        thread_id: str, action: str, reviewer_identity: str, feedback: str | None = None
+    ) -> dict[str, Any]:
+        return service.call_tool(
+            "submit_human_decision",
+            {
+                "thread_id": thread_id,
+                "action": action,
+                "reviewer_identity": reviewer_identity,
+                "feedback": feedback,
+            },
+        )
+
+    return server

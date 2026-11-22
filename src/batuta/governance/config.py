@@ -1,0 +1,71 @@
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class CircuitBreakerConfig(BaseModel):
+    max_tokens_per_ticket: int = Field(default=120000, ge=1)
+    max_cost_usd_per_ticket: float = Field(default=2.50, gt=0.0)
+    max_wall_time_seconds_per_ticket: float = Field(default=1800.0, gt=0.0)
+    max_daily_cost_usd: float = Field(default=50.00, gt=0.0)
+
+
+class HitlPoliciesConfig(BaseModel):
+    require_approval_on_schema_migration: bool = True
+    require_approval_on_dependency_change: bool = True
+    require_approval_on_security_module_change: bool = True
+    schema_migration_patterns: list[str] = Field(
+        default_factory=lambda: ["migrations/", "alembic/", "schema.sql"]
+    )
+    dependency_manifest_files: list[str] = Field(
+        default_factory=lambda: [
+            "pyproject.toml",
+            "requirements.txt",
+            "poetry.lock",
+            "uv.lock",
+            "package.json",
+            "Cargo.toml",
+            "Dockerfile",
+            "docker/Dockerfile.sandbox",
+        ]
+    )
+    security_module_patterns: list[str] = Field(
+        default_factory=lambda: [
+            "auth",
+            "crypto",
+            "rbac",
+            "jwt",
+            "oauth",
+            "secrets",
+            ".github/workflows/",
+        ]
+    )
+
+
+class NotificationsConfig(BaseModel):
+    enabled: bool = True
+    webhook_urls: list[str] = Field(default_factory=list)
+    ntfy_topic_url: str | None = None
+    timeout_seconds: int = 5
+
+
+class ControlServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8765
+    auth_token_env: str = "BATUTA_CONTROL_TOKEN"
+
+
+class GovernanceConfig(BaseModel):
+    circuit_breakers: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
+    hitl_policies: HitlPoliciesConfig = Field(default_factory=HitlPoliciesConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    control_server: ControlServerConfig = Field(default_factory=ControlServerConfig)
+
+
+def load_governance_config(config_path: str | Path = "config/governance.yaml") -> GovernanceConfig:
+    path = Path(config_path)
+    if not path.exists():
+        return GovernanceConfig()
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return GovernanceConfig(**raw)

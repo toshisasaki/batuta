@@ -13,22 +13,33 @@ from langgraph.types import Command
 from batuta.backlog.github_sync import GitHubIssueSync
 from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
 from batuta.backlog.store import BacklogStore
+from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
+from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.governance.circuit_breaker import TicketCircuitBreaker
+from batuta.governance.config import load_governance_config
+from batuta.governance.notifications import InterruptNotifier
+from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.state import BatutaPhase1State, HumanApprovalDecision, Phase1TaskInput
 from batuta.graph.workflow import (
     WorkflowDependencies,
     build_phase1_graph,
     build_phase2_graph,
     build_phase3_graph,
+    build_phase4_graph,
     create_checkpointer,
 )
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.knowledge.store import KnowledgeStore
+from batuta.mcp_server.http_server import BatutaControlHttpServer
+from batuta.mcp_server.protocol import McpJsonRpcHandler, run_stdio_server
+from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
+from batuta.telemetry.store import TelemetryStore
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
 from batuta.vcs.pr_publisher import DraftPRPublisher
@@ -44,8 +55,29 @@ def _build_deps(
     dry_run: bool,
     proxy: ModelGatewayProxy | None,
     preemption: PreemptionCoordinator | None = None,
+    governance_config_path: str = "config/governance.yaml",
+    telemetry_db: str | None = None,
+    audit_db: str | None = None,
+    enable_phase4: bool = False,
 ) -> WorkflowDependencies:
     knowledge_store = KnowledgeStore(knowledge_dir)
+    telemetry_store: TelemetryStore | None = None
+    circuit_breaker: TicketCircuitBreaker | None = None
+    governance_policy: GovernancePolicyEngine | None = None
+    audit_log: GovernanceAuditLog | None = None
+    notifier: InterruptNotifier | None = None
+
+    if enable_phase4:
+        gov_cfg = load_governance_config(governance_config_path)
+        telemetry_store = TelemetryStore(telemetry_db or ".batuta/telemetry.db")
+        circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+        governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
+        audit_log = GovernanceAuditLog(audit_db or ".batuta/governance_audit.db")
+        notifier = InterruptNotifier(
+            gov_cfg.notifications,
+            dashboard_base_url=f"http://{gov_cfg.control_server.host}:{gov_cfg.control_server.port}",
+        )
+
     return WorkflowDependencies(
         model_registry=registry,
         knowledge_store=knowledge_store,
@@ -63,6 +95,11 @@ def _build_deps(
         curator_agent=RetrospectiveCuratorAgent(
             knowledge_store, model_registry=registry, dry_run=dry_run
         ),
+        telemetry_store=telemetry_store,
+        circuit_breaker=circuit_breaker,
+        governance_policy=governance_policy,
+        audit_log=audit_log,
+        notifier=notifier,
     )
 
 
@@ -71,7 +108,9 @@ def _select_graph(phase: int, deps: WorkflowDependencies, checkpointer: Any) -> 
         return build_phase1_graph(deps, checkpointer=checkpointer)
     if phase == 2:
         return build_phase2_graph(deps, checkpointer=checkpointer)
-    return build_phase3_graph(deps, checkpointer=checkpointer)
+    if phase == 3:
+        return build_phase3_graph(deps, checkpointer=checkpointer)
+    return build_phase4_graph(deps, checkpointer=checkpointer)
 
 
 async def _run_task(args: argparse.Namespace) -> int:
@@ -95,6 +134,10 @@ async def _run_task(args: argparse.Namespace) -> int:
                 driver=args.driver,
                 dry_run=args.dry_run,
                 proxy=proxy,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
                 graph = _select_graph(args.phase, deps, checkpointer)
@@ -194,6 +237,10 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 driver=args.driver,
                 dry_run=args.dry_run,
                 proxy=proxy,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(args.postgres_dsn) as checkpointer:
                 graph = _select_graph(args.phase, deps, checkpointer)
@@ -412,16 +459,136 @@ def _cmd_post_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_telemetry(args: argparse.Namespace) -> int:
+    store = TelemetryStore(args.telemetry_db)
+    metrics = store.get_dashboard_metrics()
+    out = metrics.model_dump()
+    if args.export_jsonl:
+        exported = store.export_to_jsonl(args.export_jsonl)
+        out["exported_jsonl_spans"] = exported
+        out["exported_jsonl_path"] = args.export_jsonl
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    runner = BenchmarkSuiteRunner(registry)
+    report = runner.run(args.benchmarks_config)
+    print(json.dumps(report.model_dump(), indent=2))
+    return 0
+
+
+async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    backlog_store = BacklogStore(args.backlog_db)
+    preemption = PreemptionCoordinator(backlog_store)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
+        preemption=preemption,
+    )
+    deps = _build_deps(
+        registry=registry,
+        sandbox_config=args.sandbox_config,
+        knowledge_dir=args.knowledge_dir,
+        driver=None,
+        dry_run=args.dry_run,
+        proxy=None,
+        preemption=preemption,
+        governance_config_path=args.governance_config,
+        telemetry_db=args.telemetry_db,
+        audit_db=args.audit_db,
+        enable_phase4=True,
+    )
+    async with create_checkpointer(args.postgres_dsn) as checkpointer:
+        graph = build_phase4_graph(deps, checkpointer=checkpointer)
+        assert deps.telemetry_store is not None and deps.audit_log is not None
+        service = BatutaControlService(
+            graph=graph,
+            backlog_store=backlog_store,
+            scheduler=scheduler,
+            knowledge_store=deps.knowledge_store,
+            telemetry_store=deps.telemetry_store,
+            audit_log=deps.audit_log,
+            notifier=deps.notifier,
+        )
+        run_stdio_server(McpJsonRpcHandler(service))
+    return 0
+
+
+async def _cmd_serve(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    backlog_store = BacklogStore(args.backlog_db)
+    preemption = PreemptionCoordinator(backlog_store)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
+        preemption=preemption,
+    )
+    deps = _build_deps(
+        registry=registry,
+        sandbox_config=args.sandbox_config,
+        knowledge_dir=args.knowledge_dir,
+        driver=None,
+        dry_run=args.dry_run,
+        proxy=None,
+        preemption=preemption,
+        governance_config_path=args.governance_config,
+        telemetry_db=args.telemetry_db,
+        audit_db=args.audit_db,
+        enable_phase4=True,
+    )
+    async with create_checkpointer(args.postgres_dsn) as checkpointer:
+        graph = build_phase4_graph(deps, checkpointer=checkpointer)
+        assert deps.telemetry_store is not None and deps.audit_log is not None
+        service = BatutaControlService(
+            graph=graph,
+            backlog_store=backlog_store,
+            scheduler=scheduler,
+            knowledge_store=deps.knowledge_store,
+            telemetry_store=deps.telemetry_store,
+            audit_log=deps.audit_log,
+            notifier=deps.notifier,
+        )
+        gh_sync = GitHubIssueSync(
+            scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
+        )
+        async with BatutaControlHttpServer(
+            service,
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token,
+            github_sync=gh_sync,
+        ) as server:
+            print(
+                json.dumps(
+                    {
+                        "event": "control_server_started",
+                        "host": args.host,
+                        "port": server.bound_port,
+                        "dashboard_url": f"http://{args.host}:{server.bound_port}/",
+                    }
+                ),
+                flush=True,
+            )
+            await asyncio.Event().wait()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a JSON task")
     run_p.add_argument("--task-file", required=True, help="Path to Phase1TaskInput JSON file")
-    run_p.add_argument("--phase", choices=[1, 2, 3], type=int, default=3)
+    run_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
     run_p.add_argument("--models-config", default="config/models.yaml")
     run_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    run_p.add_argument("--governance-config", default="config/governance.yaml")
     run_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    run_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    run_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
     run_p.add_argument(
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
@@ -433,10 +600,13 @@ def build_parser() -> argparse.ArgumentParser:
     res_p.add_argument("--decision", choices=["APPROVE", "REVISE", "ABORT"], required=True)
     res_p.add_argument("--reviewer", required=True)
     res_p.add_argument("--instructions", default=None)
-    res_p.add_argument("--phase", choices=[1, 2, 3], type=int, default=3)
+    res_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
     res_p.add_argument("--models-config", default="config/models.yaml")
     res_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    res_p.add_argument("--governance-config", default="config/governance.yaml")
     res_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    res_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    res_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
     res_p.add_argument(
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
@@ -482,6 +652,39 @@ def build_parser() -> argparse.ArgumentParser:
     pm_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     pm_p.add_argument("--dry-run", action="store_true")
 
+    tel_p = sub.add_parser("telemetry", help="Print telemetry dashboard metrics")
+    tel_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    tel_p.add_argument("--export-jsonl", default=None)
+
+    bench_p = sub.add_parser("benchmark", help="Run N-tier routing benchmark optimization suite")
+    bench_p.add_argument("--benchmarks-config", default="config/benchmarks.yaml")
+    bench_p.add_argument("--models-config", default="config/models.yaml")
+
+    mcp_p = sub.add_parser("mcp-stdio", help="Run MCP Control Server over stdin/stdout")
+    mcp_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    mcp_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    mcp_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    mcp_p.add_argument("--models-config", default="config/models.yaml")
+    mcp_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    mcp_p.add_argument("--governance-config", default="config/governance.yaml")
+    mcp_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    mcp_p.add_argument("--postgres-dsn", default=None)
+    mcp_p.add_argument("--dry-run", action="store_true")
+
+    srv_p = sub.add_parser("serve", help="Run HTTP/SSE MCP Server & Mobile PWA Dashboard")
+    srv_p.add_argument("--host", default="127.0.0.1")
+    srv_p.add_argument("--port", type=int, default=8765)
+    srv_p.add_argument("--auth-token", default=None)
+    srv_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    srv_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    srv_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    srv_p.add_argument("--models-config", default="config/models.yaml")
+    srv_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    srv_p.add_argument("--governance-config", default="config/governance.yaml")
+    srv_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    srv_p.add_argument("--postgres-dsn", default=None)
+    srv_p.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -500,6 +703,14 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_worker_once(args))
     if args.command == "post-merge":
         return _cmd_post_merge(args)
+    if args.command == "telemetry":
+        return _cmd_telemetry(args)
+    if args.command == "benchmark":
+        return _cmd_benchmark(args)
+    if args.command == "mcp-stdio":
+        return asyncio.run(_cmd_mcp_stdio(args))
+    if args.command == "serve":
+        return asyncio.run(_cmd_serve(args))
     return 1
 
 

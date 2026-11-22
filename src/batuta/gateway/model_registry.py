@@ -1,7 +1,12 @@
+import contextlib
+import contextvars
 import inspect
 import logging
 import os
-from collections.abc import Awaitable, Callable
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -54,6 +59,57 @@ class ModelEndpointConfig(BaseModel):
     model: str
     base_url: str | None = None
     api_key_env: str | None = None
+    cost_per_1k_input_tokens: float | None = None
+    cost_per_1k_output_tokens: float | None = None
+
+
+_DEFAULT_TIER_RATES_PER_1K: dict[int, tuple[float, float]] = {
+    1: (0.00015, 0.0006),
+    2: (0.0003, 0.0012),
+    3: (0.0025, 0.010),
+    4: (0.003, 0.015),
+}
+
+_TELEMETRY_CONTEXT: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "batuta_telemetry_context", default=None
+)
+
+
+@contextlib.contextmanager
+def active_telemetry_context(
+    *, ticket_id: str, thread_id: str, phase: str
+) -> Iterator[dict[str, str]]:
+    """Binds active ticket/thread/phase metadata for ModelRegistry telemetry & circuit breakers."""
+    ctx = {"ticket_id": ticket_id, "thread_id": thread_id, "phase": phase}
+    token = _TELEMETRY_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _TELEMETRY_CONTEXT.reset(token)
+
+
+def estimate_call_cost_usd(
+    endpoint: ModelEndpointConfig,
+    rank: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> float:
+    """Estimates USD cost for a completion call using configured or tier-default per-1k rates."""
+    if (
+        endpoint.cost_per_1k_input_tokens is not None
+        and endpoint.cost_per_1k_output_tokens is not None
+    ):
+        in_rate = endpoint.cost_per_1k_input_tokens
+        out_rate = endpoint.cost_per_1k_output_tokens
+    elif (
+        endpoint.provider == "openai_compatible"
+        and endpoint.base_url
+        and ("localhost" in endpoint.base_url or "127.0.0.1" in endpoint.base_url)
+    ):
+        in_rate, out_rate = 0.0, 0.0
+    else:
+        in_rate, out_rate = _DEFAULT_TIER_RATES_PER_1K.get(rank, (0.003, 0.015))
+    return (prompt_tokens / 1000.0) * in_rate + (completion_tokens / 1000.0) * out_rate
 
 
 class TierConfig(BaseModel):
@@ -114,6 +170,84 @@ class ModelRegistry:
         raw = yaml.safe_load(Path(config_path).read_text())
         self.config = ModelGatewayConfig(**raw)
         self._tiers_by_rank: dict[int, TierConfig] = {t.rank: t for t in self.config.tiers}
+        self._telemetry_store: Any | None = None
+        self._circuit_breaker: Any | None = None
+
+    def attach_telemetry(
+        self, telemetry_store: Any | None, circuit_breaker: Any | None = None
+    ) -> None:
+        """Attaches optional TelemetryStore and TicketCircuitBreaker hooks to this registry."""
+        self._telemetry_store = telemetry_store
+        self._circuit_breaker = circuit_breaker
+
+    def _check_breaker(self) -> None:
+        ctx = _TELEMETRY_CONTEXT.get()
+        if ctx is not None and self._circuit_breaker is not None:
+            self._circuit_breaker.check_before_step(ctx["ticket_id"])
+
+    def _record_completion_telemetry(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        response: dict[str, Any],
+        metadata: ModelBindingMetadata,
+        agent_name: str | None,
+        started_iso: str,
+        duration_ms: float,
+    ) -> None:
+        ctx = _TELEMETRY_CONTEXT.get()
+        if ctx is None or self._telemetry_store is None:
+            return
+        from batuta.telemetry.schemas import SpanRecord
+
+        usage = response.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or 0)
+
+        if total_tokens == 0 and prompt_tokens == 0 and completion_tokens == 0:
+            prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+            choices = response.get("choices") or []
+            comp_chars = (
+                len(str((choices[0].get("message") or {}).get("content", ""))) if choices else 0
+            )
+            prompt_tokens = max(1, prompt_chars // 4)
+            completion_tokens = max(1, comp_chars // 4)
+            total_tokens = prompt_tokens + completion_tokens
+        elif total_tokens == 0:
+            total_tokens = prompt_tokens + completion_tokens
+        elif prompt_tokens == 0 and completion_tokens == 0:
+            prompt_tokens = total_tokens
+
+        candidates = self.get_candidates(metadata.resolved_rank)
+        ep = candidates[min(metadata.fallback_index, len(candidates) - 1)]
+        cost_usd = estimate_call_cost_usd(
+            ep, metadata.resolved_rank, prompt_tokens, completion_tokens
+        )
+        span = SpanRecord(
+            trace_id=uuid.uuid4().hex,
+            span_id=uuid.uuid4().hex[:16],
+            ticket_id=ctx["ticket_id"],
+            thread_id=ctx["thread_id"],
+            agent_role=agent_name or "gateway_caller",
+            phase=ctx["phase"],
+            requested_rank=metadata.requested_rank,
+            resolved_rank=metadata.resolved_rank,
+            provider=metadata.resolved_provider,
+            model=metadata.resolved_model,
+            fallback_index=metadata.fallback_index,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            estimated_cost_usd=cost_usd,
+            duration_ms=round(duration_ms, 2),
+            status="OK",
+            started_at=started_iso,
+            ended_at=datetime.now(UTC).isoformat(),
+        )
+        self._telemetry_store.record_span(span)
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.check_before_step(ctx["ticket_id"])
 
     @property
     def max_rank(self) -> int:
@@ -259,6 +393,9 @@ class ModelRegistry:
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ModelBindingMetadata]:
+        self._check_breaker()
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
@@ -273,11 +410,20 @@ class ModelRegistry:
             raw = litellm.completion(**kwargs)
             return _normalize_litellm_response(raw)
 
-        return self.invoke_with_failover(
+        resp, meta = self.invoke_with_failover(
             requested_rank=effective_rank,
             caller=_call,
             escalated_from_rank=escalated_from_rank,
         )
+        self._record_completion_telemetry(
+            messages=messages,
+            response=resp,
+            metadata=meta,
+            agent_name=agent_name,
+            started_iso=started_iso,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+        )
+        return resp, meta
 
     async def achat_completion(
         self,
@@ -288,6 +434,9 @@ class ModelRegistry:
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ModelBindingMetadata]:
+        self._check_breaker()
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
@@ -302,8 +451,17 @@ class ModelRegistry:
             raw = await litellm.acompletion(**kwargs)
             return _normalize_litellm_response(raw)
 
-        return await self.invoke_with_failover_async(
+        resp, meta = await self.invoke_with_failover_async(
             requested_rank=effective_rank,
             caller=_call,
             escalated_from_rank=escalated_from_rank,
         )
+        self._record_completion_telemetry(
+            messages=messages,
+            response=resp,
+            metadata=meta,
+            agent_name=agent_name,
+            started_iso=started_iso,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+        )
+        return resp, meta

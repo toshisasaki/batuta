@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batuta"
-version = "0.4.0"
+version = "1.0.0"
 description = "Autonomous Multi-Agent Software Engineering Platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,9 +31,19 @@ dev = [
 ag2 = [
     "ag2>=0.3.0",
 ]
+mcp = [
+    "mcp>=1.2.0",
+]
+otel = [
+    "opentelemetry-api>=1.24.0",
+    "opentelemetry-sdk>=1.24.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"batuta.dashboard" = ["static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
