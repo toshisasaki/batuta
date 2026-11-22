@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,7 @@ from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
 from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.governance.auth import ReviewerTokenManager
 from batuta.governance.circuit_breaker import TicketCircuitBreaker
 from batuta.governance.config import load_governance_config
 from batuta.governance.notifications import InterruptNotifier
@@ -656,12 +658,14 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
                 )
                 worker_task: asyncio.Task[list[dict[str, Any]]] | None = None
+                gov_cfg = load_governance_config(args.governance_config)
                 async with BatutaControlHttpServer(
                     service,
                     host=args.host,
                     port=args.port,
                     auth_token=args.auth_token,
                     github_sync=gh_sync,
+                    require_signed_reviewer_tokens=gov_cfg.control_server.require_signed_reviewer_tokens,
                 ) as server:
                     if args.with_worker:
                         worker_task = asyncio.create_task(
@@ -861,6 +865,37 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
         shutil.rmtree(socket_dir, ignore_errors=True)
 
 
+def _cmd_token(args: argparse.Namespace) -> int:
+    if args.token_command == "issue":
+        secret = args.auth_token or os.environ.get("BATUTA_CONTROL_TOKEN") or ""
+        if not secret:
+            print(
+                "Error: --auth-token or BATUTA_CONTROL_TOKEN is required to issue signed tokens.",
+                file=sys.stderr,
+            )
+            return 1
+        mgr = ReviewerTokenManager(secret)
+        ttl_seconds = int(args.ttl_hours * 3600)
+        tok = mgr.issue_token(args.reviewer, role=args.role, ttl_seconds=ttl_seconds)
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        "event": "reviewer_token_issued",
+                        "reviewer_identity": args.reviewer,
+                        "role": args.role,
+                        "ttl_seconds": ttl_seconds,
+                        "token": tok,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(tok)
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1041,6 +1076,15 @@ def build_parser() -> argparse.ArgumentParser:
     fix_p.add_argument("--dry-run", action="store_true")
     fix_p.add_argument("--format", choices=["text", "json"], default="text")
 
+    tok_p = sub.add_parser("token", help="Manage signed reviewer bearer tokens")
+    tok_sub = tok_p.add_subparsers(dest="token_command", required=True)
+    tok_issue = tok_sub.add_parser("issue", help="Issue an HMAC-SHA256 signed reviewer token")
+    tok_issue.add_argument("--reviewer", required=True)
+    tok_issue.add_argument("--role", choices=["admin", "reviewer", "operator"], default="reviewer")
+    tok_issue.add_argument("--ttl-hours", type=float, default=24.0)
+    tok_issue.add_argument("--auth-token", default=None)
+    tok_issue.add_argument("--format", choices=["text", "json"], default="text")
+
     return parser
 
 
@@ -1077,6 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(args)
     if args.command == "fix":
         return asyncio.run(_cmd_fix(args))
+    if args.command == "token":
+        return _cmd_token(args)
     return 1
 
 

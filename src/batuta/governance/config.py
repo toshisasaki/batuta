@@ -50,12 +50,14 @@ class NotificationsConfig(BaseModel):
     webhook_urls: list[str] = Field(default_factory=list)
     ntfy_topic_url: str | None = None
     timeout_seconds: int = 5
+    webhook_secret_env: str | None = "BATUTA_WEBHOOK_SECRET"
 
 
 class ControlServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
     auth_token_env: str = "BATUTA_CONTROL_TOKEN"
+    require_signed_reviewer_tokens: bool = False
 
 
 class GovernanceConfig(BaseModel):

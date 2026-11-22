@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import os
 from collections import deque
 from datetime import UTC, datetime
 from typing import Any
@@ -33,7 +34,12 @@ class InterruptNotifier:
     ) -> None:
         self.config = config or NotificationsConfig()
         self.dashboard_base_url = dashboard_base_url.rstrip("/")
-        self.webhook_secret = webhook_secret
+        if webhook_secret is not None:
+            self.webhook_secret: str | None = webhook_secret
+        elif self.config.webhook_secret_env:
+            self.webhook_secret = os.environ.get(self.config.webhook_secret_env) or None
+        else:
+            self.webhook_secret = None
         self._recent: deque[InterruptAlertRecord] = deque(maxlen=100)
 
     def _sign_body(self, raw_body: bytes) -> str | None:

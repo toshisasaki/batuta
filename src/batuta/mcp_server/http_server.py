@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, unquote
 
 from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
 from batuta.dashboard import load_static_asset
+from batuta.governance.auth import ReviewerClaims, ReviewerTokenManager
 from batuta.mcp_server.protocol import McpJsonRpcHandler
 from batuta.mcp_server.service import BatutaControlService
 
@@ -23,6 +24,7 @@ class BatutaControlHttpServer:
         auth_token: str | None = None,
         github_sync: GitHubIssueSync | None = None,
         github_webhook_secret: str | None = None,
+        require_signed_reviewer_tokens: bool = False,
     ) -> None:
         self.service = service
         self.rpc_handler = McpJsonRpcHandler(service)
@@ -33,6 +35,7 @@ class BatutaControlHttpServer:
         self.github_webhook_secret = github_webhook_secret or os.environ.get(
             "BATUTA_GITHUB_WEBHOOK_SECRET", ""
         )
+        self.require_signed_reviewer_tokens = require_signed_reviewer_tokens
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
 
@@ -58,14 +61,28 @@ class BatutaControlHttpServer:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.stop()
 
-    def _is_authorized(self, headers: dict[str, str]) -> bool:
+    def _authenticate_request(self, headers: dict[str, str]) -> tuple[bool, ReviewerClaims | None]:
         if not self.auth_token:
-            return False
+            return False, None
         auth = headers.get("authorization", "")
         if not auth.lower().startswith("bearer "):
-            return False
+            return False, None
         supplied = auth[7:].strip()
-        return hmac.compare_digest(supplied, self.auth_token)
+        if supplied.startswith(ReviewerTokenManager.PREFIX):
+            try:
+                claims = ReviewerTokenManager(self.auth_token).verify_token(supplied)
+                return True, claims
+            except PermissionError:
+                return False, None
+        if not self.require_signed_reviewer_tokens and hmac.compare_digest(
+            supplied, self.auth_token
+        ):
+            return True, None
+        return False, None
+
+    def _is_authorized(self, headers: dict[str, str]) -> bool:
+        ok, _ = self._authenticate_request(headers)
+        return ok
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -130,12 +147,21 @@ class BatutaControlHttpServer:
                 return
 
             # All MCP, SSE, and /api/v1/* routes require Bearer token
-            if not self._is_authorized(headers):
+            authorized, claims = self._authenticate_request(headers)
+            if not authorized:
                 await self._send_json(writer, 401, {"error": "Unauthorized"})
                 return
 
             if method == "POST" and path == "/mcp":
                 req_json = json.loads(body_bytes.decode("utf-8") or "{}")
+                if claims is not None and req_json.get("method") == "tools/call":
+                    params = req_json.get("params") or {}
+                    tool_name = str(params.get("name") or "")
+                    if tool_name in ("submit_human_decision", "review_knowledge_entry"):
+                        args = dict(params.get("arguments") or {})
+                        args["reviewer_identity"] = claims.sub
+                        params["arguments"] = args
+                        req_json["params"] = params
                 resp_json = await self.rpc_handler.ahandle_message(req_json)
                 await self._send_json(writer, 200, resp_json or {"jsonrpc": "2.0", "result": None})
                 return
@@ -226,6 +252,8 @@ class BatutaControlHttpServer:
                 thread_id = unquote(path.removeprefix("/api/v1/approvals/").removesuffix("/decide"))
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
                 body["thread_id"] = thread_id
+                if claims is not None:
+                    body["reviewer_identity"] = claims.sub
                 try:
                     res = await self.service.acall_tool("submit_human_decision", body)
                     await self._send_json(writer, 200, res)
@@ -265,6 +293,8 @@ class BatutaControlHttpServer:
                 entry_id = unquote(path.removeprefix("/api/v1/knowledge/").removesuffix("/review"))
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
                 body["entry_id"] = entry_id
+                if claims is not None:
+                    body["reviewer_identity"] = claims.sub
                 res = self.service.call_tool("review_knowledge_entry", body)
                 await self._send_json(writer, 200, res)
                 return
