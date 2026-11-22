@@ -12,6 +12,8 @@ from typing import Literal
 
 import yaml
 
+from batuta.defaults import resolve_config_path
+
 logger = logging.getLogger(__name__)
 
 DriverKind = Literal["docker", "arapuca_vm", "arapuca_process"]
@@ -51,7 +53,8 @@ class SandboxManager:
     def __init__(
         self, config_path: str | Path = "config/sandbox.yaml", dry_run: bool = False
     ) -> None:
-        self.config = yaml.safe_load(Path(config_path).read_text())
+        resolved = resolve_config_path(config_path, "sandbox.yaml")
+        self.config = yaml.safe_load(resolved.read_text(encoding="utf-8"))
         self.default_driver: DriverKind = self.config.get("default_driver", "docker")
         self.dry_run = dry_run
         self._active_sessions: dict[str, SandboxSession] = {}

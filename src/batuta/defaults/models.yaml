@@ -1,0 +1,65 @@
+escalation_policy:
+  max_rank: 4
+  step_up_on_failure: true
+  request_timeout_seconds: 90
+
+tiers:
+  - rank: 1
+    primary:
+      provider: openai_compatible
+      model: qwen2.5-coder-7b
+      base_url: http://localhost:11434/v1
+    fallbacks:
+      - provider: google
+        model: gemini-2.5-flash-lite
+        api_key_env: GEMINI_API_KEY
+  - rank: 2
+    primary:
+      provider: google
+      model: gemini-2.5-flash
+      api_key_env: GEMINI_API_KEY
+    fallbacks:
+      - provider: openai_compatible
+        model: qwen2.5-coder-32b
+        base_url: http://localhost:11434/v1
+  - rank: 3
+    primary:
+      provider: openai
+      model: gpt-4o
+      api_key_env: OPENAI_API_KEY
+    fallbacks:
+      - provider: anthropic
+        model: claude-3-5-sonnet-20241022
+        api_key_env: ANTHROPIC_API_KEY
+  - rank: 4
+    primary:
+      provider: anthropic
+      model: claude-3-7-sonnet-20250219
+      api_key_env: ANTHROPIC_API_KEY
+    fallbacks:
+      - provider: openai
+        model: o3-mini
+        api_key_env: OPENAI_API_KEY
+
+agent_overrides:
+  security_auditor:
+    min_rank: 3
+    max_rank: 4
+  implementer_coder:
+    min_rank: 2
+    max_rank: 4
+  lead_architect:
+    min_rank: 3
+    max_rank: 4
+  qa_strategist:
+    min_rank: 3
+    max_rank: 4
+  triage_router:
+    min_rank: 1
+    max_rank: 4
+  scanner_analyzer:
+    min_rank: 1
+    max_rank: 4
+  knowledge_curator:
+    min_rank: 1
+    max_rank: 4

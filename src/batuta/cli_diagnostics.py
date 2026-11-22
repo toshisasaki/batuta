@@ -1,0 +1,476 @@
+import json
+import os
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from batuta.backlog.store import BacklogStore
+from batuta.defaults import get_bundled_default_path, resolve_config_path
+from batuta.gateway.model_registry import ModelRegistry
+from batuta.governance.config import load_governance_config
+from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+from batuta.knowledge.store import KnowledgeStore
+from batuta.telemetry.store import TelemetryStore
+
+
+def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
+    """Scaffolds .batuta/knowledge/ and .batuta/config/ inside a target repository."""
+    repo = Path(repo_path).resolve()
+    knowledge_dir = repo / ".batuta" / "knowledge"
+    config_dir = repo / ".batuta" / "config"
+    knowledge_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    created: list[str] = []
+    skipped: list[str] = []
+
+    knowledge_files: dict[str, str] = {
+        "architecture_map.json": json.dumps({"entries": {}}, indent=2) + "\n",
+        "failure_lessons.json": json.dumps({"entries": {}}, indent=2) + "\n",
+        "quarantine.json": json.dumps({"entries": {}}, indent=2) + "\n",
+        "quirks_and_gotchas.md": (
+            "# Repository Quirks & Gotchas\n\n"
+            "Document repository-specific build, test, or architectural invariants here.\n"
+        ),
+    }
+    for fname, content in knowledge_files.items():
+        dest = knowledge_dir / fname
+        if dest.exists() and not force:
+            skipped.append(dest.relative_to(repo).as_posix())
+        else:
+            dest.write_text(content, encoding="utf-8")
+            created.append(dest.relative_to(repo).as_posix())
+
+    for cfg_name in ("models.yaml", "sandbox.yaml", "governance.yaml"):
+        dest = config_dir / cfg_name
+        if dest.exists() and not force:
+            skipped.append(dest.relative_to(repo).as_posix())
+        else:
+            src = get_bundled_default_path(cfg_name)
+            shutil.copyfile(src, dest)
+            created.append(dest.relative_to(repo).as_posix())
+
+    gitignore = repo / ".gitignore"
+    gitignore_entry = ".batuta/*.db*"
+    gitignore_updated = False
+    if gitignore.exists():
+        existing = gitignore.read_text(encoding="utf-8")
+        if gitignore_entry not in existing:
+            sep = "" if existing.endswith("\n") or not existing else "\n"
+            gitignore.write_text(f"{existing}{sep}{gitignore_entry}\n", encoding="utf-8")
+            gitignore_updated = True
+    else:
+        gitignore.write_text(f"{gitignore_entry}\n", encoding="utf-8")
+        gitignore_updated = True
+
+    return {
+        "event": "init_complete",
+        "repo": str(repo),
+        "created": created,
+        "skipped": skipped,
+        "gitignore_updated": gitignore_updated,
+        "next_steps": [
+            "batuta doctor",
+            'batuta fix "Describe your task" --dry-run',
+            "batuta status",
+        ],
+    }
+
+
+def _tcp_probe(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def run_doctor(
+    repo_path: str | Path = ".",
+    *,
+    models_config: str = "config/models.yaml",
+    sandbox_config: str = "config/sandbox.yaml",
+    checkpoints_db: str = ".batuta/checkpoints.db",
+    postgres_dsn: str | None = None,
+) -> dict[str, Any]:
+    """Runs non-destructive pre-flight environment checks."""
+    repo = Path(repo_path).resolve()
+    checks: list[dict[str, str]] = []
+
+    # 1. Git repository check
+    git_proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
+        status_proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        dirty = bool(status_proc.stdout.strip())
+        checks.append(
+            {
+                "name": "git_repository",
+                "status": "WARN" if dirty else "PASS",
+                "detail": "Git worktree detected (uncommitted changes present)"
+                if dirty
+                else "Clean git worktree detected",
+                "fix": "git status" if dirty else "",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "git_repository",
+                "status": "FAIL",
+                "detail": f"{repo} is not a git repository",
+                "fix": f"git -C {repo} init -b main",
+            }
+        )
+
+    # 2. Model Gateway credentials & local endpoint probe
+    resolved_models = resolve_config_path(models_config, "models.yaml")
+    try:
+        registry = ModelRegistry(resolved_models)
+        live_ranks: list[int] = []
+        for tier in registry.config.tiers:
+            candidates = [tier.primary, *tier.fallbacks]
+            tier_ready = False
+            for ep in candidates:
+                if ep.provider == "openai_compatible" and ep.base_url:
+                    parsed = urlparse(ep.base_url)
+                    host = parsed.hostname or "127.0.0.1"
+                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    if _tcp_probe(host, port):
+                        tier_ready = True
+                        break
+                elif ep.api_key_env and os.environ.get(ep.api_key_env):
+                    tier_ready = True
+                    break
+            if tier_ready:
+                live_ranks.append(tier.rank)
+        checks.append(
+            {
+                "name": "model_gateway",
+                "status": "PASS" if live_ranks else "WARN",
+                "detail": f"Config: {resolved_models}; ready ranks: {live_ranks or 'none (dry-run only)'}",
+                "fix": ""
+                if live_ranks
+                else "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY or start Ollama on localhost:11434",
+            }
+        )
+    except Exception as exc:
+        checks.append(
+            {
+                "name": "model_gateway",
+                "status": "FAIL",
+                "detail": f"Failed to load models config ({resolved_models}): {exc}",
+                "fix": "batuta init",
+            }
+        )
+
+    # 3. Sandbox driver readiness
+    resolved_sandbox = resolve_config_path(sandbox_config, "sandbox.yaml")
+    docker_bin = shutil.which("docker")
+    arapuca_bin = shutil.which("arapuca")
+    if docker_bin:
+        info_proc = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if info_proc.returncode == 0:
+            img_proc = subprocess.run(
+                ["docker", "image", "inspect", "batuta-sandbox:latest"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            has_img = img_proc.returncode == 0
+            checks.append(
+                {
+                    "name": "sandbox_runtime",
+                    "status": "PASS" if has_img else "WARN",
+                    "detail": f"Docker daemon reachable ({info_proc.stdout.strip()}); "
+                    f"batuta-sandbox:latest={'present' if has_img else 'missing'}; config={resolved_sandbox}",
+                    "fix": ""
+                    if has_img
+                    else "docker build -f docker/Dockerfile.sandbox -t batuta-sandbox:latest docker/",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "sandbox_runtime",
+                    "status": "WARN",
+                    "detail": "Docker CLI found but daemon is not reachable (dry-run works)",
+                    "fix": "Start Docker/Podman daemon",
+                }
+            )
+    elif arapuca_bin:
+        checks.append(
+            {
+                "name": "sandbox_runtime",
+                "status": "PASS",
+                "detail": f"Arapuca binary found at {arapuca_bin}",
+                "fix": "",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "sandbox_runtime",
+                "status": "WARN",
+                "detail": "Neither docker nor arapuca found in PATH (dry-run mode available)",
+                "fix": "Install Docker/Podman or Arapuca for live sandbox execution",
+            }
+        )
+
+    # 4. VCS readiness
+    gh_bin = shutil.which("gh")
+    if gh_bin:
+        gh_auth = subprocess.run(
+            ["gh", "auth", "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        authed = gh_auth.returncode == 0 or bool(os.environ.get("GITHUB_TOKEN"))
+        checks.append(
+            {
+                "name": "vcs_github_cli",
+                "status": "PASS" if authed else "WARN",
+                "detail": "gh CLI authenticated"
+                if authed
+                else "gh CLI found but not authenticated",
+                "fix": "" if authed else "gh auth login",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "vcs_github_cli",
+                "status": "WARN",
+                "detail": "gh CLI not found in PATH (dry-run PR publishing still works)",
+                "fix": "Install GitHub CLI (gh) and run `gh auth login`",
+            }
+        )
+
+    # 5. Storage & checkpointer write check
+    dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    if dsn:
+        checks.append(
+            {
+                "name": "checkpointer_storage",
+                "status": "PASS",
+                "detail": "PostgreSQL checkpointer configured via DSN",
+                "fix": "",
+            }
+        )
+    else:
+        try:
+            cp_path = Path(checkpoints_db)
+            if not cp_path.is_absolute():
+                cp_path = repo / cp_path
+            SqliteCheckpointSaver(cp_path)
+            checks.append(
+                {
+                    "name": "checkpointer_storage",
+                    "status": "PASS",
+                    "detail": f"Local SQLite checkpointer writable at {cp_path}",
+                    "fix": "",
+                }
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "name": "checkpointer_storage",
+                    "status": "FAIL",
+                    "detail": f"Cannot initialize SQLite checkpointer: {exc}",
+                    "fix": "Check directory permissions for .batuta/",
+                }
+            )
+
+    overall = "PASS"
+    if any(c["status"] == "FAIL" for c in checks):
+        overall = "FAIL"
+    elif any(c["status"] == "WARN" for c in checks):
+        overall = "WARN"
+
+    return {
+        "event": "doctor_report",
+        "repo": str(repo),
+        "overall_status": overall,
+        "checks": checks,
+    }
+
+
+def format_doctor_text(report: dict[str, Any]) -> str:
+    lines = [f"Batuta Doctor ({report['repo']}) — Overall: {report['overall_status']}"]
+    for chk in report["checks"]:
+        lines.append(f"  [{chk['status']}] {chk['name']}: {chk['detail']}")
+        if chk.get("fix"):
+            lines.append(f"         Fix: {chk['fix']}")
+    return "\n".join(lines)
+
+
+def run_status(
+    repo_path: str | Path = ".",
+    *,
+    backlog_db: str = ".batuta/backlog.db",
+    telemetry_db: str = ".batuta/telemetry.db",
+    checkpoints_db: str = ".batuta/checkpoints.db",
+    knowledge_dir: str = ".batuta/knowledge",
+    governance_config: str = "config/governance.yaml",
+) -> dict[str, Any]:
+    """Builds a unified operator status snapshot across checkpoints, backlog, telemetry & memory."""
+    repo = Path(repo_path).resolve()
+
+    def _rel(p: str) -> Path:
+        path = Path(p)
+        return path if path.is_absolute() else repo / path
+
+    gov_cfg = load_governance_config(governance_config)
+
+    # Backlog
+    b_path = _rel(backlog_db)
+    tickets = BacklogStore(b_path).list_tickets(limit=50) if b_path.exists() else []
+    track_a = [t for t in tickets if t.track == "TRACK_A_FEATURE"]
+    track_b = [t for t in tickets if t.track == "TRACK_B_BUG"]
+    queued = [t for t in tickets if t.status in ("QUEUED", "PAUSED_PREEMPTED", "IN_PROGRESS")]
+
+    # Pending HITL threads from SQLite checkpoints
+    cp_path = _rel(checkpoints_db)
+    pending_interrupts: list[dict[str, Any]] = []
+    if cp_path.exists():
+        saver = SqliteCheckpointSaver(cp_path)
+        for tid in saver.list_thread_ids():
+            tup = saver.get_tuple({"configurable": {"thread_id": tid}})
+            if tup is None:
+                continue
+            writes = tup.pending_writes or []
+            for _, channel, val in writes:
+                if channel == "__interrupt__" and val:
+                    intr_list = val if isinstance(val, (list, tuple)) else [val]
+                    for intr in intr_list:
+                        payload = getattr(intr, "value", intr)
+                        if isinstance(payload, dict) and "trigger_reason" in payload:
+                            pending_interrupts.append(
+                                {
+                                    "thread_id": tid,
+                                    "ticket_id": payload.get("ticket_id", ""),
+                                    "risk_level": payload.get("risk_level", "HIGH"),
+                                    "trigger_reason": payload.get("trigger_reason", ""),
+                                    "resume_command": (
+                                        f"batuta resume --thread-id {tid} "
+                                        f"--decision APPROVE --reviewer <you>"
+                                    ),
+                                }
+                            )
+
+    # Telemetry
+    t_path = _rel(telemetry_db)
+    metrics = (
+        TelemetryStore(t_path).get_dashboard_metrics().model_dump()
+        if t_path.exists()
+        else {
+            "total_tickets_tracked": 0,
+            "total_tokens": 0,
+            "total_cost_usd": 0.0,
+            "daily_cost_usd": 0.0,
+            "estimated_tokens_saved_by_hydration": 0,
+        }
+    )
+
+    # Knowledge store
+    k_path = _rel(knowledge_dir)
+    if k_path.exists():
+        kstore = KnowledgeStore(k_path)
+        k_counts = {
+            "active": sum(1 for e in kstore.entries.values() if e.state == "ACTIVE"),
+            "suspect": sum(1 for e in kstore.entries.values() if e.state == "SUSPECT"),
+            "quarantined": len(kstore.quarantined),
+        }
+    else:
+        k_counts = {"active": 0, "suspect": 0, "quarantined": 0}
+
+    return {
+        "event": "status_report",
+        "repo": str(repo),
+        "pending_interrupts": pending_interrupts,
+        "backlog": {
+            "track_a_count": len(track_a),
+            "track_b_count": len(track_b),
+            "top_items": [
+                {
+                    "ticket_id": t.ticket_id,
+                    "track": t.track,
+                    "priority_score": t.priority_score,
+                    "status": t.status,
+                    "title": t.title,
+                }
+                for t in queued[:5]
+            ],
+        },
+        "telemetry": {
+            "total_tickets_tracked": metrics.get("total_tickets_tracked", 0),
+            "total_tokens": metrics.get("total_tokens", 0),
+            "daily_cost_usd": metrics.get("daily_cost_usd", 0.0),
+            "max_daily_cost_usd": gov_cfg.circuit_breakers.max_daily_cost_usd,
+            "estimated_tokens_saved_by_hydration": metrics.get(
+                "estimated_tokens_saved_by_hydration", 0
+            ),
+        },
+        "knowledge": k_counts,
+    }
+
+
+def format_status_text(report: dict[str, Any]) -> str:
+    lines = [f"Batuta Status ({report['repo']})"]
+    interrupts = report["pending_interrupts"]
+    lines.append(f"\nPending HITL Interrupts ({len(interrupts)}):")
+    if not interrupts:
+        lines.append("  None")
+    else:
+        for item in interrupts:
+            lines.append(
+                f"  - [{item['risk_level']}] {item['thread_id']}: {item['trigger_reason']}"
+            )
+            lines.append(f"    Resume: {item['resume_command']}")
+
+    bl = report["backlog"]
+    lines.append(
+        f"\nBacklog Queue (Track A: {bl['track_a_count']}, Track B: {bl['track_b_count']}):"
+    )
+    if not bl["top_items"]:
+        lines.append("  Queue empty")
+    else:
+        for t in bl["top_items"]:
+            lines.append(
+                f"  - [{t['track']}] P{t['priority_score']} ({t['status']}) {t['ticket_id']}: {t['title']}"
+            )
+
+    tel = report["telemetry"]
+    lines.append(
+        f"\nTelemetry & Budget: {tel['total_tokens']} tokens | "
+        f"${tel['daily_cost_usd']:.4f} / ${tel['max_daily_cost_usd']:.2f} daily | "
+        f"{tel['estimated_tokens_saved_by_hydration']} tokens saved by hydration"
+    )
+    kn = report["knowledge"]
+    lines.append(
+        f"Knowledge Store: ACTIVE={kn['active']} | SUSPECT={kn['suspect']} | QUARANTINED={kn['quarantined']}"
+    )
+    return "\n".join(lines)

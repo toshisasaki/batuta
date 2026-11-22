@@ -1,0 +1,78 @@
+rules:
+  - id: batuta-subprocess-shell-true
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+    message: Avoid shell=True in subprocess calls to prevent command injection.
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-eval-injection
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: exec($X)
+    message: Avoid dynamic eval/exec on untrusted input.
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-yaml-load
+    pattern: yaml.load($X)
+    message: Use yaml.safe_load() instead of yaml.load().
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-pickle-loads
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+    message: Avoid unsafe pickle deserialization.
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-sql-string-format
+    pattern-either:
+      - pattern: $CURSOR.execute(f"...")
+      - pattern: $CURSOR.execute("..." % $ARG)
+      - pattern: $CURSOR.execute("...".format(...))
+    message: Use parameterized SQL queries instead of string formatting.
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-hardcoded-temp-file
+    pattern-either:
+      - pattern: tempfile.mktemp(...)
+      - pattern: os.tempnam(...)
+      - pattern: os.tmpnam(...)
+    message: Use tempfile.mkstemp() or NamedTemporaryFile instead of insecure temp file APIs.
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-tls-verify-disabled
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+    message: TLS certificate verification must not be disabled (CWE-295).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-weak-crypto-hash
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+    message: Avoid weak cryptographic hashes MD5/SHA-1; use SHA-256 or stronger (CWE-327).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-tar-extractall
+    patterns:
+      - pattern: $TAR.extractall(...)
+      - pattern-not: $TAR.extractall(..., filter=..., ...)
+    message: Pass a safe filter argument to tarfile.extractall() to prevent tar-slip (CWE-22).
+    languages: [python]
+    severity: ERROR
+
+  - id: batuta-unsafe-xml-etree
+    pattern-either:
+      - pattern: xml.etree.ElementTree.parse(...)
+      - pattern: xml.etree.ElementTree.fromstring(...)
+    message: Use defusedxml instead of xml.etree.ElementTree to prevent XXE (CWE-611).
+    languages: [python]
+    severity: ERROR

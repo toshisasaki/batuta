@@ -16,6 +16,8 @@ import litellm
 import yaml
 from pydantic import BaseModel, Field
 
+from batuta.defaults import resolve_config_path
+
 logger = logging.getLogger(__name__)
 
 ProviderType = Literal["google", "openai", "anthropic", "openai_compatible"]
@@ -167,7 +169,8 @@ class ModelRegistry:
     """Provider-agnostic N-tier model router with horizontal failover and vertical step-up."""
 
     def __init__(self, config_path: str | Path = "config/models.yaml") -> None:
-        raw = yaml.safe_load(Path(config_path).read_text())
+        resolved = resolve_config_path(config_path, "models.yaml")
+        raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
         self.config = ModelGatewayConfig(**raw)
         self._tiers_by_rank: dict[int, TierConfig] = {t.rank: t for t in self.config.tiers}
         self._telemetry_store: Any | None = None

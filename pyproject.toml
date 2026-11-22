@@ -44,6 +44,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "batuta.dashboard" = ["static/*"]
+"batuta.defaults" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

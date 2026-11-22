@@ -40,6 +40,7 @@ from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.telemetry.schemas import SpanRecord
 from batuta.telemetry.store import TelemetryStore
+from batuta.triage.file_finder import discover_relevant_files
 from batuta.vcs.pr_publisher import DraftPRPublisher
 from batuta.verification.diff_validator import DiffSpecValidator
 from batuta.verification.gate_runner import VerificationGateRunner
@@ -1953,6 +1954,10 @@ def build_phase4_graph(
 
     def ingest_task(state: BatutaWorkflowState) -> dict[str, Any]:
         task_obj = Phase1TaskInput(**state["task"])
+        if not task_obj.target_files and Path(task_obj.repo_url).exists():
+            task_obj.target_files = discover_relevant_files(
+                task_obj.repo_url, f"{task_obj.title}\n{task_obj.description}"
+            )
         if circuit_breaker is not None:
             circuit_breaker.start_ticket_timer(task_obj.ticket_id)
         pre_triggers = governance_policy.evaluate_pre_flight_targets(task_obj.target_files)

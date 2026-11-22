@@ -3,6 +3,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
+from batuta.defaults import resolve_config_path
+
 
 class CircuitBreakerConfig(BaseModel):
     max_tokens_per_ticket: int = Field(default=120000, ge=1)
@@ -64,7 +66,7 @@ class GovernanceConfig(BaseModel):
 
 
 def load_governance_config(config_path: str | Path = "config/governance.yaml") -> GovernanceConfig:
-    path = Path(config_path)
+    path = resolve_config_path(config_path, "governance.yaml")
     if not path.exists():
         return GovernanceConfig()
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}

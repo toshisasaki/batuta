@@ -14,6 +14,13 @@ from batuta.backlog.github_sync import GitHubIssueSync
 from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator, run_worker_loop
 from batuta.backlog.store import BacklogStore
 from batuta.benchmark.runner import BenchmarkSuiteRunner
+from batuta.cli_diagnostics import (
+    format_doctor_text,
+    format_status_text,
+    run_doctor,
+    run_init,
+    run_status,
+)
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
@@ -40,6 +47,7 @@ from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
 from batuta.telemetry.store import TelemetryStore
+from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
 from batuta.vcs.pr_publisher import DraftPRPublisher
@@ -686,6 +694,173 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    report = run_init(args.repo, force=args.force)
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Initialized Batuta in {report['repo']}")
+        if report["created"]:
+            print(f"  Created: {', '.join(report['created'])}")
+        if report["skipped"]:
+            print(f"  Skipped (existing): {', '.join(report['skipped'])}")
+        print("Next steps:")
+        for step in report["next_steps"]:
+            print(f"  $ {step}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(
+        args.repo,
+        models_config=args.models_config,
+        sandbox_config=args.sandbox_config,
+        checkpoints_db=args.checkpoints_db,
+        postgres_dsn=args.postgres_dsn,
+    )
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_doctor_text(report))
+    return 1 if report["overall_status"] == "FAIL" else 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    report = run_status(
+        args.repo,
+        backlog_db=args.backlog_db,
+        telemetry_db=args.telemetry_db,
+        checkpoints_db=args.checkpoints_db,
+        knowledge_dir=args.knowledge_dir,
+        governance_config=args.governance_config,
+    )
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_status_text(report))
+    return 0
+
+
+async def _cmd_fix(args: argparse.Namespace) -> int:
+    prompt_text = args.prompt.strip()
+    ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
+    title = (args.title or prompt_text[:72]).strip()
+    repo_path = str(Path(args.repo).resolve())
+    target_files = (
+        list(args.files)
+        if args.files
+        else discover_relevant_files(repo_path, f"{title}\n{prompt_text}")
+    )
+    task = Phase1TaskInput(
+        ticket_id=ticket_id,
+        repo_url=repo_path,
+        base_branch=args.base_branch,
+        title=title,
+        description=prompt_text,
+        target_files=target_files,
+    )
+    thread_id = f"batuta-{task.ticket_id}"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    proxy_base = (
+        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
+    )
+    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+    registry = ModelRegistry(args.models_config)
+
+    try:
+        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+            deps = _build_deps(
+                registry=registry,
+                sandbox_config=args.sandbox_config,
+                knowledge_dir=args.knowledge_dir,
+                driver=args.driver,
+                dry_run=args.dry_run,
+                proxy=proxy,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=(args.phase == 4),
+            )
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
+                graph = _select_graph(args.phase, deps, checkpointer)
+                initial_state: BatutaPhase1State = {
+                    "task": task.model_dump(),
+                    "thread_id": thread_id,
+                    "sandbox_id": None,
+                    "branch_name": f"batuta/{task.ticket_id}",
+                    "current_rank": task.initial_rank,
+                    "attempt_number": 1,
+                    "hydrated_context": None,
+                    "patch_result": None,
+                    "verification_report": None,
+                    "failure_diagnostics": [],
+                    "session_annotations": [],
+                    "retrospective_report": None,
+                    "status": "INGESTED",
+                    "pr_url": None,
+                }
+                async for event in graph.astream(initial_state, config=config):
+                    if args.format == "json":
+                        for node_name, node_out in event.items():
+                            status = node_out.get("status") if isinstance(node_out, dict) else None
+                            print(
+                                json.dumps(
+                                    {"event": "node_complete", "node": node_name, "status": status}
+                                ),
+                                flush=True,
+                            )
+
+                snapshot = await graph.aget_state(config)
+                if snapshot.next:
+                    interrupts = []
+                    for task_info in getattr(snapshot, "tasks", []) or []:
+                        for intr in getattr(task_info, "interrupts", []) or []:
+                            interrupts.append(getattr(intr, "value", intr))
+                    if args.format == "json":
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "hitl_interrupt",
+                                    "thread_id": thread_id,
+                                    "interrupts": interrupts,
+                                },
+                                indent=2,
+                            )
+                        )
+                    else:
+                        print(f"HITL Interrupt paused on {thread_id}")
+                        print(
+                            f"Resume: batuta resume --thread-id {thread_id} "
+                            f"--decision APPROVE --reviewer <you>"
+                        )
+                    return 2
+
+                values = snapshot.values
+                summary = {
+                    "event": "workflow_complete",
+                    "thread_id": thread_id,
+                    "ticket_id": task.ticket_id,
+                    "target_files": target_files,
+                    "status": values.get("status"),
+                    "pr_url": values.get("pr_url"),
+                    "attempt_number": values.get("attempt_number"),
+                    "current_rank": values.get("current_rank"),
+                }
+                if args.format == "json":
+                    print(json.dumps(summary, indent=2))
+                else:
+                    print(
+                        f"Batuta fix complete ({task.ticket_id}): status={summary['status']} "
+                        f"targets={target_files} pr={summary['pr_url']}"
+                    )
+                return 0
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -822,6 +997,50 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--poll-interval", type=float, default=2.0)
     srv_p.add_argument("--dry-run", action="store_true")
 
+    init_p = sub.add_parser("init", help="Initialize .batuta/ config and knowledge store in a repo")
+    init_p.add_argument("--repo", default=".")
+    init_p.add_argument("--force", action="store_true")
+    init_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    doc_p = sub.add_parser("doctor", help="Run pre-flight environment diagnostics")
+    doc_p.add_argument("--repo", default=".")
+    doc_p.add_argument("--models-config", default="config/models.yaml")
+    doc_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    doc_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    doc_p.add_argument("--postgres-dsn", default=None)
+    doc_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    st_p = sub.add_parser("status", help="Show pending HITL interrupts, backlog, budget & memory")
+    st_p.add_argument("--repo", default=".")
+    st_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    st_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    st_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    st_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    st_p.add_argument("--governance-config", default="config/governance.yaml")
+    st_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    fix_p = sub.add_parser("fix", help="Run an ad-hoc governed fix without writing a task JSON")
+    fix_p.add_argument("prompt", help="Natural-language description of the fix or change")
+    fix_p.add_argument("--repo", default=".")
+    fix_p.add_argument("--files", nargs="+", default=None)
+    fix_p.add_argument("--title", default=None)
+    fix_p.add_argument("--ticket-id", default=None)
+    fix_p.add_argument("--base-branch", default="main")
+    fix_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
+    fix_p.add_argument("--models-config", default="config/models.yaml")
+    fix_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    fix_p.add_argument("--governance-config", default="config/governance.yaml")
+    fix_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    fix_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    fix_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    fix_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    fix_p.add_argument(
+        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
+    )
+    fix_p.add_argument("--postgres-dsn", default=None)
+    fix_p.add_argument("--dry-run", action="store_true")
+    fix_p.add_argument("--format", choices=["text", "json"], default="text")
+
     return parser
 
 
@@ -850,6 +1069,14 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_mcp_stdio(args))
     if args.command == "serve":
         return asyncio.run(_cmd_serve(args))
+    if args.command == "init":
+        return _cmd_init(args)
+    if args.command == "doctor":
+        return _cmd_doctor(args)
+    if args.command == "status":
+        return _cmd_status(args)
+    if args.command == "fix":
+        return asyncio.run(_cmd_fix(args))
     return 1
 
 
