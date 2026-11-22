@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
 from batuta.knowledge.schemas import (
     AnnotationPhase,
     CandidateInsight,
@@ -25,6 +26,7 @@ class KnowledgeStore:
         self.knowledge_dir = Path(knowledge_dir)
         self.entries: dict[str, KnowledgeEntry] = {}
         self.quarantined: dict[str, KnowledgeEntry] = {}
+        self._embedding_cache: dict[tuple[str, str], list[float]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -196,6 +198,38 @@ class KnowledgeStore:
                 suspect_matches.append(entry)
 
         return {"active": active_matches, "suspect": suspect_matches}
+
+    def retrieve_semantic_entries(
+        self,
+        query_text: str,
+        *,
+        exclude_ids: set[str] | None = None,
+        top_k: int = 3,
+        min_similarity: float = 0.25,
+    ) -> list[KnowledgeEntry]:
+        """Retrieves top-K ACTIVE knowledge entries semantically related to query_text."""
+        if not query_text.strip() or top_k <= 0:
+            return []
+        excluded = exclude_ids or set()
+        embedder = DeterministicHashEmbedder()
+        query_vec = embedder.embed(query_text)
+
+        scored: list[tuple[float, KnowledgeEntry]] = []
+        for entry in self.entries.values():
+            if entry.state != "ACTIVE" or entry.entry_id in excluded:
+                continue
+            cache_key = (entry.entry_id, entry.content)
+            doc_vec = self._embedding_cache.get(cache_key)
+            if doc_vec is None:
+                doc_text = f"{entry.category} {' '.join(entry.target_files)} {entry.content}"
+                doc_vec = embedder.embed(doc_text, file_paths=entry.target_files)
+                self._embedding_cache[cache_key] = doc_vec
+            sim = cosine_similarity(query_vec, doc_vec)
+            if sim >= min_similarity:
+                scored.append((sim, entry))
+
+        scored.sort(key=lambda pair: (-pair[0], pair[1].entry_id))
+        return [entry for _, entry in scored[:top_k]]
 
     def transition_entry(
         self,

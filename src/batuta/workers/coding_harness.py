@@ -103,6 +103,14 @@ class HeadlessCodingHarness:
                 )
                 sections.append(f"## Suspect Knowledge Entries\n{suspect_lines}")
 
+            semantic_lessons = hydrated_context.get("semantic_lessons") or []
+            if semantic_lessons:
+                sem_lines = "\n".join(
+                    f"- [RELATED] [{e.get('entry_id')}] ({e.get('category')}): {e.get('content')}"
+                    for e in semantic_lessons
+                )
+                sections.append(f"## Related Cross-Module Lessons\n{sem_lines}")
+
             if quirks:
                 sections.append(f"## Repository Quirks & Gotchas\n{quirks}")
 

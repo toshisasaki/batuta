@@ -123,6 +123,14 @@ class RepoContextExtractor:
                         f"- [SUSPECT - RE-VERIFY AGAINST CODE] [{entry.get('entry_id')}]: "
                         f"{entry.get('content')}"
                     )
+            semantic_lessons = hydrated_context.get("semantic_lessons") or []
+            if semantic_lessons:
+                mem_lines.append("### Related Cross-Module Lessons")
+                for entry in semantic_lessons:
+                    mem_lines.append(
+                        f"- [RELATED] [{entry.get('entry_id')}] ({entry.get('category')}): "
+                        f"{entry.get('content')}"
+                    )
             if quirks:
                 mem_lines.append(f"### Repository Quirks & Gotchas\n{quirks}")
             sections.append("\n".join(mem_lines))

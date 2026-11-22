@@ -413,10 +413,21 @@ def _build_configured_graph(
                 )
             )
 
+        exact_ids = {e.entry_id for e in hydrated["active"]} | {
+            e.entry_id for e in hydrated["suspect"]
+        }
+        semantic_query = f"{task['title']}\n{task['description']}\n{' '.join(target_files)}"
+        semantic_lessons = deps.knowledge_store.retrieve_semantic_entries(
+            semantic_query,
+            exclude_ids=exact_ids,
+            top_k=3,
+        )
+
         return {
             "hydrated_context": {
                 "active": [e.model_dump() for e in hydrated["active"]],
                 "suspect": [e.model_dump() for e in hydrated["suspect"]],
+                "semantic_lessons": [e.model_dump() for e in semantic_lessons],
                 "quirks_markdown": quirks,
             },
             "session_annotations": annotations,
