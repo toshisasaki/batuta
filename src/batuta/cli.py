@@ -139,7 +139,9 @@ async def _run_task(args: argparse.Namespace) -> int:
                 audit_db=args.audit_db,
                 enable_phase4=(args.phase == 4),
             )
-            async with create_checkpointer(args.postgres_dsn) as checkpointer:
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
                 graph = _select_graph(args.phase, deps, checkpointer)
                 initial_state: BatutaPhase1State = {
                     "task": task.model_dump(),
@@ -242,7 +244,9 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 audit_db=args.audit_db,
                 enable_phase4=(args.phase == 4),
             )
-            async with create_checkpointer(args.postgres_dsn) as checkpointer:
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
                 graph = _select_graph(args.phase, deps, checkpointer)
                 async for event in graph.astream(
                     Command(resume=decision.model_dump()), config=config
@@ -414,7 +418,9 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                 proxy=proxy,
                 preemption=preemption,
             )
-            async with create_checkpointer(args.postgres_dsn) as checkpointer:
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
                 graph = build_phase3_graph(deps, checkpointer=checkpointer)
                 outcome = scheduler.run_next_ticket(graph)
                 if outcome is None:
@@ -501,7 +507,9 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
         audit_db=args.audit_db,
         enable_phase4=True,
     )
-    async with create_checkpointer(args.postgres_dsn) as checkpointer:
+    async with create_checkpointer(
+        args.postgres_dsn, sqlite_path=args.checkpoints_db
+    ) as checkpointer:
         graph = build_phase4_graph(deps, checkpointer=checkpointer)
         assert deps.telemetry_store is not None and deps.audit_log is not None
         service = BatutaControlService(
@@ -539,7 +547,9 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
         audit_db=args.audit_db,
         enable_phase4=True,
     )
-    async with create_checkpointer(args.postgres_dsn) as checkpointer:
+    async with create_checkpointer(
+        args.postgres_dsn, sqlite_path=args.checkpoints_db
+    ) as checkpointer:
         graph = build_phase4_graph(deps, checkpointer=checkpointer)
         assert deps.telemetry_store is not None and deps.audit_log is not None
         service = BatutaControlService(
@@ -593,6 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
     run_p.add_argument("--postgres-dsn", default=None)
+    run_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     run_p.add_argument("--dry-run", action="store_true")
 
     res_p = sub.add_parser("resume", help="Resume an interrupted HITL thread")
@@ -611,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
     res_p.add_argument("--postgres-dsn", default=None)
+    res_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     res_p.add_argument("--dry-run", action="store_true")
 
     scan_p = sub.add_parser("scan", help="Scan repository for autonomous Track B bugs")
@@ -641,6 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
     wrk_p.add_argument("--postgres-dsn", default=None)
+    wrk_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     wrk_p.add_argument("--dry-run", action="store_true")
 
     pm_p = sub.add_parser("post-merge", help="Synchronize knowledge store after PR merge")
@@ -669,6 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_p.add_argument("--governance-config", default="config/governance.yaml")
     mcp_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     mcp_p.add_argument("--postgres-dsn", default=None)
+    mcp_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     mcp_p.add_argument("--dry-run", action="store_true")
 
     srv_p = sub.add_parser("serve", help="Run HTTP/SSE MCP Server & Mobile PWA Dashboard")
@@ -683,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--governance-config", default="config/governance.yaml")
     srv_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     srv_p.add_argument("--postgres-dsn", default=None)
+    srv_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     srv_p.add_argument("--dry-run", action="store_true")
 
     return parser

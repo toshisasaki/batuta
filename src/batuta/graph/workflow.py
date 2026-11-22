@@ -146,7 +146,10 @@ def apply_retry_transition(
 
 
 @asynccontextmanager
-async def create_checkpointer(postgres_dsn: str | None = None) -> AsyncIterator[Any]:
+async def create_checkpointer(
+    postgres_dsn: str | None = None,
+    sqlite_path: str | Path | None = ".batuta/checkpoints.db",
+) -> AsyncIterator[Any]:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -154,6 +157,10 @@ async def create_checkpointer(postgres_dsn: str | None = None) -> AsyncIterator[
         async with AsyncPostgresSaver.from_conn_string(dsn) as saver:
             await saver.setup()
             yield saver
+    elif sqlite_path and str(sqlite_path) != ":memory:":
+        from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
+        yield SqliteCheckpointSaver(sqlite_path)
     else:
         from langgraph.checkpoint.memory import MemorySaver
 

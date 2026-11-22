@@ -44,6 +44,12 @@ class BatutaControlService:
         ids = set(self._tracked_threads)
         for ticket in self.backlog_store.list_active_for_dedup():
             ids.add(ticket.thread_id)
+        checkpointer = getattr(self.graph, "checkpointer", None)
+        if checkpointer is not None and hasattr(checkpointer, "list_thread_ids"):
+            try:
+                ids.update(checkpointer.list_thread_ids())
+            except Exception:
+                pass
         return sorted(ids)
 
     def _extract_interrupt_payload(self, thread_id: str) -> InterruptReviewPayload | None:

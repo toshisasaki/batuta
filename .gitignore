@@ -62,6 +62,7 @@ credentials.json
 .batuta/backlog.db*
 .batuta/telemetry.db*
 .batuta/governance_audit.db*
+.batuta/checkpoints.db*
 tmp/
 batuta-workspaces/
 batuta-proxy-*/
