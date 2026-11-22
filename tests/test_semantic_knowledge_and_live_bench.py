@@ -6,8 +6,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.deliberation.repo_context import RepoContextExtractor
 from batuta.gateway.model_registry import ModelRegistry
-from batuta.graph.state import BatutaPhase1State
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.state import BatutaWorkflowState
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.schemas import KnowledgeEntry
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import SandboxManager
@@ -54,8 +54,8 @@ def test_semantic_lesson_retrieval_hydrates_for_brand_new_file(tmp_path: Path) -
         persist_knowledge=False,
         dry_run_vcs=True,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
-    state: BatutaPhase1State = {
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
+    state: BatutaWorkflowState = {
         "task": {
             "ticket_id": "SEM-1",
             "repo_url": str(tmp_path),

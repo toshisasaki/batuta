@@ -171,8 +171,8 @@ class BenchmarkSuiteRunner:
         from batuta.governance.circuit_breaker import TicketCircuitBreaker
         from batuta.governance.config import load_governance_config
         from batuta.governance.policies import GovernancePolicyEngine
-        from batuta.graph.state import BatutaPhase1State
-        from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+        from batuta.graph.state import BatutaWorkflowState
+        from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
         from batuta.knowledge.store import KnowledgeStore
         from batuta.sandbox.manager import SandboxManager
         from batuta.telemetry.store import TelemetryStore
@@ -207,10 +207,10 @@ class BenchmarkSuiteRunner:
                 governance_policy=GovernancePolicyEngine(gov_cfg.hitl_policies),
                 audit_log=GovernanceAuditLog(tmp / "audit.db"),
             )
-            graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+            graph = build_workflow_graph(deps, checkpointer=MemorySaver())
             ticket_id = f"{case.case_id}-{profile.profile_name}"
             thread_id = f"batuta-{ticket_id}"
-            init_state: BatutaPhase1State = {
+            init_state: BatutaWorkflowState = {
                 "task": {
                     "ticket_id": ticket_id,
                     "repo_url": case.repo_url,
@@ -258,7 +258,7 @@ class BenchmarkSuiteRunner:
         ]
         | None = None,
     ) -> RoutingOptimizationReport:
-        """Executes benchmark cases through Phase 4 (or injected executor) to collect empirical metrics."""
+        """Executes benchmark cases through the governed workflow (or injected executor) to collect empirical metrics."""
         cases, profiles = self.load_suite(benchmarks_path)
         results: list[ProfileEvaluationResult] = []
 

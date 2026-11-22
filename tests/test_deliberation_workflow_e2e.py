@@ -15,7 +15,15 @@ from batuta.deliberation.schemas import (
 )
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase2_graph
+from batuta.graph.workflow import WorkflowDependencies, WorkflowOptions, build_workflow_graph
+
+_DELIB_ONLY_OPTS = WorkflowOptions(
+    enable_triage_governance=False,
+    enable_preemption=False,
+    enable_curator_agent=False,
+    enable_telemetry_and_breakers=False,
+    enable_post_patch_policy=False,
+)
 from batuta.knowledge.schemas import CandidateInsight, KnowledgeEntry
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import SandboxManager
@@ -40,7 +48,7 @@ def _initial_state(ticket_id: str, repo_url: str, target_files: list[str]) -> Ba
             "ticket_id": ticket_id,
             "repo_url": repo_url,
             "base_branch": "main",
-            "title": "Phase 2 workflow test",
+            "title": "Deliberation workflow test",
             "description": "Implement feature with full deliberation & peer review.",
             "target_files": target_files,
             "test_commands": ["pytest -q"],
@@ -168,7 +176,7 @@ def _passing_gate_runner(registry: ModelRegistry) -> VerificationGateRunner:
     return runner
 
 
-def test_phase2_happy_path_debate_implement_verify_peer_review_pr_and_retrospective(tmp_path):
+def test_deliberation_happy_path_debate_implement_verify_peer_review_pr_and_retrospective(tmp_path):
     registry = ModelRegistry("config/models.yaml")
     sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
     store = KnowledgeStore(tmp_path / "knowledge")
@@ -235,7 +243,7 @@ def test_phase2_happy_path_debate_implement_verify_peer_review_pr_and_retrospect
         deliberation_orchestrator=orch,
         peer_reviewer=reviewer,
     )
-    graph = build_phase2_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_DELIB_ONLY_OPTS)
     final_state = graph.invoke(
         _initial_state("P2-HAPPY", str(tmp_path), ["src/a.py"]),
         config={"configurable": {"thread_id": "batuta-P2-HAPPY"}},
@@ -251,7 +259,7 @@ def test_phase2_happy_path_debate_implement_verify_peer_review_pr_and_retrospect
     assert store.entries["INV-OLD"].state == "SUSPECT"
 
 
-def test_phase2_debate_deadlock_triggers_hitl_and_revise_resumes_debate(tmp_path):
+def test_deliberation_debate_deadlock_triggers_hitl_and_revise_resumes_debate(tmp_path):
     registry = ModelRegistry("config/models.yaml")
     sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
     store = KnowledgeStore(tmp_path / "knowledge")
@@ -279,7 +287,7 @@ def test_phase2_debate_deadlock_triggers_hitl_and_revise_resumes_debate(tmp_path
         dry_run_vcs=True,
         deliberation_orchestrator=orch,
     )
-    graph = build_phase2_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_DELIB_ONLY_OPTS)
     config = {"configurable": {"thread_id": "batuta-P2-DEAD"}}
 
     interrupted = graph.invoke(
@@ -305,7 +313,7 @@ def test_phase2_debate_deadlock_triggers_hitl_and_revise_resumes_debate(tmp_path
     assert resumed["status"] == "RETROSPECTIVE_COMPLETE"
 
 
-def test_phase2_breaking_change_requires_hitl_approval_before_sandbox(tmp_path):
+def test_deliberation_breaking_change_requires_hitl_approval_before_sandbox(tmp_path):
     registry = ModelRegistry("config/models.yaml")
     sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
     store = KnowledgeStore(tmp_path / "knowledge")
@@ -326,7 +334,7 @@ def test_phase2_breaking_change_requires_hitl_approval_before_sandbox(tmp_path):
         dry_run_vcs=True,
         deliberation_orchestrator=orch,
     )
-    graph = build_phase2_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_DELIB_ONLY_OPTS)
     config = {"configurable": {"thread_id": "batuta-P2-BRK"}}
 
     interrupted = graph.invoke(_initial_state("P2-BRK", str(tmp_path), ["src/a.py"]), config=config)
@@ -348,7 +356,7 @@ def test_phase2_breaking_change_requires_hitl_approval_before_sandbox(tmp_path):
     assert resumed["status"] == "RETROSPECTIVE_COMPLETE"
 
 
-def test_phase2_peer_review_rework_once_then_two_strike_veto_escalates_hitl(tmp_path):
+def test_deliberation_peer_review_rework_once_then_two_strike_veto_escalates_hitl(tmp_path):
     registry = ModelRegistry("config/models.yaml")
 
     # Subtest A: 1st peer review returns CHANGES_REQUIRED -> loops via peer_review_rework -> 2nd approves
@@ -400,7 +408,7 @@ def test_phase2_peer_review_rework_once_then_two_strike_veto_escalates_hitl(tmp_
         dry_run_vcs=True,
         peer_reviewer=reviewer_a,
     )
-    graph_a = build_phase2_graph(deps_a, checkpointer=MemorySaver())
+    graph_a = build_workflow_graph(deps_a, checkpointer=MemorySaver(), options=_DELIB_ONLY_OPTS)
     res_a = graph_a.invoke(
         _initial_state("P2-REWORK", str(tmp_path), ["src/a.py"]),
         config={"configurable": {"thread_id": "batuta-P2-REWORK"}},
@@ -430,7 +438,7 @@ def test_phase2_peer_review_rework_once_then_two_strike_veto_escalates_hitl(tmp_
         dry_run_vcs=True,
         peer_reviewer=reviewer_b,
     )
-    graph_b = build_phase2_graph(deps_b, checkpointer=MemorySaver())
+    graph_b = build_workflow_graph(deps_b, checkpointer=MemorySaver(), options=_DELIB_ONLY_OPTS)
     interrupted_b = graph_b.invoke(
         _initial_state("P2-VETO2", str(tmp_path), ["src/a.py"]),
         config={"configurable": {"thread_id": "batuta-P2-VETO2"}},

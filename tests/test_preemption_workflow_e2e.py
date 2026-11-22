@@ -6,7 +6,12 @@ from batuta.backlog.store import BacklogStore
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase3_graph
+from batuta.graph.workflow import WorkflowDependencies, WorkflowOptions, build_workflow_graph
+
+_PREEMPT_OPTS = WorkflowOptions(
+    enable_telemetry_and_breakers=False,
+    enable_post_patch_policy=False,
+)
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import SandboxManager
 from batuta.triage.router import TriageRouterAgent
@@ -116,7 +121,7 @@ def test_track_a_feature_preempts_in_progress_track_b_without_losing_deliberatio
         deliberation_orchestrator=orch,
         preemption_coordinator=preemption,
     )
-    graph = build_phase3_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_PREEMPT_OPTS)
 
     # Cycle 1: Track B starts, completes deliberation, then pauses cleanly before provision_sandbox
     out_1 = scheduler.run_next_ticket(graph)
@@ -157,7 +162,7 @@ def test_triage_sensitive_module_governance_interrupt(tmp_path):
         persist_knowledge=False,
         dry_run_vcs=True,
     )
-    graph = build_phase3_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_PREEMPT_OPTS)
     config = {"configurable": {"thread_id": "batuta-GOV-AUTH"}}
 
     init_state: BatutaWorkflowState = {

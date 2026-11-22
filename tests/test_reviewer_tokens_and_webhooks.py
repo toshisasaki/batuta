@@ -13,7 +13,7 @@ from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.auth import ReviewerTokenManager
 from batuta.governance.config import NotificationsConfig
 from batuta.governance.notifications import InterruptNotifier
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.schemas import KnowledgeEntry
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.http_server import BatutaControlHttpServer
@@ -86,7 +86,7 @@ async def test_http_server_binds_signed_reviewer_identity_and_blocks_spoofing(
         telemetry_store=tel,
         audit_log=audit,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     svc = BatutaControlService(
         graph=graph,
         backlog_store=backlog,

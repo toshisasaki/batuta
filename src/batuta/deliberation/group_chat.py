@@ -87,7 +87,7 @@ class BatutaGroupChatOrchestrator:
                 TestCaseSpec(
                     test_name="test_dry_run_smoke",
                     test_type="UNIT",
-                    target_file="tests/test_phase1_pipeline.py",
+                    target_file="tests/test_core_pipeline.py",
                     given_preconditions="Clean sandbox workspace",
                     when_action="Execute verification suite",
                     then_expected_outcome="All 6 deterministic verification gates pass",

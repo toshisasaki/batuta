@@ -8,7 +8,7 @@ from batuta.governance.circuit_breaker import CircuitBreakerTrippedError, Ticket
 from batuta.governance.config import CircuitBreakerConfig
 from batuta.governance.notifications import InterruptNotifier
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import SandboxManager
 from batuta.telemetry.exporters import JsonlFileExporter
@@ -112,7 +112,7 @@ def test_token_and_wall_time_circuit_breakers_halt_runaway_workflow(tmp_path):
         circuit_breaker=breaker,
         notifier=notifier,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     init_state: BatutaWorkflowState = {
         "task": {
             "ticket_id": "T-RUNAWAY",

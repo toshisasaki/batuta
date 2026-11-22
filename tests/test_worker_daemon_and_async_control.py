@@ -12,7 +12,7 @@ from batuta.governance.circuit_breaker import TicketCircuitBreaker
 from batuta.governance.config import CircuitBreakerConfig, HitlPoliciesConfig
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import SandboxManager
@@ -50,7 +50,7 @@ def _build_env(tmp_path: Path):
         governance_policy=GovernancePolicyEngine(HitlPoliciesConfig()),
         audit_log=audit,
     )
-    graph = build_phase4_graph(deps, checkpointer=SqliteCheckpointSaver(tmp_path / "cp.db"))
+    graph = build_workflow_graph(deps, checkpointer=SqliteCheckpointSaver(tmp_path / "cp.db"))
     service = BatutaControlService(
         graph=graph,
         backlog_store=backlog,
@@ -83,7 +83,7 @@ def test_inject_priority_feature_persists_custom_priority_to_sqlite(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_continuous_worker_loop_processes_injected_features_with_phase4_telemetry(
+async def test_continuous_worker_loop_processes_injected_features_with_telemetry(
     tmp_path: Path,
 ) -> None:
     backlog, scheduler, telemetry, graph, _ = _build_env(tmp_path)

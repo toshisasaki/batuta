@@ -20,8 +20,8 @@ from batuta.governance.circuit_breaker import TicketCircuitBreaker
 from batuta.governance.config import CircuitBreakerConfig, HitlPoliciesConfig
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
-from batuta.graph.state import BatutaPhase1State, HumanApprovalDecision
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.state import BatutaWorkflowState, HumanApprovalDecision
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import SandboxManager
@@ -136,9 +136,9 @@ def test_sqlite_checkpointer_persists_hitl_interrupt_and_resumes_in_fresh_instan
     # Process A: run until BREAKING_CHANGE HITL interrupt
     saver_a = SqliteCheckpointSaver(cp_db)
     deps_a = _make_deps(tmp_path)
-    graph_a = build_phase4_graph(deps_a, checkpointer=saver_a)
+    graph_a = build_workflow_graph(deps_a, checkpointer=saver_a)
 
-    initial_state: BatutaPhase1State = {
+    initial_state: BatutaWorkflowState = {
         "task": {
             "ticket_id": "SQLITE-1",
             "repo_url": str(tmp_path),
@@ -175,7 +175,7 @@ def test_sqlite_checkpointer_persists_hitl_interrupt_and_resumes_in_fresh_instan
     assert thread_id in saver_b.list_thread_ids()
 
     deps_b = _make_deps(tmp_path)
-    graph_b = build_phase4_graph(deps_b, checkpointer=saver_b)
+    graph_b = build_workflow_graph(deps_b, checkpointer=saver_b)
 
     # Control service discovers the paused CLI thread even though it is not in BacklogStore
     backlog = BacklogStore(tmp_path / "backlog.db")

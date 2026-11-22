@@ -9,7 +9,7 @@ from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.notifications import InterruptNotifier
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.schemas import KnowledgeEntry
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.http_server import BatutaControlHttpServer
@@ -83,7 +83,7 @@ async def test_http_server_serves_pwa_shell_and_enforces_bearer_auth_on_control_
         telemetry_store=tel,
         audit_log=audit,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     svc = BatutaControlService(
         graph=graph,
         backlog_store=backlog,
@@ -171,7 +171,7 @@ async def test_mobile_dashboard_remote_hitl_approval_end_to_end(tmp_path):
         audit_log=audit,
         notifier=notifier,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     init_state: BatutaWorkflowState = {
         "task": {
             "ticket_id": "T-MOB-1",

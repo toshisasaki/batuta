@@ -25,19 +25,16 @@ from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
-from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.auth import ReviewerTokenManager
 from batuta.governance.circuit_breaker import TicketCircuitBreaker
 from batuta.governance.config import load_governance_config
 from batuta.governance.notifications import InterruptNotifier
 from batuta.governance.policies import GovernancePolicyEngine
-from batuta.graph.state import BatutaPhase1State, HumanApprovalDecision, Phase1TaskInput
+from batuta.graph.state import BatutaWorkflowState, HumanApprovalDecision, TaskInput
 from batuta.graph.workflow import (
     WorkflowDependencies,
-    build_phase1_graph,
-    build_phase2_graph,
-    build_phase3_graph,
-    build_phase4_graph,
+    WorkflowOptions,
+    build_workflow_graph,
     create_checkpointer,
 )
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
@@ -49,7 +46,6 @@ from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
 from batuta.storage import create_audit_log, create_backlog_store, create_telemetry_store
-from batuta.telemetry.store import TelemetryStore
 from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
@@ -70,29 +66,21 @@ def _build_deps(
     telemetry_db: str | None = None,
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
-    enable_phase4: bool = False,
 ) -> WorkflowDependencies:
     knowledge_store = KnowledgeStore(knowledge_dir)
-    telemetry_store: TelemetryStore | None = None
-    circuit_breaker: TicketCircuitBreaker | None = None
-    governance_policy: GovernancePolicyEngine | None = None
-    audit_log: GovernanceAuditLog | None = None
-    notifier: InterruptNotifier | None = None
-
-    if enable_phase4:
-        gov_cfg = load_governance_config(governance_config_path)
-        telemetry_store = create_telemetry_store(
-            telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
-        )
-        circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
-        governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
-        audit_log = create_audit_log(
-            audit_db or ".batuta/governance_audit.db", postgres_dsn=postgres_dsn
-        )
-        notifier = InterruptNotifier(
-            gov_cfg.notifications,
-            dashboard_base_url=f"http://{gov_cfg.control_server.host}:{gov_cfg.control_server.port}",
-        )
+    gov_cfg = load_governance_config(governance_config_path)
+    telemetry_store = create_telemetry_store(
+        telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
+    )
+    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+    governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    audit_log = create_audit_log(
+        audit_db or ".batuta/governance_audit.db", postgres_dsn=postgres_dsn
+    )
+    notifier = InterruptNotifier(
+        gov_cfg.notifications,
+        dashboard_base_url=f"http://{gov_cfg.control_server.host}:{gov_cfg.control_server.port}",
+    )
 
     return WorkflowDependencies(
         model_registry=registry,
@@ -119,19 +107,15 @@ def _build_deps(
     )
 
 
-def _select_graph(phase: int, deps: WorkflowDependencies, checkpointer: Any) -> Any:
-    if phase == 1:
-        return build_phase1_graph(deps, checkpointer=checkpointer)
-    if phase == 2:
-        return build_phase2_graph(deps, checkpointer=checkpointer)
-    if phase == 3:
-        return build_phase3_graph(deps, checkpointer=checkpointer)
-    return build_phase4_graph(deps, checkpointer=checkpointer)
+def _workflow_options(fast_path: bool = False) -> WorkflowOptions:
+    if fast_path:
+        return WorkflowOptions(enable_deliberation=False, enable_peer_review=False)
+    return WorkflowOptions()
 
 
 async def _run_task(args: argparse.Namespace) -> int:
     raw_task = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
-    task = Phase1TaskInput(**raw_task)
+    task = TaskInput(**raw_task)
     thread_id = f"batuta-{task.ticket_id}"
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -154,13 +138,16 @@ async def _run_task(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = _select_graph(args.phase, deps, checkpointer)
-                initial_state: BatutaPhase1State = {
+                graph = build_workflow_graph(
+                    deps,
+                    checkpointer=checkpointer,
+                    options=_workflow_options(args.fast_path),
+                )
+                initial_state: BatutaWorkflowState = {
                     "task": task.model_dump(),
                     "thread_id": thread_id,
                     "sandbox_id": None,
@@ -215,10 +202,11 @@ async def _run_task(args: argparse.Namespace) -> int:
                     "current_rank": values.get("current_rank"),
                     "retrospective_report": values.get("retrospective_report"),
                 }
-                if args.phase >= 2:
+                if values.get("deliberation_result"):
                     summary["deliberation_turns"] = (values.get("deliberation_result") or {}).get(
                         "turns_used"
                     )
+                if values.get("peer_review_result"):
                     summary["peer_review_approved"] = (values.get("peer_review_result") or {}).get(
                         "approved"
                     )
@@ -260,12 +248,11 @@ async def _resume_task(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = _select_graph(args.phase, deps, checkpointer)
+                graph = build_workflow_graph(deps, checkpointer=checkpointer)
                 async for event in graph.astream(
                     Command(resume=decision.model_dump()), config=config
                 ):
@@ -445,12 +432,11 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=True,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                graph = build_workflow_graph(deps, checkpointer=checkpointer)
                 outcome = await asyncio.to_thread(scheduler.run_next_ticket, graph)
                 if outcome is None:
                     print(json.dumps({"event": "queue_empty"}, indent=2))
@@ -522,12 +508,11 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=True,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                graph = build_workflow_graph(deps, checkpointer=checkpointer)
                 await run_worker_loop(
                     scheduler,
                     graph,
@@ -635,12 +620,11 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=True,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                graph = build_workflow_graph(deps, checkpointer=checkpointer)
                 assert deps.telemetry_store is not None and deps.audit_log is not None
                 service = BatutaControlService(
                     graph=graph,
@@ -687,12 +671,11 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=True,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                graph = build_workflow_graph(deps, checkpointer=checkpointer)
                 assert deps.telemetry_store is not None and deps.audit_log is not None
                 service = BatutaControlService(
                     graph=graph,
@@ -805,7 +788,7 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
         if args.files
         else discover_relevant_files(repo_path, f"{title}\n{prompt_text}")
     )
-    task = Phase1TaskInput(
+    task = TaskInput(
         ticket_id=ticket_id,
         repo_url=repo_path,
         base_branch=args.base_branch,
@@ -835,13 +818,16 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
-                enable_phase4=(args.phase == 4),
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = _select_graph(args.phase, deps, checkpointer)
-                initial_state: BatutaPhase1State = {
+                graph = build_workflow_graph(
+                    deps,
+                    checkpointer=checkpointer,
+                    options=_workflow_options(args.fast_path),
+                )
+                initial_state: BatutaWorkflowState = {
                     "task": task.model_dump(),
                     "thread_id": thread_id,
                     "sandbox_id": None,
@@ -980,8 +966,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a JSON task")
-    run_p.add_argument("--task-file", required=True, help="Path to Phase1TaskInput JSON file")
-    run_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
+    run_p.add_argument("--task-file", required=True, help="Path to TaskInput JSON file")
+    run_p.add_argument(
+        "--fast-path",
+        action="store_true",
+        help="Skip multi-agent deliberation and peer review for lightweight runs",
+    )
     run_p.add_argument("--models-config", default="config/models.yaml")
     run_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     run_p.add_argument("--governance-config", default="config/governance.yaml")
@@ -1000,7 +990,6 @@ def build_parser() -> argparse.ArgumentParser:
     res_p.add_argument("--decision", choices=["APPROVE", "REVISE", "ABORT"], required=True)
     res_p.add_argument("--reviewer", required=True)
     res_p.add_argument("--instructions", default=None)
-    res_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
     res_p.add_argument("--models-config", default="config/models.yaml")
     res_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     res_p.add_argument("--governance-config", default="config/governance.yaml")
@@ -1050,7 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
     wrk_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     wrk_p.add_argument("--dry-run", action="store_true")
 
-    wrkd_p = sub.add_parser("worker", help="Run continuous autonomous Phase 4 worker loop")
+    wrkd_p = sub.add_parser("worker", help="Run continuous autonomous worker loop")
     wrkd_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     wrkd_p.add_argument("--models-config", default="config/models.yaml")
     wrkd_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
@@ -1150,7 +1139,11 @@ def build_parser() -> argparse.ArgumentParser:
     fix_p.add_argument("--title", default=None)
     fix_p.add_argument("--ticket-id", default=None)
     fix_p.add_argument("--base-branch", default="main")
-    fix_p.add_argument("--phase", choices=[1, 2, 3, 4], type=int, default=4)
+    fix_p.add_argument(
+        "--fast-path",
+        action="store_true",
+        help="Skip multi-agent deliberation and peer review for lightweight runs",
+    )
     fix_p.add_argument("--models-config", default="config/models.yaml")
     fix_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
     fix_p.add_argument("--governance-config", default="config/governance.yaml")

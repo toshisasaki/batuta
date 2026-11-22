@@ -16,7 +16,7 @@ from batuta.deliberation.schemas import (
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.protocol import McpJsonRpcHandler
 from batuta.mcp_server.service import BatutaControlService
@@ -177,7 +177,7 @@ def test_mcp_jsonrpc_initialize_list_and_read_all_resources_and_tools(tmp_path):
         telemetry_store=tel,
         audit_log=audit,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     graph.invoke(
         _base_state("T-MCP-1", str(tmp_path)),
         config={"configurable": {"thread_id": "batuta-T-MCP-1"}},
@@ -264,7 +264,7 @@ def test_mcp_submit_human_decision_resumes_breaking_change_and_blocks_unsafe_byp
         telemetry_store=tel_a,
         audit_log=audit_a,
     )
-    graph_a = build_phase4_graph(deps_a, checkpointer=MemorySaver())
+    graph_a = build_workflow_graph(deps_a, checkpointer=MemorySaver())
     graph_a.invoke(
         _base_state("T-BRK-OK", str(tmp_path)),
         config={"configurable": {"thread_id": "batuta-T-BRK-OK"}},
@@ -320,7 +320,7 @@ def test_mcp_submit_human_decision_resumes_breaking_change_and_blocks_unsafe_byp
         telemetry_store=tel_b,
         audit_log=audit_b,
     )
-    graph_b = build_phase4_graph(deps_b, checkpointer=MemorySaver())
+    graph_b = build_workflow_graph(deps_b, checkpointer=MemorySaver())
     graph_b.invoke(
         _base_state("T-SEC-BLOCK", str(tmp_path)),
         config={"configurable": {"thread_id": "batuta-T-SEC-BLOCK"}},

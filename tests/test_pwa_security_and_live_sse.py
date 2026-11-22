@@ -12,7 +12,7 @@ from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.state import BatutaWorkflowState
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.http_server import BatutaControlHttpServer
 from batuta.mcp_server.service import BatutaControlService
@@ -69,7 +69,7 @@ async def test_pwa_html_escapes_untrusted_fields_and_exposes_audit_diff_bundle(
         governance_policy=policy,
         audit_log=audit,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
     thread_id = "batuta-DIFF-1"
     state: BatutaWorkflowState = {
         "task": {

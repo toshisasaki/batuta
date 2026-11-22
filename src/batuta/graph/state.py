@@ -3,7 +3,7 @@ from typing import Literal, NotRequired, TypedDict
 from pydantic import BaseModel, Field
 
 
-class Phase1TaskInput(BaseModel):
+class TaskInput(BaseModel):
     ticket_id: str
     repo_url: str
     base_branch: str = "main"
@@ -54,7 +54,7 @@ HitlStage = Literal[
 ]
 
 
-class BatutaPhase1State(TypedDict):
+class BatutaWorkflowState(TypedDict):
     task: dict
     thread_id: str
     sandbox_id: str | None
@@ -107,4 +107,10 @@ class BatutaPhase1State(TypedDict):
     latest_git_diff: NotRequired[str | None]
 
 
-BatutaWorkflowState = BatutaPhase1State
+__all__ = [
+    "BatutaWorkflowState",
+    "HitlStage",
+    "HumanApprovalDecision",
+    "InterruptReviewPayload",
+    "TaskInput",
+]

@@ -5,10 +5,11 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
-from batuta.graph.state import BatutaPhase1State
+from batuta.graph.state import BatutaWorkflowState
 from batuta.graph.workflow import (
     WorkflowDependencies,
-    build_phase1_graph,
+    WorkflowOptions,
+    build_workflow_graph,
     create_checkpointer,
 )
 from batuta.knowledge.store import KnowledgeStore
@@ -45,7 +46,7 @@ def _init_temp_git_repo(repo_dir):
 
 def _base_initial_state(
     ticket_id: str, repo_url: str, target_files: list[str]
-) -> BatutaPhase1State:
+) -> BatutaWorkflowState:
     return {
         "task": {
             "ticket_id": ticket_id,
@@ -124,7 +125,19 @@ def test_e2e_rank_step_up_and_draft_pr(tmp_path):
         persist_knowledge=True,
         dry_run_vcs=True,
     )
-    graph = build_phase1_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(
+        deps,
+        checkpointer=MemorySaver(),
+        options=WorkflowOptions(
+            enable_deliberation=False,
+            enable_peer_review=False,
+            enable_triage_governance=False,
+            enable_preemption=False,
+            enable_curator_agent=False,
+            enable_telemetry_and_breakers=False,
+            enable_post_patch_policy=False,
+        ),
+    )
     config = {"configurable": {"thread_id": "batuta-T-STEP"}}
     final_state = graph.invoke(
         _base_initial_state("T-STEP", str(tmp_path), ["src/a.py"]),
@@ -193,7 +206,19 @@ def test_gitleaks_secret_triggers_immediate_hitl_interrupt_without_pr(tmp_path):
         persist_knowledge=False,
         dry_run_vcs=True,
     )
-    graph = build_phase1_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(
+        deps,
+        checkpointer=MemorySaver(),
+        options=WorkflowOptions(
+            enable_deliberation=False,
+            enable_peer_review=False,
+            enable_triage_governance=False,
+            enable_preemption=False,
+            enable_curator_agent=False,
+            enable_telemetry_and_breakers=False,
+            enable_post_patch_policy=False,
+        ),
+    )
     config = {"configurable": {"thread_id": "batuta-T-SEC"}}
     interrupted_state = graph.invoke(
         _base_initial_state("T-SEC", str(tmp_path), ["src/a.py"]),
@@ -316,7 +341,19 @@ def test_checkpoint_crash_recovery_resumes_from_interrupted_node(tmp_path):
         dry_run_vcs=True,
     )
     saver = MemorySaver()
-    graph = build_phase1_graph(deps, checkpointer=saver)
+    graph = build_workflow_graph(
+        deps,
+        checkpointer=saver,
+        options=WorkflowOptions(
+            enable_deliberation=False,
+            enable_peer_review=False,
+            enable_triage_governance=False,
+            enable_preemption=False,
+            enable_curator_agent=False,
+            enable_telemetry_and_breakers=False,
+            enable_post_patch_policy=False,
+        ),
+    )
     config = {"configurable": {"thread_id": "batuta-T-CRASH"}}
 
     with pytest.raises(RuntimeError, match="Simulated worker crash"):
@@ -402,7 +439,19 @@ def test_hitl_revise_decision_loops_back_to_sandbox_and_succeeds(tmp_path):
         persist_knowledge=False,
         dry_run_vcs=True,
     )
-    graph = build_phase1_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(
+        deps,
+        checkpointer=MemorySaver(),
+        options=WorkflowOptions(
+            enable_deliberation=False,
+            enable_peer_review=False,
+            enable_triage_governance=False,
+            enable_preemption=False,
+            enable_curator_agent=False,
+            enable_telemetry_and_breakers=False,
+            enable_post_patch_policy=False,
+        ),
+    )
     config = {"configurable": {"thread_id": "batuta-T-REV"}}
     init_state = _base_initial_state("T-REV", str(tmp_path), ["src/a.py"])
     init_state["task"]["max_attempts"] = 1

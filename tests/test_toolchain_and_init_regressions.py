@@ -4,7 +4,7 @@ from pathlib import Path
 from batuta.cli_diagnostics import run_init
 from batuta.dashboard import load_static_asset
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
-from batuta.graph.state import Phase1TaskInput
+from batuta.graph.state import TaskInput
 from batuta.knowledge.store import KnowledgeStore
 from batuta.verification.gate_runner import VerificationGateRunner
 
@@ -32,7 +32,7 @@ def test_v11_b_polyglot_toolchain_not_bypassed_by_default_task_commands(tmp_path
     rust_repo.mkdir()
     (rust_repo / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
 
-    task = Phase1TaskInput(
+    task = TaskInput(
         ticket_id="RS-1",
         repo_url=str(rust_repo),
         title="Fix borrow error",

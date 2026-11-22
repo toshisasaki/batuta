@@ -27,11 +27,10 @@ from batuta.governance.circuit_breaker import CircuitBreakerTrippedError, Ticket
 from batuta.governance.notifications import InterruptNotifier
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.state import (
-    BatutaPhase1State,
     BatutaWorkflowState,
     HumanApprovalDecision,
     InterruptReviewPayload,
-    Phase1TaskInput,
+    TaskInput,
 )
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.knowledge.retrospective import RetrospectiveCurator
@@ -71,14 +70,16 @@ class WorkflowDependencies:
 
 
 @dataclass(frozen=True)
-class _PhaseFeatureFlags:
-    enable_deliberation: bool = False
-    enable_peer_review: bool = False
-    enable_triage_governance: bool = False
-    enable_preemption: bool = False
-    enable_curator_agent: bool = False
-    enable_telemetry_and_breakers: bool = False
-    enable_post_patch_policy: bool = False
+class WorkflowOptions:
+    """Feature flags configuring optional stages of the Batuta workflow graph."""
+
+    enable_deliberation: bool = True
+    enable_peer_review: bool = True
+    enable_triage_governance: bool = True
+    enable_preemption: bool = True
+    enable_curator_agent: bool = True
+    enable_telemetry_and_breakers: bool = True
+    enable_post_patch_policy: bool = True
 
 
 def route_after_deliberation(
@@ -108,7 +109,7 @@ def route_after_peer_review(
 
 
 def route_after_verification(
-    state: BatutaPhase1State,
+    state: BatutaWorkflowState,
     max_configured_rank: int = 4,
 ) -> Literal["publish_draft_pr", "hitl_escalation", "retry_same_rank", "step_up_next_rank"]:
     """Deterministic conditional routing after Verification Gate execution."""
@@ -135,7 +136,7 @@ def route_after_verification(
 
 
 def apply_retry_transition(
-    state: BatutaPhase1State,
+    state: BatutaWorkflowState,
     step_up: bool,
     max_configured_rank: int = 4,
 ) -> dict[str, Any]:
@@ -179,12 +180,13 @@ async def create_checkpointer(
         yield MemorySaver()
 
 
-def _build_configured_graph(
+def build_workflow_graph(
     deps: WorkflowDependencies,
-    flags: _PhaseFeatureFlags,
     checkpointer: Any | None = None,
+    options: WorkflowOptions | None = None,
 ) -> Any:
-    """Single composable LangGraph workflow builder parameterized by phase feature flags."""
+    """Compiles the Batuta LangGraph workflow state machine."""
+    flags = options or WorkflowOptions()
     orchestrator = (
         deps.deliberation_orchestrator
         or BatutaGroupChatOrchestrator(deps.model_registry, dry_run=deps.sandbox_manager.dry_run)
@@ -335,7 +337,7 @@ def _build_configured_graph(
         return False
 
     def ingest_task(state: BatutaWorkflowState) -> dict[str, Any]:
-        task_obj = Phase1TaskInput(**state["task"])
+        task_obj = TaskInput(**state["task"])
         if not task_obj.target_files and Path(task_obj.repo_url).exists():
             task_obj.target_files = discover_relevant_files(
                 task_obj.repo_url, f"{task_obj.title}\n{task_obj.description}"
@@ -1182,61 +1184,3 @@ def _build_configured_graph(
     builder.add_edge("run_retrospective", END)
 
     return builder.compile(checkpointer=checkpointer)
-
-
-def build_phase1_graph(
-    deps: WorkflowDependencies,
-    checkpointer: Any | None = None,
-) -> Any:
-    """Compiles the Phase 1 LangGraph state machine."""
-    return _build_configured_graph(deps, _PhaseFeatureFlags(), checkpointer=checkpointer)
-
-
-def build_phase2_graph(
-    deps: WorkflowDependencies,
-    checkpointer: Any | None = None,
-) -> Any:
-    """Compiles the Phase 2 LangGraph state machine with bounded deliberation & peer review."""
-    return _build_configured_graph(
-        deps,
-        _PhaseFeatureFlags(enable_deliberation=True, enable_peer_review=True),
-        checkpointer=checkpointer,
-    )
-
-
-def build_phase3_graph(
-    deps: WorkflowDependencies,
-    checkpointer: Any | None = None,
-) -> Any:
-    """Compiles the Phase 3 LangGraph state machine with triage governance, preemption & curator."""
-    return _build_configured_graph(
-        deps,
-        _PhaseFeatureFlags(
-            enable_deliberation=True,
-            enable_peer_review=True,
-            enable_triage_governance=True,
-            enable_preemption=True,
-            enable_curator_agent=True,
-        ),
-        checkpointer=checkpointer,
-    )
-
-
-def build_phase4_graph(
-    deps: WorkflowDependencies,
-    checkpointer: Any | None = None,
-) -> Any:
-    """Compiles the Phase 4 LangGraph state machine with telemetry, circuit breakers & policy gates."""
-    return _build_configured_graph(
-        deps,
-        _PhaseFeatureFlags(
-            enable_deliberation=True,
-            enable_peer_review=True,
-            enable_triage_governance=True,
-            enable_preemption=True,
-            enable_curator_agent=True,
-            enable_telemetry_and_breakers=True,
-            enable_post_patch_policy=True,
-        ),
-        checkpointer=checkpointer,
-    )

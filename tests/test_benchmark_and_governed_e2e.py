@@ -9,7 +9,7 @@ from batuta.governance.circuit_breaker import TicketCircuitBreaker
 from batuta.governance.config import CircuitBreakerConfig
 from batuta.governance.notifications import InterruptNotifier
 from batuta.governance.policies import GovernancePolicyEngine
-from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
 from batuta.knowledge.store import KnowledgeStore
 from batuta.sandbox.manager import SandboxManager
 from batuta.telemetry.store import TelemetryStore
@@ -140,7 +140,7 @@ def test_unattended_multi_ticket_operation_within_budget_zero_unapproved_high_ri
         audit_log=audit,
         notifier=notifier,
     )
-    graph = build_phase4_graph(deps, checkpointer=MemorySaver())
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
 
     # Cycle 1: Track A feature runs FIRST and succeeds
     r1 = scheduler.run_next_ticket(graph)
