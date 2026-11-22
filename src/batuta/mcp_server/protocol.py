@@ -209,6 +209,33 @@ class McpJsonRpcHandler:
                 "error": {"code": -32000, "message": str(exc)},
             }
 
+    async def ahandle_message(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        """Async JSON-RPC dispatcher that offloads blocking tools/call invocations."""
+        req_id = request.get("id")
+        method = str(request.get("method") or "")
+        params = request.get("params") or {}
+        if method == "tools/call":
+            try:
+                tool_name = str(params.get("name") or "")
+                arguments = dict(params.get("arguments") or {})
+                tool_out = await self.service.acall_tool(tool_name, arguments)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(tool_out)}],
+                        "structuredContent": tool_out,
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                }
+        return self.handle_message(request)
+
 
 def run_stdio_server(handler: McpJsonRpcHandler) -> None:
     """Runs newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""

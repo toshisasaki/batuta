@@ -1,0 +1,114 @@
+from pathlib import Path
+
+import pytest
+
+from batuta.backlog.scheduler import DualTrackScheduler, run_worker_loop
+from batuta.backlog.store import BacklogStore
+from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
+from batuta.deliberation.peer_review import PostImplementationPeerReviewer
+from batuta.gateway.model_registry import ModelRegistry
+from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.governance.circuit_breaker import TicketCircuitBreaker
+from batuta.governance.config import CircuitBreakerConfig, HitlPoliciesConfig
+from batuta.governance.policies import GovernancePolicyEngine
+from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+from batuta.graph.workflow import WorkflowDependencies, build_phase4_graph
+from batuta.knowledge.store import KnowledgeStore
+from batuta.mcp_server.service import BatutaControlService
+from batuta.sandbox.manager import SandboxManager
+from batuta.telemetry.store import TelemetryStore
+from batuta.triage.router import TriageRouterAgent
+from batuta.triage.schemas import IncomingWorkItem
+from batuta.vcs.pr_publisher import DraftPRPublisher
+from batuta.verification.gate_runner import VerificationGateRunner
+from batuta.workers.coding_harness import HeadlessCodingHarness
+
+
+def _build_env(tmp_path: Path):
+    registry = ModelRegistry("config/models.yaml")
+    backlog = BacklogStore(tmp_path / "backlog.db")
+    telemetry = TelemetryStore(tmp_path / "telemetry.db")
+    audit = GovernanceAuditLog(tmp_path / "audit.db")
+    kstore = KnowledgeStore(tmp_path / "knowledge")
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog,
+        triage_router=TriageRouterAgent(registry, dry_run=True),
+    )
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=kstore,
+        sandbox_manager=SandboxManager("config/sandbox.yaml", dry_run=True),
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        deliberation_orchestrator=BatutaGroupChatOrchestrator(registry, dry_run=True),
+        peer_reviewer=PostImplementationPeerReviewer(registry, dry_run=True),
+        telemetry_store=telemetry,
+        circuit_breaker=TicketCircuitBreaker(CircuitBreakerConfig(), telemetry),
+        governance_policy=GovernancePolicyEngine(HitlPoliciesConfig()),
+        audit_log=audit,
+    )
+    graph = build_phase4_graph(deps, checkpointer=SqliteCheckpointSaver(tmp_path / "cp.db"))
+    service = BatutaControlService(
+        graph=graph,
+        backlog_store=backlog,
+        scheduler=scheduler,
+        knowledge_store=kstore,
+        telemetry_store=telemetry,
+        audit_log=audit,
+    )
+    return backlog, scheduler, telemetry, graph, service
+
+
+def test_inject_priority_feature_persists_custom_priority_to_sqlite(tmp_path: Path) -> None:
+    backlog, _, _, _, service = _build_env(tmp_path)
+    out = service.call_tool(
+        "inject_priority_feature",
+        {
+            "ticket_id": "FEAT-PRIO-98",
+            "title": "Urgent feature",
+            "spec": "Add urgent health endpoint",
+            "target_files": ["src/a.py"],
+            "priority": 98,
+        },
+    )
+    assert out["ticket"]["priority_score"] == 98
+
+    fresh = BacklogStore(backlog.db_path).get_ticket("FEAT-PRIO-98")
+    assert fresh is not None
+    assert fresh.priority_score == 98
+    assert len(BacklogStore(backlog.db_path).list_tickets(status="QUEUED")) == 1
+
+
+@pytest.mark.asyncio
+async def test_continuous_worker_loop_processes_injected_features_with_phase4_telemetry(
+    tmp_path: Path,
+) -> None:
+    backlog, scheduler, telemetry, graph, _ = _build_env(tmp_path)
+
+    for idx in (1, 2):
+        scheduler.submit_work_item(
+            IncomingWorkItem(
+                ticket_id=f"FEAT-LOOP-{idx}",
+                source="HUMAN_CLI",
+                title=f"Loop feature {idx}",
+                description=f"Implement loop feature {idx}",
+                repo_url=str(tmp_path),
+                target_files=[f"src/mod_{idx}.py"],
+                labels=["type:feature"],
+            )
+        )
+
+    outcomes = await run_worker_loop(scheduler, graph, poll_interval=0.01, max_cycles=2)
+    assert len(outcomes) == 2
+    assert all(o["queue_status"] == "PR_READY" for o in outcomes)
+
+    metrics = telemetry.get_dashboard_metrics()
+    assert metrics.total_tickets_tracked >= 2
+    assert metrics.total_spans >= 2
+    assert backlog.get_ticket("FEAT-LOOP-1") is not None
+    assert backlog.get_ticket("FEAT-LOOP-1").status == "PR_READY"  # type: ignore[union-attr]
+    assert backlog.get_ticket("FEAT-LOOP-2") is not None
+    assert backlog.get_ticket("FEAT-LOOP-2").status == "PR_READY"  # type: ignore[union-attr]

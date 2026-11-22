@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from typing import Any, Literal
 
@@ -152,6 +153,12 @@ class BatutaControlService:
                 pending.append(payload)
         return pending
 
+    async def acall_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Async wrapper that offloads blocking graph resumes to a worker thread."""
+        if name == "submit_human_decision":
+            return await asyncio.to_thread(self.call_tool, name, arguments)
+        return self.call_tool(name, arguments)
+
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "list_pending_approvals":
             return {
@@ -238,8 +245,8 @@ class BatutaControlService:
                 labels=["type:feature"],
             )
             ticket, decision = self.scheduler.submit_work_item(item)
-            if ticket.priority_score != clamped_prio:
-                ticket.priority_score = clamped_prio
+            if "priority" in arguments or ticket.priority_score != clamped_prio:
+                ticket = self.backlog_store.update_priority(ticket.ticket_id, clamped_prio)
             self.register_thread(ticket.thread_id)
             return {
                 "ticket": ticket.model_dump(exclude={"embedding"}),

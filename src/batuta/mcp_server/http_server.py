@@ -133,7 +133,7 @@ class BatutaControlHttpServer:
 
             if method == "POST" and path == "/mcp":
                 req_json = json.loads(body_bytes.decode("utf-8") or "{}")
-                resp_json = self.rpc_handler.handle_message(req_json)
+                resp_json = await self.rpc_handler.ahandle_message(req_json)
                 await self._send_json(writer, 200, resp_json or {"jsonrpc": "2.0", "result": None})
                 return
 
@@ -181,7 +181,7 @@ class BatutaControlHttpServer:
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
                 body["thread_id"] = thread_id
                 try:
-                    res = self.service.call_tool("submit_human_decision", body)
+                    res = await self.service.acall_tool("submit_human_decision", body)
                     await self._send_json(writer, 200, res)
                 except ValueError as exc:
                     await self._send_json(writer, 400, {"error": str(exc)})

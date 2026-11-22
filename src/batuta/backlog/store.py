@@ -289,6 +289,58 @@ class BacklogStore:
                     (status, now, ticket_id),
                 )
 
+    def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
+        clamped = max(1, min(int(priority_score), 100))
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE backlog_tickets
+                SET priority_score = ?, updated_at = ?
+                WHERE ticket_id = ?
+                """,
+                (clamped, now, ticket_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Ticket not found: {ticket_id}")
+        return self._row_to_ticket(row)
+
+    def list_tickets(
+        self,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[BacklogTicket]:
+        with self._connect() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM backlog_tickets
+                    WHERE status = ?
+                    ORDER BY
+                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                      priority_score DESC,
+                      created_at ASC
+                    LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM backlog_tickets
+                    ORDER BY
+                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                      priority_score DESC,
+                      created_at ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [self._row_to_ticket(r) for r in rows]
+
     def list_active_for_dedup(self) -> list[BacklogTicket]:
         with self._connect() as conn:
             rows = conn.execute(

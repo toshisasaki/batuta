@@ -11,7 +11,7 @@ from typing import Any
 from langgraph.types import Command
 
 from batuta.backlog.github_sync import GitHubIssueSync
-from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
+from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator, run_worker_loop
 from batuta.backlog.store import BacklogStore
 from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
@@ -417,12 +417,16 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 proxy=proxy,
                 preemption=preemption,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=True,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
-                graph = build_phase3_graph(deps, checkpointer=checkpointer)
-                outcome = scheduler.run_next_ticket(graph)
+                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                outcome = await asyncio.to_thread(scheduler.run_next_ticket, graph)
                 if outcome is None:
                     print(json.dumps({"event": "queue_empty"}, indent=2))
                     return 0
@@ -439,6 +443,69 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                         },
                         indent=2,
                     )
+                )
+                return 0
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+async def _cmd_worker(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_config)
+    backlog_store = BacklogStore(args.backlog_db)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    preemption = PreemptionCoordinator(backlog_store)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=triage_router,
+        preemption=preemption,
+    )
+
+    proxy_base = (
+        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
+    )
+    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+
+    def _emit_cycle(outcome: dict[str, Any]) -> None:
+        print(
+            json.dumps(
+                {
+                    "event": "worker_cycle_complete",
+                    "ticket_id": outcome["ticket_id"],
+                    "track": outcome["track"],
+                    "priority_score": outcome["priority_score"],
+                    "resumed_from_preemption": outcome["resumed_from_preemption"],
+                    "queue_status": outcome["queue_status"],
+                    "pr_url": outcome["pr_url"],
+                }
+            ),
+            flush=True,
+        )
+
+    try:
+        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+            deps = _build_deps(
+                registry=registry,
+                sandbox_config=args.sandbox_config,
+                knowledge_dir=args.knowledge_dir,
+                driver=args.driver,
+                dry_run=args.dry_run,
+                proxy=proxy,
+                preemption=preemption,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=True,
+            )
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
+                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                await run_worker_loop(
+                    scheduler,
+                    graph,
+                    poll_interval=args.poll_interval,
+                    max_cycles=args.max_cycles,
+                    on_cycle_complete=_emit_cycle,
                 )
                 return 0
     finally:
@@ -494,34 +561,43 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
         triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
         preemption=preemption,
     )
-    deps = _build_deps(
-        registry=registry,
-        sandbox_config=args.sandbox_config,
-        knowledge_dir=args.knowledge_dir,
-        driver=None,
-        dry_run=args.dry_run,
-        proxy=None,
-        preemption=preemption,
-        governance_config_path=args.governance_config,
-        telemetry_db=args.telemetry_db,
-        audit_db=args.audit_db,
-        enable_phase4=True,
+    proxy_base = (
+        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
     )
-    async with create_checkpointer(
-        args.postgres_dsn, sqlite_path=args.checkpoints_db
-    ) as checkpointer:
-        graph = build_phase4_graph(deps, checkpointer=checkpointer)
-        assert deps.telemetry_store is not None and deps.audit_log is not None
-        service = BatutaControlService(
-            graph=graph,
-            backlog_store=backlog_store,
-            scheduler=scheduler,
-            knowledge_store=deps.knowledge_store,
-            telemetry_store=deps.telemetry_store,
-            audit_log=deps.audit_log,
-            notifier=deps.notifier,
-        )
-        run_stdio_server(McpJsonRpcHandler(service))
+    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+
+    try:
+        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+            deps = _build_deps(
+                registry=registry,
+                sandbox_config=args.sandbox_config,
+                knowledge_dir=args.knowledge_dir,
+                driver=None,
+                dry_run=args.dry_run,
+                proxy=proxy,
+                preemption=preemption,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=True,
+            )
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
+                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                assert deps.telemetry_store is not None and deps.audit_log is not None
+                service = BatutaControlService(
+                    graph=graph,
+                    backlog_store=backlog_store,
+                    scheduler=scheduler,
+                    knowledge_store=deps.knowledge_store,
+                    telemetry_store=deps.telemetry_store,
+                    audit_log=deps.audit_log,
+                    notifier=deps.notifier,
+                )
+                await asyncio.to_thread(run_stdio_server, McpJsonRpcHandler(service))
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)
     return 0
 
 
@@ -534,55 +610,79 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
         triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
         preemption=preemption,
     )
-    deps = _build_deps(
-        registry=registry,
-        sandbox_config=args.sandbox_config,
-        knowledge_dir=args.knowledge_dir,
-        driver=None,
-        dry_run=args.dry_run,
-        proxy=None,
-        preemption=preemption,
-        governance_config_path=args.governance_config,
-        telemetry_db=args.telemetry_db,
-        audit_db=args.audit_db,
-        enable_phase4=True,
+    proxy_base = (
+        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
     )
-    async with create_checkpointer(
-        args.postgres_dsn, sqlite_path=args.checkpoints_db
-    ) as checkpointer:
-        graph = build_phase4_graph(deps, checkpointer=checkpointer)
-        assert deps.telemetry_store is not None and deps.audit_log is not None
-        service = BatutaControlService(
-            graph=graph,
-            backlog_store=backlog_store,
-            scheduler=scheduler,
-            knowledge_store=deps.knowledge_store,
-            telemetry_store=deps.telemetry_store,
-            audit_log=deps.audit_log,
-            notifier=deps.notifier,
-        )
-        gh_sync = GitHubIssueSync(
-            scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
-        )
-        async with BatutaControlHttpServer(
-            service,
-            host=args.host,
-            port=args.port,
-            auth_token=args.auth_token,
-            github_sync=gh_sync,
-        ) as server:
-            print(
-                json.dumps(
-                    {
-                        "event": "control_server_started",
-                        "host": args.host,
-                        "port": server.bound_port,
-                        "dashboard_url": f"http://{args.host}:{server.bound_port}/",
-                    }
-                ),
-                flush=True,
+    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+
+    try:
+        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+            deps = _build_deps(
+                registry=registry,
+                sandbox_config=args.sandbox_config,
+                knowledge_dir=args.knowledge_dir,
+                driver=None,
+                dry_run=args.dry_run,
+                proxy=proxy,
+                preemption=preemption,
+                governance_config_path=args.governance_config,
+                telemetry_db=args.telemetry_db,
+                audit_db=args.audit_db,
+                enable_phase4=True,
             )
-            await asyncio.Event().wait()
+            async with create_checkpointer(
+                args.postgres_dsn, sqlite_path=args.checkpoints_db
+            ) as checkpointer:
+                graph = build_phase4_graph(deps, checkpointer=checkpointer)
+                assert deps.telemetry_store is not None and deps.audit_log is not None
+                service = BatutaControlService(
+                    graph=graph,
+                    backlog_store=backlog_store,
+                    scheduler=scheduler,
+                    knowledge_store=deps.knowledge_store,
+                    telemetry_store=deps.telemetry_store,
+                    audit_log=deps.audit_log,
+                    notifier=deps.notifier,
+                )
+                gh_sync = GitHubIssueSync(
+                    scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
+                )
+                worker_task: asyncio.Task[list[dict[str, Any]]] | None = None
+                async with BatutaControlHttpServer(
+                    service,
+                    host=args.host,
+                    port=args.port,
+                    auth_token=args.auth_token,
+                    github_sync=gh_sync,
+                ) as server:
+                    if args.with_worker:
+                        worker_task = asyncio.create_task(
+                            run_worker_loop(
+                                scheduler,
+                                graph,
+                                poll_interval=args.poll_interval,
+                            )
+                        )
+                    print(
+                        json.dumps(
+                            {
+                                "event": "control_server_started",
+                                "host": args.host,
+                                "port": server.bound_port,
+                                "dashboard_url": f"http://{args.host}:{server.bound_port}/",
+                                "with_worker": bool(args.with_worker),
+                            }
+                        ),
+                        flush=True,
+                    )
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        if worker_task is not None:
+                            worker_task.cancel()
+                            await asyncio.gather(worker_task, return_exceptions=True)
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)
     return 0
 
 
@@ -648,13 +748,33 @@ def build_parser() -> argparse.ArgumentParser:
     wrk_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     wrk_p.add_argument("--models-config", default="config/models.yaml")
     wrk_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    wrk_p.add_argument("--governance-config", default="config/governance.yaml")
     wrk_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    wrk_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    wrk_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
     wrk_p.add_argument(
         "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
     )
     wrk_p.add_argument("--postgres-dsn", default=None)
     wrk_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     wrk_p.add_argument("--dry-run", action="store_true")
+
+    wrkd_p = sub.add_parser("worker", help="Run continuous autonomous Phase 4 worker loop")
+    wrkd_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    wrkd_p.add_argument("--models-config", default="config/models.yaml")
+    wrkd_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    wrkd_p.add_argument("--governance-config", default="config/governance.yaml")
+    wrkd_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    wrkd_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    wrkd_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    wrkd_p.add_argument(
+        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
+    )
+    wrkd_p.add_argument("--postgres-dsn", default=None)
+    wrkd_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    wrkd_p.add_argument("--poll-interval", type=float, default=2.0)
+    wrkd_p.add_argument("--max-cycles", type=int, default=None)
+    wrkd_p.add_argument("--dry-run", action="store_true")
 
     pm_p = sub.add_parser("post-merge", help="Synchronize knowledge store after PR merge")
     pm_p.add_argument("--ticket-id", required=True)
@@ -698,6 +818,8 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     srv_p.add_argument("--postgres-dsn", default=None)
     srv_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    srv_p.add_argument("--with-worker", action="store_true")
+    srv_p.add_argument("--poll-interval", type=float, default=2.0)
     srv_p.add_argument("--dry-run", action="store_true")
 
     return parser
@@ -716,6 +838,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_inject_feature(args)
     if args.command == "worker-once":
         return asyncio.run(_cmd_worker_once(args))
+    if args.command == "worker":
+        return asyncio.run(_cmd_worker(args))
     if args.command == "post-merge":
         return _cmd_post_merge(args)
     if args.command == "telemetry":

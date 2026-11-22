@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from langgraph.types import Command
@@ -148,3 +150,30 @@ class DualTrackScheduler:
             "pr_url": result_state.get("pr_url"),
             "state": result_state,
         }
+
+
+async def run_worker_loop(
+    scheduler: DualTrackScheduler,
+    graph: Any,
+    *,
+    poll_interval: float = 2.0,
+    max_cycles: int | None = None,
+    on_cycle_complete: Callable[[dict[str, Any]], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Continuously drains queued Track A/B tickets off the event loop via asyncio.to_thread."""
+    outcomes: list[dict[str, Any]] = []
+    cycles = 0
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            if scheduler.backlog_store.peek_next_runnable() is not None:
+                outcome = await asyncio.to_thread(scheduler.run_next_ticket, graph)
+                if outcome is not None:
+                    cycles += 1
+                    outcomes.append(outcome)
+                    if on_cycle_complete is not None:
+                        on_cycle_complete(outcome)
+                    continue
+            await asyncio.sleep(poll_interval)
+    except asyncio.CancelledError:
+        pass
+    return outcomes
