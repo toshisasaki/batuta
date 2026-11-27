@@ -28,6 +28,24 @@ def verify_github_signature(
     return hmac.compare_digest(expected, signature_header)
 
 
+def verify_gitlab_token(token_header: str | None, webhook_secret: str) -> bool:
+    """Verifies GitLab X-Gitlab-Token shared webhook secret in constant time."""
+    if not token_header or not webhook_secret:
+        return False
+    return hmac.compare_digest(token_header.strip(), webhook_secret)
+
+
+def verify_forgejo_signature(
+    raw_body: bytes, signature_header: str | None, webhook_secret: str
+) -> bool:
+    """Verifies Forgejo/Gitea X-Forgejo-Signature (hex or sha256=hex) HMAC-SHA256 header."""
+    if not signature_header or not webhook_secret:
+        return False
+    supplied = signature_header.strip().removeprefix("sha256=")
+    expected = hmac.new(webhook_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, supplied)
+
+
 def extract_target_files_from_body(body: str) -> list[str]:
     """Extracts candidate file paths from markdown issue bodies."""
     found: list[str] = []
@@ -134,6 +152,100 @@ class GitHubIssueSync:
             }
 
         return {"handled": False, "reason": f"Ignored {event_type}/{action}"}
+
+    def handle_gitlab_webhook_event(
+        self, event_type: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Handles GitLab Issue Hook and Merge Request Hook webhook payloads."""
+        kind = str(payload.get("object_kind") or "").lower()
+        attrs = payload.get("object_attributes") or {}
+        action = str(attrs.get("action") or "").lower()
+
+        if kind == "issue" or event_type.lower() == "issue hook":
+            if action not in ("open", "reopen", "update"):
+                return {"handled": False, "reason": f"Ignored GitLab issue action {action}"}
+            issue_iid = int(attrs.get("iid", 0))
+            title = str(attrs.get("title") or "")
+            body = str(attrs.get("description") or "")
+            raw_labels = payload.get("labels") or attrs.get("labels") or []
+            labels = [
+                str(lbl.get("title", "")) if isinstance(lbl, dict) else str(lbl)
+                for lbl in raw_labels
+            ]
+            labels_lower = {lbl.lower() for lbl in labels}
+            is_feature = "type:feature" in labels_lower
+            is_queued_bug = "type:bug" in labels_lower and "agent:queued" in labels_lower
+            if not is_feature and not is_queued_bug:
+                return {"handled": False, "reason": "GitLab issue labels not tracked by Batuta"}
+
+            ticket_id = f"GL-{issue_iid}"
+            item = IncomingWorkItem(
+                ticket_id=ticket_id,
+                source="GITHUB_ISSUE",
+                title=title,
+                description=body or title,
+                repo_url=str(self.repo_path),
+                target_files=extract_target_files_from_body(body),
+                labels=labels,
+                github_issue_number=issue_iid,
+            )
+            ticket, decision = self.scheduler.submit_work_item(item)
+            return {
+                "handled": True,
+                "provider": "gitlab",
+                "event": "issues",
+                "ticket_id": ticket.ticket_id,
+                "track": ticket.track,
+                "status": ticket.status,
+                "priority_score": ticket.priority_score,
+                "preempt_triggered": decision.preempt_active_track_b and not decision.is_duplicate,
+            }
+
+        if kind == "merge_request" or event_type.lower() == "merge request hook":
+            state = str(attrs.get("state") or "").lower()
+            if action != "merge" and state != "merged":
+                return {"handled": False, "reason": "GitLab MR not merged"}
+            mr_title = str(attrs.get("title") or "")
+            source_branch = str(attrs.get("source_branch") or "")
+            merge_sha = str(attrs.get("merge_commit_sha") or "HEAD")
+
+            m = _TICKET_TITLE_RE.search(mr_title)
+            if m:
+                ticket_id = m.group(1)
+            elif source_branch.startswith("batuta/"):
+                ticket_id = source_branch.split("batuta/", 1)[1]
+            else:
+                ticket_id = f"MR-{attrs.get('iid', '0')}"
+
+            self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
+            retro_dict: dict[str, Any] | None = None
+            if self.curator_agent is not None:
+                report = self.curator_agent.sync_merged_pr(
+                    ticket_id=ticket_id,
+                    repo_path=self.repo_path,
+                    merge_commit_sha=merge_sha,
+                    persist=True,
+                )
+                retro_dict = report.model_dump()
+            return {
+                "handled": True,
+                "provider": "gitlab",
+                "event": "merge_request_merged",
+                "ticket_id": ticket_id,
+                "merge_commit_sha": merge_sha,
+                "retrospective_report": retro_dict,
+            }
+
+        return {"handled": False, "reason": f"Ignored GitLab event {event_type}/{kind}"}
+
+    def handle_forgejo_webhook_event(
+        self, event_type: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Handles Forgejo / Gitea issues and pull_request webhook payloads."""
+        res = self.handle_webhook_event(event_type, payload)
+        if res.get("handled"):
+            res["provider"] = "forgejo"
+        return res
 
     @staticmethod
     def publish_finding_issue(

@@ -161,3 +161,109 @@ async def test_security_headers_cookie_session_key_rotation_and_token_revocation
                 "/api/v1/approvals", headers={"Authorization": f"Bearer {old_tok}"}
             )
             assert r_after_revoke.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_inbound_gitlab_and_forgejo_webhooks(tmp_path: Path) -> None:
+    import hashlib
+    import hmac
+    import json
+
+    import httpx
+
+    from batuta.backlog.github_sync import GitHubIssueSync
+
+    service = _build_control_service(tmp_path)
+    sync = GitHubIssueSync(scheduler=service.scheduler, repo_path=tmp_path)
+
+    async with BatutaControlHttpServer(
+        service,
+        host="127.0.0.1",
+        port=0,
+        auth_token="master",
+        github_sync=sync,
+        gitlab_webhook_secret="gl-secret",
+        forgejo_webhook_secret="fj-secret",
+    ) as server:
+        assert server.bound_port is not None
+        base = f"http://127.0.0.1:{server.bound_port}"
+        async with httpx.AsyncClient(base_url=base) as client:
+            # 1. GitLab invalid token -> 401
+            bad_gl = await client.post(
+                "/webhooks/gitlab",
+                headers={"X-Gitlab-Token": "wrong"},
+                json={"object_kind": "issue"},
+            )
+            assert bad_gl.status_code == 401
+
+            # 2. GitLab Issue Hook -> enqueues GL-12 on Track A
+            gl_issue = await client.post(
+                "/webhooks/gitlab",
+                headers={"X-Gitlab-Token": "gl-secret", "X-Gitlab-Event": "Issue Hook"},
+                json={
+                    "object_kind": "issue",
+                    "object_attributes": {
+                        "iid": 12,
+                        "action": "open",
+                        "title": "Add OAuth PKCE",
+                        "description": "Target files: `src/auth.py`",
+                    },
+                    "labels": [{"title": "type:feature"}],
+                },
+            )
+            assert gl_issue.status_code == 200
+            gl_data = gl_issue.json()
+            assert gl_data["handled"] is True
+            assert gl_data["provider"] == "gitlab"
+            assert gl_data["ticket_id"] == "GL-12"
+
+            # 3. GitLab Merge Request Hook -> marks GL-12 MERGED
+            gl_mr = await client.post(
+                "/webhooks/gitlab",
+                headers={"X-Gitlab-Token": "gl-secret", "X-Gitlab-Event": "Merge Request Hook"},
+                json={
+                    "object_kind": "merge_request",
+                    "object_attributes": {
+                        "iid": 5,
+                        "action": "merge",
+                        "state": "merged",
+                        "title": "[GL-12] Add OAuth PKCE",
+                        "source_branch": "batuta/GL-12",
+                        "merge_commit_sha": "abc123",
+                    },
+                },
+            )
+            assert gl_mr.status_code == 200
+            assert gl_mr.json()["event"] == "merge_request_merged"
+            t_gl = service.backlog_store.get_ticket("GL-12")
+            assert t_gl is not None and t_gl.status == "MERGED"
+
+            # 4. Forgejo signed issue webhook -> 200; bad sig -> 401
+            fj_body = json.dumps(
+                {
+                    "action": "opened",
+                    "issue": {
+                        "number": 77,
+                        "title": "Fix nil pointer",
+                        "body": "Target files: `cmd/main.go`",
+                        "labels": [{"name": "type:bug"}, {"name": "agent:queued"}],
+                    },
+                }
+            ).encode()
+            fj_sig = hmac.new(b"fj-secret", fj_body, hashlib.sha256).hexdigest()
+
+            bad_fj = await client.post(
+                "/webhooks/forgejo",
+                headers={"X-Forgejo-Signature": "deadbeef", "X-Forgejo-Event": "issues"},
+                content=fj_body,
+            )
+            assert bad_fj.status_code == 401
+
+            ok_fj = await client.post(
+                "/webhooks/forgejo",
+                headers={"X-Forgejo-Signature": fj_sig, "X-Forgejo-Event": "issues"},
+                content=fj_body,
+            )
+            assert ok_fj.status_code == 200
+            assert ok_fj.json()["handled"] is True
+            assert ok_fj.json()["provider"] == "forgejo"

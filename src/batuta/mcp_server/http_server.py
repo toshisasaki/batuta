@@ -5,7 +5,12 @@ import os
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, unquote
 
-from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
+from batuta.backlog.github_sync import (
+    GitHubIssueSync,
+    verify_forgejo_signature,
+    verify_github_signature,
+    verify_gitlab_token,
+)
 from batuta.dashboard import load_static_asset
 from batuta.gateway.http_limits import (
     DEFAULT_HEADER_TIMEOUT_SECONDS,
@@ -45,6 +50,8 @@ class BatutaControlHttpServer:
         auth_token: str | None = None,
         github_sync: GitHubIssueSync | None = None,
         github_webhook_secret: str | None = None,
+        gitlab_webhook_secret: str | None = None,
+        forgejo_webhook_secret: str | None = None,
         require_signed_reviewer_tokens: bool = False,
         previous_auth_tokens: list[str] | None = None,
         header_timeout_seconds: float = DEFAULT_HEADER_TIMEOUT_SECONDS,
@@ -64,6 +71,12 @@ class BatutaControlHttpServer:
         self.github_sync = github_sync
         self.github_webhook_secret = github_webhook_secret or os.environ.get(
             "BATUTA_GITHUB_WEBHOOK_SECRET", ""
+        )
+        self.gitlab_webhook_secret = gitlab_webhook_secret or os.environ.get(
+            "BATUTA_GITLAB_WEBHOOK_SECRET", ""
+        )
+        self.forgejo_webhook_secret = forgejo_webhook_secret or os.environ.get(
+            "BATUTA_FORGEJO_WEBHOOK_SECRET", ""
         )
         self.require_signed_reviewer_tokens = require_signed_reviewer_tokens
         self.header_timeout_seconds = header_timeout_seconds
@@ -228,6 +241,42 @@ class BatutaControlHttpServer:
                 payload = json.loads(body_bytes.decode("utf-8") or "{}")
                 res = await asyncio.to_thread(
                     self.github_sync.handle_webhook_event, event_type, payload
+                )
+                await self._send_json(writer, 200, res)
+                return
+
+            # GitLab Webhook route (X-Gitlab-Token authenticated)
+            if method == "POST" and path == "/webhooks/gitlab":
+                gl_tok = headers.get("x-gitlab-token")
+                if not verify_gitlab_token(gl_tok, self.gitlab_webhook_secret):
+                    await self._send_json(writer, 401, {"error": "Invalid GitLab token"})
+                    return
+                if self.github_sync is None:
+                    await self._send_json(writer, 503, {"error": "VCS sync not configured"})
+                    return
+                event_type = headers.get("x-gitlab-event", "Issue Hook")
+                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                res = await asyncio.to_thread(
+                    self.github_sync.handle_gitlab_webhook_event, event_type, payload
+                )
+                await self._send_json(writer, 200, res)
+                return
+
+            # Forgejo / Gitea Webhook route (HMAC-SHA256 authenticated)
+            if method == "POST" and path == "/webhooks/forgejo":
+                fj_sig = headers.get("x-forgejo-signature") or headers.get("x-gitea-signature")
+                if not verify_forgejo_signature(body_bytes, fj_sig, self.forgejo_webhook_secret):
+                    await self._send_json(writer, 401, {"error": "Invalid Forgejo signature"})
+                    return
+                if self.github_sync is None:
+                    await self._send_json(writer, 503, {"error": "VCS sync not configured"})
+                    return
+                event_type = (
+                    headers.get("x-forgejo-event") or headers.get("x-gitea-event") or "issues"
+                )
+                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                res = await asyncio.to_thread(
+                    self.github_sync.handle_forgejo_webhook_event, event_type, payload
                 )
                 await self._send_json(writer, 200, res)
                 return
