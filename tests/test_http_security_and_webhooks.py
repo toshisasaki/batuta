@@ -107,3 +107,57 @@ async def test_http_server_and_proxy_enforce_body_header_and_timeout_limits(tmp_
             b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 4096\r\n\r\n",
         )
         assert "413 Payload Too Large" in proxy_413
+
+
+@pytest.mark.asyncio
+async def test_security_headers_cookie_session_key_rotation_and_token_revocation(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    from batuta.governance.auth import ReviewerTokenManager
+
+    service = _build_control_service(tmp_path)
+    old_secret = "old-signing-secret"
+    new_secret = "new-signing-secret"
+
+    old_mgr = ReviewerTokenManager(old_secret, key_id="k1")
+    old_tok = old_mgr.issue_token("alice@corp", role="reviewer", ttl_seconds=3600)
+    old_claims = old_mgr.verify_token(old_tok)
+    assert old_claims.jti.startswith("jti-")
+    assert old_claims.kid == "k1"
+
+    async with BatutaControlHttpServer(
+        service,
+        host="127.0.0.1",
+        port=0,
+        auth_token=new_secret,
+        previous_auth_tokens=[old_secret],
+        require_signed_reviewer_tokens=True,
+    ) as server:
+        assert server.bound_port is not None
+        base = f"http://127.0.0.1:{server.bound_port}"
+        async with httpx.AsyncClient(base_url=base) as client:
+            # 1. PWA shell emits CSP, X-Frame-Options, X-Content-Type-Options
+            r_home = await client.get("/")
+            assert r_home.status_code == 200
+            assert r_home.headers.get("x-frame-options") == "DENY"
+            assert r_home.headers.get("x-content-type-options") == "nosniff"
+            assert "default-src 'self'" in (r_home.headers.get("content-security-policy") or "")
+
+            # 2. Key rotation accepts token signed with previous secret via HttpOnly session cookie
+            r_login = await client.post("/api/v1/auth/session", json={"token": old_tok})
+            assert r_login.status_code == 200
+            set_cookie = r_login.headers.get("set-cookie", "")
+            assert "HttpOnly" in set_cookie
+            assert "SameSite=Strict" in set_cookie
+
+            r_approvals = await client.get("/api/v1/approvals")
+            assert r_approvals.status_code == 200
+
+            # 3. Revoking token by jti immediately rejects further requests
+            service.audit_log.revoke_token(old_claims.jti, revoked_by="sec-admin", reason="test")
+            r_after_revoke = await client.get(
+                "/api/v1/approvals", headers={"Authorization": f"Bearer {old_tok}"}
+            )
+            assert r_after_revoke.status_code == 401

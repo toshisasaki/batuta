@@ -46,6 +46,7 @@ class BatutaControlHttpServer:
         github_sync: GitHubIssueSync | None = None,
         github_webhook_secret: str | None = None,
         require_signed_reviewer_tokens: bool = False,
+        previous_auth_tokens: list[str] | None = None,
         header_timeout_seconds: float = DEFAULT_HEADER_TIMEOUT_SECONDS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
@@ -54,6 +55,12 @@ class BatutaControlHttpServer:
         self.host = host
         self.port = port
         self.auth_token = auth_token or os.environ.get("BATUTA_CONTROL_TOKEN") or ""
+        env_prev = os.environ.get("BATUTA_CONTROL_PREVIOUS_TOKEN", "")
+        self.previous_auth_tokens: list[str] = (
+            list(previous_auth_tokens)
+            if previous_auth_tokens is not None
+            else [t.strip() for t in env_prev.split(",") if t.strip()]
+        )
         self.github_sync = github_sync
         self.github_webhook_secret = github_webhook_secret or os.environ.get(
             "BATUTA_GITHUB_WEBHOOK_SECRET", ""
@@ -86,23 +93,52 @@ class BatutaControlHttpServer:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.stop()
 
-    def _authenticate_request(self, headers: dict[str, str]) -> tuple[bool, ReviewerClaims | None]:
-        if not self.auth_token:
+    @staticmethod
+    def _extract_session_cookie(headers: dict[str, str]) -> str:
+        cookie_hdr = headers.get("cookie", "")
+        for part in cookie_hdr.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k.strip() == "batuta_session":
+                return v.strip()
+        return ""
+
+    def _verify_supplied_token(self, supplied: str) -> tuple[bool, ReviewerClaims | None]:
+        if not self.auth_token or not supplied:
             return False, None
-        auth = headers.get("authorization", "")
-        if not auth.lower().startswith("bearer "):
-            return False, None
-        supplied = auth[7:].strip()
         if supplied.startswith(ReviewerTokenManager.PREFIX):
             try:
-                claims = ReviewerTokenManager(self.auth_token).verify_token(supplied)
+                mgr = ReviewerTokenManager(
+                    self.auth_token, previous_secrets=self.previous_auth_tokens
+                )
+                claims = mgr.verify_token(
+                    supplied, revoked_check=self.service.audit_log.is_token_revoked
+                )
                 return True, claims
             except PermissionError:
                 return False, None
-        if not self.require_signed_reviewer_tokens and hmac.compare_digest(
-            supplied, self.auth_token
-        ):
-            return True, None
+        if not self.require_signed_reviewer_tokens:
+            for candidate in (self.auth_token, *self.previous_auth_tokens):
+                if hmac.compare_digest(supplied, candidate):
+                    return True, None
+        return False, None
+
+    def _authenticate_request(
+        self, headers: dict[str, str], method: str = "GET"
+    ) -> tuple[bool, ReviewerClaims | None]:
+        if not self.auth_token:
+            return False, None
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            return self._verify_supplied_token(auth[7:].strip())
+        cookie_tok = self._extract_session_cookie(headers)
+        if cookie_tok:
+            # Guard cookie-authenticated mutations against cross-site request forgery
+            if method != "GET":
+                origin = headers.get("origin", "")
+                host = headers.get("host", "")
+                if origin and host and host not in origin:
+                    return False, None
+            return self._verify_supplied_token(cookie_tok)
         return False, None
 
     def _is_authorized(self, headers: dict[str, str]) -> bool:
@@ -145,6 +181,40 @@ class BatutaControlHttpServer:
                 await self._send_json(writer, 200, {"status": "ok", "service": "batuta-control"})
                 return
 
+            if method == "POST" and path == "/api/v1/auth/session":
+                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                supplied_tok = str(body.get("token") or "").strip()
+                ok, session_claims = self._verify_supplied_token(supplied_tok)
+                if not ok:
+                    await self._send_json(writer, 401, {"error": "Invalid credentials"})
+                    return
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "authenticated": True,
+                        "sub": session_claims.sub if session_claims else "master",
+                        "role": session_claims.role if session_claims else "admin",
+                    },
+                    extra_headers={
+                        "Set-Cookie": (
+                            f"batuta_session={supplied_tok}; HttpOnly; SameSite=Strict; Path=/"
+                        )
+                    },
+                )
+                return
+
+            if method == "POST" and path == "/api/v1/auth/logout":
+                await self._send_json(
+                    writer,
+                    200,
+                    {"authenticated": False},
+                    extra_headers={
+                        "Set-Cookie": "batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
+                    },
+                )
+                return
+
             # GitHub Webhook route (HMAC-SHA256 authenticated)
             if method == "POST" and path == "/webhooks/github":
                 sig = headers.get("x-hub-signature-256")
@@ -162,8 +232,8 @@ class BatutaControlHttpServer:
                 await self._send_json(writer, 200, res)
                 return
 
-            # All MCP, SSE, and /api/v1/* routes require Bearer token
-            authorized, claims = self._authenticate_request(headers)
+            # All MCP, SSE, and /api/v1/* routes require Bearer token or HttpOnly session cookie
+            authorized, claims = self._authenticate_request(headers, method=method)
             if not authorized:
                 await self._send_json(writer, 401, {"error": "Unauthorized"})
                 return
@@ -388,7 +458,11 @@ class BatutaControlHttpServer:
 
     @staticmethod
     async def _send_bytes(
-        writer: asyncio.StreamWriter, status_code: int, body: bytes, content_type: str
+        writer: asyncio.StreamWriter,
+        status_code: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         reasons = {
             200: "OK",
@@ -404,18 +478,37 @@ class BatutaControlHttpServer:
             503: "Service Unavailable",
         }
         reason = reasons.get(status_code, "Unknown")
-        head = (
-            f"HTTP/1.1 {status_code} {reason}\r\n"
-            f"Content-Type: {content_type}\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n"
-        ).encode("latin-1")
+        header_lines = [
+            f"HTTP/1.1 {status_code} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body)}",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: no-referrer",
+        ]
+        if content_type.startswith("text/html"):
+            header_lines.append(
+                "Content-Security-Policy: default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+            )
+        if extra_headers:
+            for k, v in extra_headers.items():
+                header_lines.append(f"{k}: {v}")
+        header_lines.append("Connection: close")
+        head = ("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1")
         writer.write(head + body)
         await writer.drain()
 
     @classmethod
     async def _send_json(
-        cls, writer: asyncio.StreamWriter, status_code: int, body: dict[str, Any]
+        cls,
+        writer: asyncio.StreamWriter,
+        status_code: int,
+        body: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         encoded = json.dumps(body).encode("utf-8")
-        await cls._send_bytes(writer, status_code, encoded, "application/json")
+        await cls._send_bytes(
+            writer, status_code, encoded, "application/json", extra_headers=extra_headers
+        )

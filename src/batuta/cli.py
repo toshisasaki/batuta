@@ -942,6 +942,7 @@ def _cmd_token(args: argparse.Namespace) -> int:
         mgr = ReviewerTokenManager(secret)
         ttl_seconds = int(args.ttl_hours * 3600)
         tok = mgr.issue_token(args.reviewer, role=args.role, ttl_seconds=ttl_seconds)
+        claims = mgr.verify_token(tok)
         if args.format == "json":
             print(
                 json.dumps(
@@ -949,6 +950,8 @@ def _cmd_token(args: argparse.Namespace) -> int:
                         "event": "reviewer_token_issued",
                         "reviewer_identity": args.reviewer,
                         "role": args.role,
+                        "jti": claims.jti,
+                        "kid": claims.kid,
                         "ttl_seconds": ttl_seconds,
                         "token": tok,
                     },
@@ -957,6 +960,23 @@ def _cmd_token(args: argparse.Namespace) -> int:
             )
         else:
             print(tok)
+        return 0
+    if args.token_command == "revoke":
+        audit_log = create_audit_log(
+            args.audit_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+        )
+        audit_log.revoke_token(args.jti, revoked_by=args.reviewer, reason=args.reason or "")
+        print(
+            json.dumps(
+                {
+                    "event": "reviewer_token_revoked",
+                    "jti": args.jti,
+                    "revoked_by": args.reviewer,
+                    "reason": args.reason or "",
+                },
+                indent=2,
+            )
+        )
         return 0
     return 1
 
@@ -1194,6 +1214,13 @@ def build_parser() -> argparse.ArgumentParser:
     tok_issue.add_argument("--ttl-hours", type=float, default=24.0)
     tok_issue.add_argument("--auth-token", default=None)
     tok_issue.add_argument("--format", choices=["text", "json"], default="text")
+
+    tok_rev = tok_sub.add_parser("revoke", help="Revoke an issued reviewer token by jti")
+    tok_rev.add_argument("--jti", required=True)
+    tok_rev.add_argument("--reviewer", default="admin")
+    tok_rev.add_argument("--reason", default="")
+    tok_rev.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    tok_rev.add_argument("--postgres-dsn", default=None)
 
     sb_p = sub.add_parser("sandbox", help="Build and inspect sandbox container profiles")
     sb_sub = sb_p.add_subparsers(dest="sandbox_command", required=True)

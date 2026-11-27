@@ -76,6 +76,16 @@ class GovernanceAuditLog:
                 ON governance_audit_events (ticket_id, created_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    jti TEXT PRIMARY KEY,
+                    revoked_by TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    revoked_at TEXT NOT NULL
+                )
+                """
+            )
 
     def record_decision(
         self,
@@ -166,3 +176,21 @@ class GovernanceAuditLog:
             created_at=record.created_at,
         )
         return expected == record.attestation_sha256
+
+    def revoke_token(self, jti: str, *, revoked_by: str = "admin", reason: str = "") -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO revoked_tokens (jti, revoked_by, reason, revoked_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (jti.strip(), revoked_by.strip() or "admin", reason.strip(), now),
+            )
+
+    def is_token_revoked(self, jti: str) -> bool:
+        if not jti:
+            return False
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
+            return row is not None

@@ -847,6 +847,16 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                 ON batuta_governance_audit_events (ticket_id, created_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batuta_revoked_tokens (
+                    jti TEXT PRIMARY KEY,
+                    revoked_by TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    revoked_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def record_decision(
@@ -925,6 +935,31 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                     "SELECT * FROM batuta_governance_audit_events ORDER BY created_at ASC"
                 ).fetchall()
         return [AuditAttestationRecord(**r) for r in rows]
+
+    def revoke_token(self, jti: str, *, revoked_by: str = "admin", reason: str = "") -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._pg_connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO batuta_revoked_tokens (jti, revoked_by, reason, revoked_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (jti) DO UPDATE SET
+                    revoked_by = EXCLUDED.revoked_by,
+                    reason = EXCLUDED.reason,
+                    revoked_at = EXCLUDED.revoked_at
+                """,
+                (jti.strip(), revoked_by.strip() or "admin", reason.strip(), now),
+            )
+            conn.commit()
+
+    def is_token_revoked(self, jti: str) -> bool:
+        if not jti:
+            return False
+        with self._pg_connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM batuta_revoked_tokens WHERE jti = %s", (jti,)
+            ).fetchone()
+            return row is not None
 
 
 class PostgresKnowledgeStore(KnowledgeStore):
