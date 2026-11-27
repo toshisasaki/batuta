@@ -62,14 +62,20 @@ class ModelGatewayProxy:
     ) -> str:
         existing = self._sessions_by_id.get(session_id)
         active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
+        effective_ticket_id = (
+            ticket_id if ticket_id is not None else (existing.ticket_id if existing else None)
+        )
+        effective_thread_id = (
+            thread_id if thread_id is not None else (existing.thread_id if existing else None)
+        )
         routing = _SessionRouting(
             session_id=session_id,
             token=active_token,
             rank=rank,
             agent_name=agent_name,
             escalated_from_rank=escalated_from_rank,
-            ticket_id=ticket_id,
-            thread_id=thread_id,
+            ticket_id=effective_ticket_id,
+            thread_id=effective_thread_id,
         )
         self._sessions_by_id[session_id] = routing
         self._sessions_by_token[active_token] = routing

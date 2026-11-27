@@ -169,3 +169,87 @@ async def test_horizontal_failover_on_http_429_and_tcp_proxy(monkeypatch):
             assert meta.fallback_index == 1
             assert meta.resolved_provider == "anthropic"
             assert calls == ["openai/gpt-4o", "anthropic/claude-3-5-sonnet-20241022"]
+
+
+@pytest.mark.asyncio
+async def test_coding_harness_wires_ticket_telemetry_and_circuit_breaker_through_proxy(
+    tmp_path, monkeypatch
+):
+    from batuta.governance.circuit_breaker import TicketCircuitBreaker
+    from batuta.governance.config import CircuitBreakerConfig
+    from batuta.sandbox.manager import CommandResult, SandboxManager
+    from batuta.telemetry.store import TelemetryStore
+    from batuta.workers.coding_harness import HeadlessCodingHarness
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    registry = ModelRegistry("config/models.yaml")
+    telemetry = TelemetryStore(tmp_path / "tel.db")
+    breaker = TicketCircuitBreaker(
+        CircuitBreakerConfig(max_tokens_per_ticket=50, max_cost_usd_per_ticket=5.0),
+        telemetry,
+    )
+    registry.attach_telemetry(telemetry, breaker)
+
+    async def fake_acompletion(**kwargs):
+        return {
+            "id": "chatcmpl-metered-1",
+            "object": "chat.completion",
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 30, "total_tokens": 60},
+        }
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    async with ModelGatewayProxy(registry, socket_dir=None, tcp_port=0) as proxy:
+        mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+        session = mgr.provision("MET-1", str(tmp_path), "batuta/MET-1", driver="arapuca_process")
+        captured_env: dict[str, str] = {}
+
+        def fake_exec(session_id: str, cmd: list[str], env=None, timeout_seconds=None):
+            del session_id, timeout_seconds
+            if env:
+                captured_env.update(env)
+            return CommandResult(command=cmd, exit_code=0, stdout="ok", stderr="")
+
+        monkeypatch.setattr(mgr, "exec_in_sandbox", fake_exec)
+
+        harness = HeadlessCodingHarness()
+        harness.execute_patch(
+            ticket_id="MET-1",
+            title="Metered patch",
+            description="Patch app.py",
+            target_files=["app.py"],
+            current_rank=2,
+            attempt_number=1,
+            sandbox_manager=mgr,
+            session_id=session.sandbox_id,
+            model_registry=registry,
+            proxy=proxy,
+            thread_id="batuta-MET-1",
+        )
+
+        assert "OPENAI_API_KEY" in captured_env
+        assert "OPENAI_API_BASE" in captured_env
+
+        base_url = captured_env["OPENAI_API_BASE"].removesuffix("/v1")
+        token = captured_env["OPENAI_API_KEY"]
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            # First call exceeds max_tokens_per_ticket=50 -> recorded in telemetry, trips breaker
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "patch"}]},
+            )
+            assert resp.status_code == 502
+            assert "Circuit breaker tripped" in resp.text
+
+        usage = telemetry.get_ticket_usage("MET-1")
+        assert usage.total_tokens == 60
+        assert usage.span_count == 1

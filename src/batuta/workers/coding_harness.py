@@ -213,6 +213,7 @@ class HeadlessCodingHarness:
         escalated_from_rank: int | None = None,
         implementation_spec: dict[str, Any] | None = None,
         test_plan: dict[str, Any] | None = None,
+        thread_id: str | None = None,
     ) -> PatchExecutionResult:
         session = sandbox_manager._active_sessions[session_id]
         candidates = model_registry.get_candidates(current_rank)
@@ -239,6 +240,8 @@ class HeadlessCodingHarness:
                 escalated_from_rank=escalated_from_rank,
                 agent_name="implementer_coder",
                 token=session.proxy_token,
+                ticket_id=ticket_id,
+                thread_id=thread_id or f"batuta-{ticket_id}",
             )
             session.proxy_token = token
             container_url, host_url = parse_proxy_url(

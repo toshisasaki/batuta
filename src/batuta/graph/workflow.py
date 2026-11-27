@@ -615,6 +615,7 @@ def build_workflow_graph(
                     escalated_from_rank=state.get("escalated_from_rank"),
                     implementation_spec=state.get("implementation_spec"),
                     test_plan=state.get("test_plan"),
+                    thread_id=state["thread_id"],
                 )
         except CircuitBreakerTrippedError as exc:
             return _trip_breaker({**state, "sandbox_id": sandbox_id}, exc, "IMPLEMENT")
