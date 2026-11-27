@@ -1,4 +1,5 @@
 import asyncio
+import json
 import uuid
 from typing import Any, Literal
 
@@ -48,14 +49,52 @@ class BatutaControlService:
     def unsubscribe_events(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._event_subscribers.discard(q)
 
-    def publish_event(self, event_type: str, data: dict[str, Any]) -> None:
-        """Broadcasts an event to all active SSE subscribers without blocking."""
+    def publish_event(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        relay_cluster: bool = True,
+    ) -> None:
+        """Broadcasts an event to all active SSE subscribers (and Postgres LISTEN/NOTIFY if configured)."""
         message = {"event": event_type, "data": data}
         for q in list(self._event_subscribers):
             try:
                 q.put_nowait(message)
             except asyncio.QueueFull:
                 pass
+        if relay_cluster and hasattr(self.backlog_store, "notify_event"):
+            try:
+                self.backlog_store.notify_event(event_type, data)
+            except Exception:
+                pass
+
+    async def listen_cluster_events(
+        self,
+        postgres_dsn: str,
+        channel: str = "batuta_events",
+    ) -> None:
+        """Relays PostgreSQL LISTEN/NOTIFY cluster events onto local SSE subscriber queues."""
+        import psycopg
+
+        if not channel.replace("_", "").isalnum():
+            raise ValueError(f"Invalid PostgreSQL LISTEN channel: {channel}")
+        try:
+            async with await psycopg.AsyncConnection.connect(postgres_dsn, autocommit=True) as conn:
+                await conn.execute(f"LISTEN {channel}")
+                async for notify in conn.notifies():
+                    try:
+                        payload = json.loads(notify.payload)
+                        evt_type = str(payload.get("event") or "cluster_event")
+                        evt_data = payload.get("data")
+                        if isinstance(evt_data, dict):
+                            self.publish_event(evt_type, evt_data, relay_cluster=False)
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     def register_thread(self, thread_id: str) -> None:
         self._tracked_threads.add(thread_id)

@@ -124,6 +124,15 @@ class PostgresBacklogStore(BacklogStore):
                 ON batuta_backlog_tickets (status, track, priority_score DESC, created_at ASC)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batuta_control_flags (
+                    flag_key TEXT PRIMARY KEY,
+                    flag_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     @staticmethod
@@ -471,6 +480,39 @@ class PostgresBacklogStore(BacklogStore):
                 "SELECT * FROM batuta_backlog_tickets WHERE ticket_id = %s", (ticket_id,)
             ).fetchone()
             return self._dict_to_ticket(row) if row is not None else None
+
+    def set_control_flag(self, key: str, value: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._pg_connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO batuta_control_flags (flag_key, flag_value, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (flag_key) DO UPDATE SET
+                    flag_value = EXCLUDED.flag_value,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (key, value, now),
+            )
+            conn.commit()
+
+    def get_control_flag(self, key: str) -> str | None:
+        with self._pg_connect() as conn:
+            row = conn.execute(
+                "SELECT flag_value FROM batuta_control_flags WHERE flag_key = %s", (key,)
+            ).fetchone()
+            return str(row["flag_value"]) if row is not None else None
+
+    def notify_event(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        channel: str = "batuta_events",
+    ) -> None:
+        payload = json.dumps({"event": event_type, "data": data})[:7500]
+        with self._pg_connect() as conn:
+            conn.execute("SELECT pg_notify(%s, %s)", (channel, payload))
+            conn.commit()
 
 
 class PostgresTelemetryStore(TelemetryStore):

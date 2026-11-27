@@ -22,14 +22,31 @@ class PreemptionCoordinator:
     def trigger_track_a_preemption(self, ticket_id: str | None = None) -> None:
         del ticket_id
         self._manual_preempt_flag = True
+        if self.backlog_store is not None:
+            try:
+                self.backlog_store.set_control_flag("manual_preempt_track_b", "1")
+            except Exception:
+                pass
 
     def clear_preemption_flag(self) -> None:
         self._manual_preempt_flag = False
+        if self.backlog_store is not None:
+            try:
+                self.backlog_store.set_control_flag("manual_preempt_track_b", "0")
+            except Exception:
+                pass
 
     def should_preempt_track_b(self) -> bool:
         if self._manual_preempt_flag:
             return True
-        return bool(self.backlog_store is not None and self.backlog_store.has_queued_track_a())
+        if self.backlog_store is not None:
+            try:
+                if self.backlog_store.get_control_flag("manual_preempt_track_b") == "1":
+                    return True
+            except Exception:
+                pass
+            return bool(self.backlog_store.has_queued_track_a())
+        return False
 
 
 class DualTrackScheduler:

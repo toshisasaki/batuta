@@ -248,3 +248,49 @@ def test_stale_in_progress_lease_recovery_and_heartbeat(tmp_path: Path) -> None:
     assert refreshed is not None
     assert refreshed.status == "QUEUED"
     assert refreshed.claimed_by is None
+
+
+@pytest.mark.asyncio
+async def test_cross_process_preemption_and_worker_sse_event_broadcast(tmp_path: Path) -> None:
+    from batuta.backlog.scheduler import PreemptionCoordinator
+
+    db_path = tmp_path / "shared_backlog.db"
+    store_a = BacklogStore(db_path)
+    store_b = BacklogStore(db_path)
+
+    coord_serve = PreemptionCoordinator(store_a)
+    coord_worker = PreemptionCoordinator(store_b)
+    assert coord_worker.should_preempt_track_b() is False
+
+    # Process A (batuta serve) triggers manual preemption -> Process B (batuta worker) sees it
+    coord_serve.trigger_track_a_preemption()
+    assert coord_worker.should_preempt_track_b() is True
+
+    coord_serve.clear_preemption_flag()
+    assert coord_worker.should_preempt_track_b() is False
+
+    # Worker completion broadcasts live SSE events via service.publish_event
+    _, scheduler, _, graph, service = _build_env(tmp_path)
+    queue = service.subscribe_events()
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="SSE-WRK-1",
+            source="HUMAN_CLI",
+            title="Broadcast worker cycle",
+            description="Emit SSE event when worker finishes",
+            repo_url=str(tmp_path),
+            target_files=["src/a.py"],
+            labels=["type:feature"],
+        )
+    )
+    await run_worker_loop(
+        scheduler,
+        graph,
+        poll_interval=0.01,
+        max_cycles=1,
+        on_cycle_complete=lambda out: service.publish_event("worker_cycle_complete", out),
+    )
+    evt = queue.get_nowait()
+    assert evt["event"] == "worker_cycle_complete"
+    assert evt["data"]["ticket_id"] == "SSE-WRK-1"
+    service.unsubscribe_events(queue)

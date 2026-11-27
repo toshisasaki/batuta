@@ -698,7 +698,20 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
                 )
                 worker_task: asyncio.Task[list[dict[str, Any]]] | None = None
+                listener_task: asyncio.Task[None] | None = None
                 gov_cfg = load_governance_config(args.governance_config)
+
+                def _broadcast_worker_cycle(outcome: dict[str, Any]) -> None:
+                    summary_payload = {
+                        "ticket_id": outcome.get("ticket_id"),
+                        "track": outcome.get("track"),
+                        "queue_status": outcome.get("queue_status"),
+                        "pr_url": outcome.get("pr_url"),
+                    }
+                    service.publish_event("worker_cycle_complete", summary_payload)
+                    if outcome.get("queue_status") == "ESCALATED_HITL":
+                        service.publish_event("hitl_interrupt", summary_payload)
+
                 async with BatutaControlHttpServer(
                     service,
                     host=args.host,
@@ -707,12 +720,18 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     github_sync=gh_sync,
                     require_signed_reviewer_tokens=gov_cfg.control_server.require_signed_reviewer_tokens,
                 ) as server:
+                    effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+                    if effective_pg_dsn:
+                        listener_task = asyncio.create_task(
+                            service.listen_cluster_events(effective_pg_dsn)
+                        )
                     if args.with_worker:
                         worker_task = asyncio.create_task(
                             run_worker_loop(
                                 scheduler,
                                 graph,
                                 poll_interval=args.poll_interval,
+                                on_cycle_complete=_broadcast_worker_cycle,
                             )
                         )
                     print(
@@ -730,9 +749,10 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     try:
                         await asyncio.Event().wait()
                     finally:
-                        if worker_task is not None:
-                            worker_task.cancel()
-                            await asyncio.gather(worker_task, return_exceptions=True)
+                        for bg in (worker_task, listener_task):
+                            if bg is not None:
+                                bg.cancel()
+                                await asyncio.gather(bg, return_exceptions=True)
     finally:
         shutil.rmtree(socket_dir, ignore_errors=True)
     return 0

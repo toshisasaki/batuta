@@ -109,6 +109,15 @@ class BacklogStore:
                 ON backlog_tickets (github_issue_number)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batuta_control_flags (
+                    flag_key TEXT PRIMARY KEY,
+                    flag_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
     @staticmethod
     def _row_to_ticket(row: sqlite3.Row) -> BacklogTicket:
@@ -467,3 +476,21 @@ class BacklogStore:
                 "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (ticket_id,)
             ).fetchone()
             return self._row_to_ticket(row) if row is not None else None
+
+    def set_control_flag(self, key: str, value: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO batuta_control_flags (flag_key, flag_value, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (key, value, now),
+            )
+
+    def get_control_flag(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT flag_value FROM batuta_control_flags WHERE flag_key = ?", (key,)
+            ).fetchone()
+            return str(row["flag_value"]) if row is not None else None
