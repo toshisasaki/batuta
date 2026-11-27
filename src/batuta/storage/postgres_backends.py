@@ -506,7 +506,9 @@ class PostgresTelemetryStore(TelemetryStore):
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
-                SELECT COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                SELECT COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
                        COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
                        COUNT(*) AS span_count
                 FROM batuta_telemetry_spans
@@ -516,6 +518,8 @@ class PostgresTelemetryStore(TelemetryStore):
             ).fetchone()
         return TicketBudgetSnapshot(
             ticket_id=ticket_id,
+            prompt_tokens=int(row["prompt_tokens"]) if row else 0,
+            completion_tokens=int(row["completion_tokens"]) if row else 0,
             total_tokens=int(row["total_tokens"]) if row else 0,
             total_cost_usd=float(row["total_cost_usd"]) if row else 0.0,
             span_count=int(row["span_count"]) if row else 0,
@@ -557,59 +561,129 @@ class PostgresTelemetryStore(TelemetryStore):
                 ).fetchall()
         return [SpanRecord(**r) for r in rows]
 
-    def export_to_jsonl(self, output_path: str | Path, ticket_id: str | None = None) -> int:
+    def export_to_jsonl(
+        self, output_path: str | Path, ticket_id: str | None = None, batch_size: int = 5000
+    ) -> int:
         exporter = JsonlFileExporter(output_path)
-        spans = self.list_spans(ticket_id=ticket_id, limit=10000)
-        for sp in spans:
-            exporter.export_span(sp)
-        return len(spans)
+        exported = 0
+        offset = 0
+        with self._pg_connect() as conn:
+            while True:
+                if ticket_id:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM batuta_telemetry_spans
+                        WHERE ticket_id = %s
+                        ORDER BY started_at ASC
+                        LIMIT %s OFFSET %s
+                        """,
+                        (ticket_id, batch_size, offset),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM batuta_telemetry_spans
+                        ORDER BY started_at ASC
+                        LIMIT %s OFFSET %s
+                        """,
+                        (batch_size, offset),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    exporter.export_span(SpanRecord(**row))
+                exported += len(rows)
+                if len(rows) < batch_size:
+                    break
+                offset += batch_size
+        return exported
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:
-        spans = self.list_spans(limit=10000)
-        tickets = {s.ticket_id for s in spans}
-        total_tokens = sum(s.total_tokens for s in spans)
-        total_cost = sum(s.estimated_cost_usd for s in spans)
-        saved_tokens = sum(s.estimated_tokens_saved for s in spans)
         today_prefix = datetime.now(UTC).date().isoformat()
-        daily_cost = sum(
-            s.estimated_cost_usd for s in spans if s.started_at.startswith(today_prefix)
-        )
+        with self._pg_connect() as conn:
+            totals = conn.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT ticket_id) AS tickets,
+                    COUNT(*) AS spans,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost,
+                    COALESCE(SUM(estimated_tokens_saved), 0) AS tokens_saved,
+                    COALESCE(
+                        SUM(CASE WHEN started_at LIKE %s THEN estimated_cost_usd ELSE 0.0 END),
+                        0.0
+                    ) AS daily_cost
+                FROM batuta_telemetry_spans
+                """,
+                (f"{today_prefix}%",),
+            ).fetchone()
 
-        debate_spans = [s for s in spans if s.phase == "DEBATE"]
-        debate_tickets = {s.ticket_id for s in debate_spans}
-        avg_turns = (len(debate_spans) / len(debate_tickets)) if debate_tickets else 0.0
-        deadlocks = sum(1 for s in debate_spans if s.status == "HITL_PAUSED")
-        deadlock_rate = (deadlocks / len(debate_tickets)) if debate_tickets else 0.0
-
-        verify_spans = [s for s in spans if s.phase == "VERIFY"]
-        verify_ok = sum(1 for s in verify_spans if s.status == "OK")
-        verify_pass_rate = (verify_ok / len(verify_spans)) if verify_spans else 0.0
-
-        by_role: dict[str, dict[str, Any]] = {}
-        for s in spans:
-            bucket = by_role.setdefault(
-                s.agent_role,
-                {"spans": 0, "tokens": 0, "cost_usd": 0.0, "ok_count": 0, "err_count": 0},
-            )
-            bucket["spans"] += 1
-            bucket["tokens"] += s.total_tokens
-            bucket["cost_usd"] = round(bucket["cost_usd"] + s.estimated_cost_usd, 6)
-            if s.status == "OK":
-                bucket["ok_count"] += 1
+            debate_rows = conn.execute(
+                """
+                SELECT ticket_id, COUNT(*) AS turns,
+                       SUM(CASE WHEN status IN ('ERROR', 'HITL_PAUSED') THEN 1 ELSE 0 END) AS failed
+                FROM batuta_telemetry_spans
+                WHERE phase = 'DEBATE'
+                GROUP BY ticket_id
+                """
+            ).fetchall()
+            if debate_rows:
+                avg_turns = sum(int(r["turns"]) for r in debate_rows) / len(debate_rows)
+                deadlock_rate = sum(1 for r in debate_rows if int(r["failed"] or 0) > 0) / len(
+                    debate_rows
+                )
             else:
-                bucket["err_count"] += 1
+                avg_turns = 0.0
+                deadlock_rate = 0.0
+
+            verif = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'OK' THEN 1 ELSE 0 END) AS passed
+                FROM batuta_telemetry_spans
+                WHERE phase = 'VERIFY'
+                """
+            ).fetchone()
+            v_total = int(verif["total"] or 0) if verif else 0
+            v_passed = int(verif["passed"] or 0) if verif else 0
+            verify_pass_rate = (v_passed / v_total) if v_total > 0 else 1.0
+
+            role_rows = conn.execute(
+                """
+                SELECT
+                    agent_role,
+                    COUNT(*) AS spans,
+                    COALESCE(SUM(total_tokens), 0) AS tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd,
+                    SUM(CASE WHEN status = 'OK' THEN 1 ELSE 0 END) AS ok_count,
+                    SUM(CASE WHEN status != 'OK' THEN 1 ELSE 0 END) AS err_count
+                FROM batuta_telemetry_spans
+                GROUP BY agent_role
+                """
+            ).fetchall()
+            by_role: dict[str, dict[str, float | int]] = {
+                str(r["agent_role"]): {
+                    "spans": int(r["spans"]),
+                    "tokens": int(r["tokens"]),
+                    "cost_usd": round(float(r["cost_usd"]), 6),
+                    "ok_count": int(r["ok_count"] or 0),
+                    "err_count": int(r["err_count"] or 0),
+                }
+                for r in role_rows
+            }
 
         return TelemetryDashboardMetrics(
-            total_tickets_tracked=len(tickets),
-            total_spans=len(spans),
-            total_tokens=total_tokens,
-            total_cost_usd=round(total_cost, 6),
-            daily_cost_usd=round(daily_cost, 6),
+            total_tickets_tracked=int(totals["tickets"] or 0) if totals else 0,
+            total_spans=int(totals["spans"] or 0) if totals else 0,
+            total_tokens=int(totals["total_tokens"] or 0) if totals else 0,
+            total_cost_usd=round(float(totals["total_cost"] or 0.0), 6) if totals else 0.0,
+            daily_cost_usd=round(float(totals["daily_cost"] or 0.0), 6) if totals else 0.0,
             debate_average_turns=round(avg_turns, 2),
             debate_deadlock_rate=round(deadlock_rate, 4),
             verification_pass_rate=round(verify_pass_rate, 4),
-            estimated_tokens_saved_by_hydration=saved_tokens,
-            by_role=by_role,
+            estimated_tokens_saved_by_hydration=int(totals["tokens_saved"] or 0) if totals else 0,
+            by_agent_role=by_role,
         )
 
 

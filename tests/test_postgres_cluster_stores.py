@@ -169,3 +169,83 @@ def test_postgres_stores_share_connection_pool_and_close_cleanly(monkeypatch) ->
 
     pg_mod.close_all_pg_pools()
     assert created_pools[0].closed is True
+
+
+def test_postgres_telemetry_sql_aggregations_and_by_agent_role_schema(monkeypatch) -> None:
+    executed_sql: list[str] = []
+
+    class _AggCursor:
+        def __init__(self, sql: str) -> None:
+            self.sql = sql
+
+        def fetchone(self) -> dict[str, Any]:
+            if "prompt_tokens" in self.sql:
+                return {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 80,
+                    "total_tokens": 200,
+                    "total_cost_usd": 0.012,
+                    "span_count": 2,
+                }
+            if "COUNT(DISTINCT ticket_id)" in self.sql:
+                return {
+                    "tickets": 12,
+                    "spans": 15000,
+                    "total_tokens": 900000,
+                    "total_cost": 4.25,
+                    "tokens_saved": 30000,
+                    "daily_cost": 1.15,
+                }
+            if "phase = 'VERIFY'" in self.sql:
+                return {"total": 10, "passed": 8}
+            return {}
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            if "GROUP BY ticket_id" in self.sql:
+                return [{"ticket_id": "T-1", "turns": 4, "failed": 0}]
+            if "GROUP BY agent_role" in self.sql:
+                return [
+                    {
+                        "agent_role": "implementer_coder",
+                        "spans": 50,
+                        "tokens": 500000,
+                        "cost_usd": 2.5,
+                        "ok_count": 48,
+                        "err_count": 2,
+                    }
+                ]
+            return []
+
+    class _AggConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> _AggCursor:
+            del params
+            executed_sql.append(sql)
+            return _AggCursor(sql)
+
+        def commit(self) -> None:
+            return None
+
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kw: _AggConn())
+    store = PostgresTelemetryStore(
+        "postgresql://batuta:pass@localhost:5432/batuta", auto_init=False
+    )
+
+    snap = store.get_ticket_usage("T-1")
+    assert snap.prompt_tokens == 120
+    assert snap.completion_tokens == 80
+    assert snap.total_tokens == 200
+
+    metrics = store.get_dashboard_metrics()
+    assert metrics.total_spans == 15000
+    assert metrics.daily_cost_usd == 1.15
+    assert metrics.verification_pass_rate == 0.8
+    assert "implementer_coder" in metrics.by_agent_role
+    assert metrics.by_agent_role["implementer_coder"]["tokens"] == 500000
+    assert any("GROUP BY agent_role" in s for s in executed_sql)
+    assert not any("LIMIT 10000" in s for s in executed_sql)
