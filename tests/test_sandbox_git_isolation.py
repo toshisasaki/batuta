@@ -138,3 +138,25 @@ def test_coding_harness_detects_and_blocks_dot_git_tampering(tmp_path: Path, mon
     assert result.ready_for_verification is False
     assert any("SECURITY_BLOCKER" in b for b in result.unresolved_blockers)
     assert not (ws / ".git" / "hooks" / "pre-push").exists()
+
+
+def test_docker_sandbox_sets_gotmpdir_and_supports_host_uid_mapping(tmp_path: Path) -> None:
+    mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+    session = mgr.provision("UID-1", str(tmp_path), "batuta/UID-1", driver="docker")
+    cmd = mgr.build_command(session, ["go", "test", "./..."])
+
+    assert "--tmpfs=/tmp:rw,noexec,nosuid,size=512m" in cmd
+    assert "GOTMPDIR=/home/batuta/.cache/go-tmp" in cmd
+    assert "CARGO_TARGET_DIR=/home/batuta/.cache/cargo-target" in cmd
+
+    # Configure user="host" and verify uid/gid align across --user and /home/batuta tmpfs
+    mgr.config["drivers"]["docker"]["user"] = "host"
+    host_cmd = mgr.build_command(session, ["pytest"])
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        expected_uid = str(os.getuid())
+        expected_gid = str(os.getgid())
+        assert f"--user={expected_uid}:{expected_gid}" in host_cmd
+        assert (
+            f"--tmpfs=/home/batuta:rw,nosuid,size=512m,uid={expected_uid},gid={expected_gid}"
+            in host_cmd
+        )

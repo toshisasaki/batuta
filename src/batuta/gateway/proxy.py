@@ -99,6 +99,7 @@ class ModelGatewayProxy:
             and hasattr(asyncio, "start_unix_server")
         ):
             self.socket_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.socket_dir, 0o755)
             if self.socket_path.exists():
                 self.socket_path.unlink()
             self._unix_server = await asyncio.start_unix_server(

@@ -166,7 +166,45 @@ class SandboxManager:
             text=True,
             check=True,
         )
+        self._align_workspace_permissions(ws_path)
         return ws_path
+
+    @staticmethod
+    def _resolve_docker_user(driver_cfg: dict[str, object]) -> tuple[str, str, str]:
+        raw = str(driver_cfg.get("user", "10001:10001")).strip()
+        if raw.lower() in ("host", "auto") and hasattr(os, "getuid") and hasattr(os, "getgid"):
+            uid_s = str(os.getuid())
+            gid_s = str(os.getgid())
+            return f"{uid_s}:{gid_s}", uid_s, gid_s
+        if ":" in raw:
+            uid_s, gid_s = raw.split(":", 1)
+            return raw, uid_s or "10001", gid_s or "10001"
+        return "10001:10001", "10001", "10001"
+
+    def _align_workspace_permissions(self, ws_path: str) -> None:
+        """Grants non-.git write access on ephemeral clones when container UID differs from host."""
+        if os.name != "posix" or not hasattr(os, "getuid"):
+            return
+        docker_cfg = (self.config.get("drivers") or {}).get("docker") or {}
+        _, uid_s, _ = self._resolve_docker_user(docker_cfg)
+        if uid_s == str(os.getuid()):
+            return
+        root = Path(ws_path)
+        try:
+            os.chmod(root, 0o777)
+            for dirpath, dirnames, filenames in os.walk(root):
+                if ".git" in dirnames:
+                    dirnames.remove(".git")
+                for dname in dirnames:
+                    p = Path(dirpath) / dname
+                    if not p.is_symlink():
+                        os.chmod(p, p.stat().st_mode | 0o777)
+                for fname in filenames:
+                    p = Path(dirpath) / fname
+                    if not p.is_symlink():
+                        os.chmod(p, p.stat().st_mode | 0o666)
+        except OSError:
+            pass
 
     def provision(
         self,
@@ -204,6 +242,7 @@ class SandboxManager:
 
         if session.driver == "docker":
             runtime = self._resolve_docker_runtime()
+            user_arg, uid_s, gid_s = self._resolve_docker_user(driver_cfg)
             cpus = str(resources.get("cpus", 2.0))
             memory = str(resources.get("memory", "4g"))
             pids_limit = str(resources.get("pids_limit", 256))
@@ -217,15 +256,19 @@ class SandboxManager:
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true",
-                f"--user={driver_cfg.get('user', '10001:10001')}",
+                f"--user={user_arg}",
                 f"--cpus={cpus}",
                 f"--memory={memory}",
                 f"--memory-swap={memory}",
                 f"--pids-limit={pids_limit}",
                 "--tmpfs=/tmp:rw,noexec,nosuid,size=512m",
-                "--tmpfs=/home/batuta:rw,nosuid,size=512m,uid=10001,gid=10001",
+                f"--tmpfs=/home/batuta:rw,nosuid,size=512m,uid={uid_s},gid={gid_s}",
                 "-e",
                 "HOME=/home/batuta",
+                "-e",
+                "GOTMPDIR=/home/batuta/.cache/go-tmp",
+                "-e",
+                "CARGO_TARGET_DIR=/home/batuta/.cache/cargo-target",
                 "-e",
                 f"BATUTA_BRANCH={session.branch_name}",
                 "-v",
