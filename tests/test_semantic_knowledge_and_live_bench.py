@@ -126,3 +126,45 @@ def test_live_benchmark_replay_collects_metrics_and_writes_overrides_yaml(tmp_pa
     written = yaml.safe_load(overrides_out.read_text(encoding="utf-8"))
     assert "agent_overrides" in written
     assert written["agent_overrides"]["implementer_coder"]["min_rank"] == 1
+
+
+def test_live_benchmark_case_attaches_model_gateway_proxy(tmp_path: Path, monkeypatch) -> None:
+    from batuta.benchmark.schemas import BenchmarkCase, RoutingProfileConfig
+    from batuta.graph import workflow as wf_mod
+
+    seen_proxies = []
+    orig_build = wf_mod.build_workflow_graph
+
+    def _spy_build(deps, checkpointer=None, options=None):
+        seen_proxies.append(deps.proxy)
+        return orig_build(deps, checkpointer=checkpointer, options=options)
+
+    monkeypatch.setattr(wf_mod, "build_workflow_graph", _spy_build)
+
+    registry = ModelRegistry("config/models.yaml")
+    runner = BenchmarkSuiteRunner(registry)
+    case = BenchmarkCase(
+        case_id="BENCH-PROXY-1",
+        title="Proxy wiring smoke",
+        complexity="LOW",
+        description="Verify live replay attaches proxy",
+        repo_url=str(tmp_path),
+        target_files=["app.py"],
+        min_capable_rank=1,
+    )
+    profile = RoutingProfileConfig(
+        profile_name="smoke",
+        initial_implementer_rank=1,
+        max_attempts=1,
+    )
+    passed, attempts, _, _, _ = runner._execute_case_live(
+        case,
+        profile,
+        sandbox_config="config/sandbox.yaml",
+        governance_config="config/governance.yaml",
+        dry_run_sandbox=True,
+    )
+    assert passed is True
+    assert attempts == 1
+    assert len(seen_proxies) == 1
+    assert seen_proxies[0] is not None
