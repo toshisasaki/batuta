@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -37,6 +37,9 @@ class BacklogTicket(BaseModel):
     thread_id: str
     pr_url: str | None = None
     preempted_count: int = 0
+    claimed_by: str | None = None
+    claimed_at: str | None = None
+    heartbeat_at: str | None = None
     embedding: list[float] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -77,12 +80,23 @@ class BacklogStore:
                     thread_id TEXT NOT NULL,
                     pr_url TEXT,
                     preempted_count INTEGER NOT NULL DEFAULT 0,
+                    claimed_by TEXT,
+                    claimed_at TEXT,
+                    heartbeat_at TEXT,
+                    prior_status_before_claim TEXT,
                     embedding_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(backlog_tickets)").fetchall()
+            }
+            for col in ("claimed_by", "claimed_at", "heartbeat_at", "prior_status_before_claim"):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE backlog_tickets ADD COLUMN {col} TEXT")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_backlog_sched
@@ -98,6 +112,7 @@ class BacklogStore:
 
     @staticmethod
     def _row_to_ticket(row: sqlite3.Row) -> BacklogTicket:
+        keys = set(row.keys())
         return BacklogTicket(
             ticket_id=row["ticket_id"],
             track=row["track"],
@@ -115,6 +130,9 @@ class BacklogStore:
             thread_id=row["thread_id"],
             pr_url=row["pr_url"],
             preempted_count=int(row["preempted_count"]),
+            claimed_by=row["claimed_by"] if "claimed_by" in keys else None,
+            claimed_at=row["claimed_at"] if "claimed_at" in keys else None,
+            heartbeat_at=row["heartbeat_at"] if "heartbeat_at" in keys else None,
             embedding=json.loads(row["embedding_json"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -210,7 +228,9 @@ class BacklogStore:
             ).fetchone()
             return self._row_to_ticket(row) if row is not None else None
 
-    def claim_next_runnable(self) -> tuple[BacklogTicket, TicketQueueStatus] | None:
+    def claim_next_runnable(
+        self, worker_id: str | None = None
+    ) -> tuple[BacklogTicket, TicketQueueStatus] | None:
         """Atomically claims highest-priority runnable ticket and returns (ticket, prior_status)."""
         conn = self._connect()
         try:
@@ -233,8 +253,17 @@ class BacklogStore:
             prior_status: TicketQueueStatus = row["status"]
             now = datetime.now(UTC).isoformat()
             conn.execute(
-                "UPDATE backlog_tickets SET status = 'IN_PROGRESS', updated_at = ? WHERE ticket_id = ?",
-                (now, row["ticket_id"]),
+                """
+                UPDATE backlog_tickets
+                SET status = 'IN_PROGRESS',
+                    claimed_by = ?,
+                    claimed_at = ?,
+                    heartbeat_at = ?,
+                    prior_status_before_claim = ?,
+                    updated_at = ?
+                WHERE ticket_id = ?
+                """,
+                (worker_id or "local-worker", now, now, prior_status, now, row["ticket_id"]),
             )
             updated_row = conn.execute(
                 "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (row["ticket_id"],)
@@ -248,6 +277,71 @@ class BacklogStore:
         finally:
             conn.close()
 
+    def heartbeat_ticket(self, ticket_id: str, worker_id: str) -> bool:
+        """Refreshes the lease heartbeat for an actively executing IN_PROGRESS ticket."""
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE backlog_tickets
+                SET heartbeat_at = ?, updated_at = ?
+                WHERE ticket_id = ? AND status = 'IN_PROGRESS' AND claimed_by = ?
+                """,
+                (now, now, ticket_id, worker_id),
+            )
+            return cur.rowcount > 0
+
+    def reap_stale_leases(
+        self,
+        lease_ttl_seconds: float = 900.0,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Requeues IN_PROGRESS tickets whose worker heartbeat has expired past lease_ttl_seconds."""
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(seconds=lease_ttl_seconds)).isoformat()
+        now_iso = ref_time.isoformat()
+        recovered: list[str] = []
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT ticket_id, prior_status_before_claim
+                FROM backlog_tickets
+                WHERE status = 'IN_PROGRESS'
+                  AND COALESCE(heartbeat_at, claimed_at, updated_at) < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                tid = str(r["ticket_id"])
+                restore = (
+                    str(r["prior_status_before_claim"])
+                    if r["prior_status_before_claim"] in ("QUEUED", "PAUSED_PREEMPTED")
+                    else "QUEUED"
+                )
+                conn.execute(
+                    """
+                    UPDATE backlog_tickets
+                    SET status = ?,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (restore, now_iso, tid),
+                )
+                recovered.append(tid)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return recovered
+
     def mark_preempted(self, ticket_id: str) -> None:
         now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
@@ -256,6 +350,10 @@ class BacklogStore:
                 UPDATE backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
                     preempted_count = preempted_count + 1,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
                     updated_at = ?
                 WHERE ticket_id = ?
                 """,
@@ -274,7 +372,13 @@ class BacklogStore:
                 conn.execute(
                     """
                     UPDATE backlog_tickets
-                    SET status = ?, pr_url = ?, updated_at = ?
+                    SET status = ?,
+                        pr_url = ?,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = ?
                     WHERE ticket_id = ?
                     """,
                     (status, pr_url, now, ticket_id),
@@ -283,7 +387,12 @@ class BacklogStore:
                 conn.execute(
                     """
                     UPDATE backlog_tickets
-                    SET status = ?, updated_at = ?
+                    SET status = ?,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = ?
                     WHERE ticket_id = ?
                     """,
                     (status, now, ticket_id),

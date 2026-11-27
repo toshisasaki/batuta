@@ -212,3 +212,39 @@ async def test_async_only_checkpointer_works_across_worker_stdio_and_service(tmp
         resp["result"]["structuredContent"]["pending_approvals"][0]["thread_id"]
         == "batuta-ORPHAN-1"
     )
+
+
+def test_stale_in_progress_lease_recovery_and_heartbeat(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    backlog, scheduler, _, _, _ = _build_env(tmp_path)
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="LEASE-1",
+            source="HUMAN_CLI",
+            title="Stale worker lease test",
+            description="Ensure crashed workers release IN_PROGRESS leases",
+            repo_url=str(tmp_path),
+            target_files=["src/a.py"],
+            labels=["type:feature"],
+        )
+    )
+    claimed = backlog.claim_next_runnable(worker_id="dead-worker-1")
+    assert claimed is not None
+    ticket, _ = claimed
+    assert ticket.claimed_by == "dead-worker-1"
+    assert ticket.heartbeat_at is not None
+
+    # Active heartbeat prevents premature reaping
+    assert backlog.heartbeat_ticket("LEASE-1", "dead-worker-1") is True
+    assert backlog.reap_stale_leases(lease_ttl_seconds=60.0) == []
+
+    # Simulate 20-minute-old heartbeat -> reaped cleanly back to QUEUED
+    future_now = datetime.now(UTC) + timedelta(minutes=20)
+    recovered = backlog.reap_stale_leases(lease_ttl_seconds=60.0, now=future_now)
+    assert recovered == ["LEASE-1"]
+
+    refreshed = backlog.get_ticket("LEASE-1")
+    assert refreshed is not None
+    assert refreshed.status == "QUEUED"
+    assert refreshed.claimed_by is None

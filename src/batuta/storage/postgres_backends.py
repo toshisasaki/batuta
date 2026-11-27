@@ -2,7 +2,7 @@ import atexit
 import json
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -102,12 +102,20 @@ class PostgresBacklogStore(BacklogStore):
                     thread_id TEXT NOT NULL,
                     pr_url TEXT,
                     preempted_count INTEGER NOT NULL DEFAULT 0,
+                    claimed_by TEXT,
+                    claimed_at TEXT,
+                    heartbeat_at TEXT,
+                    prior_status_before_claim TEXT,
                     embedding_json JSONB NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            for col in ("claimed_by", "claimed_at", "heartbeat_at", "prior_status_before_claim"):
+                conn.execute(
+                    f"ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS {col} TEXT"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_pg_backlog_sched
@@ -139,6 +147,9 @@ class PostgresBacklogStore(BacklogStore):
             thread_id=row["thread_id"],
             pr_url=row["pr_url"],
             preempted_count=int(row["preempted_count"]),
+            claimed_by=row.get("claimed_by"),
+            claimed_at=row.get("claimed_at"),
+            heartbeat_at=row.get("heartbeat_at"),
             embedding=embedding,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -249,8 +260,11 @@ class PostgresBacklogStore(BacklogStore):
             ).fetchone()
             return self._dict_to_ticket(row) if row is not None else None
 
-    def claim_next_runnable(self) -> tuple[BacklogTicket, TicketQueueStatus] | None:
+    def claim_next_runnable(
+        self, worker_id: str | None = None
+    ) -> tuple[BacklogTicket, TicketQueueStatus] | None:
         now = datetime.now(UTC).isoformat()
+        effective_worker = worker_id or "pg-worker"
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
@@ -266,18 +280,68 @@ class PostgresBacklogStore(BacklogStore):
                     LIMIT 1
                 )
                 UPDATE batuta_backlog_tickets AS b
-                SET status = 'IN_PROGRESS', updated_at = %s
+                SET status = 'IN_PROGRESS',
+                    claimed_by = %s,
+                    claimed_at = %s,
+                    heartbeat_at = %s,
+                    prior_status_before_claim = next_ticket.prior_status,
+                    updated_at = %s
                 FROM next_ticket
                 WHERE b.ticket_id = next_ticket.ticket_id
                 RETURNING b.*, next_ticket.prior_status
                 """,
-                (now,),
+                (effective_worker, now, now, now),
             ).fetchone()
             conn.commit()
             if row is None:
                 return None
             prior_status: TicketQueueStatus = row["prior_status"]
             return self._dict_to_ticket(row), prior_status
+
+    def heartbeat_ticket(self, ticket_id: str, worker_id: str) -> bool:
+        now = datetime.now(UTC).isoformat()
+        with self._pg_connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE batuta_backlog_tickets
+                SET heartbeat_at = %s, updated_at = %s
+                WHERE ticket_id = %s AND status = 'IN_PROGRESS' AND claimed_by = %s
+                """,
+                (now, now, ticket_id, worker_id),
+            )
+            conn.commit()
+            return bool(getattr(cur, "rowcount", 0))
+
+    def reap_stale_leases(
+        self,
+        lease_ttl_seconds: float = 900.0,
+        now: datetime | None = None,
+    ) -> list[str]:
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(seconds=lease_ttl_seconds)).isoformat()
+        now_iso = ref_time.isoformat()
+        with self._pg_connect() as conn:
+            rows = conn.execute(
+                """
+                UPDATE batuta_backlog_tickets
+                SET status = CASE
+                        WHEN prior_status_before_claim IN ('QUEUED', 'PAUSED_PREEMPTED')
+                            THEN prior_status_before_claim
+                        ELSE 'QUEUED'
+                    END,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
+                    updated_at = %s
+                WHERE status = 'IN_PROGRESS'
+                  AND COALESCE(heartbeat_at, claimed_at, updated_at) < %s
+                RETURNING ticket_id
+                """,
+                (now_iso, cutoff),
+            ).fetchall()
+            conn.commit()
+        return [str(r["ticket_id"]) for r in rows]
 
     def mark_preempted(self, ticket_id: str) -> None:
         now = datetime.now(UTC).isoformat()
@@ -287,6 +351,10 @@ class PostgresBacklogStore(BacklogStore):
                 UPDATE batuta_backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
                     preempted_count = preempted_count + 1,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
                     updated_at = %s
                 WHERE ticket_id = %s
                 """,
@@ -306,7 +374,13 @@ class PostgresBacklogStore(BacklogStore):
                 conn.execute(
                     """
                     UPDATE batuta_backlog_tickets
-                    SET status = %s, pr_url = %s, updated_at = %s
+                    SET status = %s,
+                        pr_url = %s,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = %s
                     WHERE ticket_id = %s
                     """,
                     (status, pr_url, now, ticket_id),
@@ -315,7 +389,12 @@ class PostgresBacklogStore(BacklogStore):
                 conn.execute(
                     """
                     UPDATE batuta_backlog_tickets
-                    SET status = %s, updated_at = %s
+                    SET status = %s,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = %s
                     WHERE ticket_id = %s
                     """,
                     (status, now, ticket_id),

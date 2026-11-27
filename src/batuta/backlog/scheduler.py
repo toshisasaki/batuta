@@ -1,4 +1,6 @@
 import asyncio
+import socket
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -39,11 +41,15 @@ class DualTrackScheduler:
         triage_router: TriageRouterAgent,
         deduplicator: BacklogDeduplicator | None = None,
         preemption: PreemptionCoordinator | None = None,
+        worker_id: str | None = None,
+        lease_ttl_seconds: float = 900.0,
     ) -> None:
         self.backlog_store = backlog_store
         self.triage_router = triage_router
         self.deduplicator = deduplicator or BacklogDeduplicator()
         self.preemption = preemption or PreemptionCoordinator(backlog_store)
+        self.worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}"
+        self.lease_ttl_seconds = lease_ttl_seconds
 
     def submit_work_item(self, item: IncomingWorkItem) -> tuple[BacklogTicket, TriageDecision]:
         active = self.backlog_store.list_active_for_dedup()
@@ -142,7 +148,8 @@ class DualTrackScheduler:
         }
 
     def run_next_ticket(self, graph: Any) -> dict[str, Any] | None:
-        claimed = self.backlog_store.claim_next_runnable()
+        self.backlog_store.reap_stale_leases(lease_ttl_seconds=self.lease_ttl_seconds)
+        claimed = self.backlog_store.claim_next_runnable(worker_id=self.worker_id)
         if claimed is None:
             return None
 
@@ -164,7 +171,12 @@ class DualTrackScheduler:
 
     async def arun_next_ticket(self, graph: Any) -> dict[str, Any] | None:
         """Async ticket runner compatible with async-only checkpointers like AsyncPostgresSaver."""
-        claimed = await asyncio.to_thread(self.backlog_store.claim_next_runnable)
+        await asyncio.to_thread(
+            self.backlog_store.reap_stale_leases, lease_ttl_seconds=self.lease_ttl_seconds
+        )
+        claimed = await asyncio.to_thread(
+            self.backlog_store.claim_next_runnable, worker_id=self.worker_id
+        )
         if claimed is None:
             return None
 
@@ -181,10 +193,27 @@ class DualTrackScheduler:
             else self._build_initial_state(ticket)
         )
 
-        if hasattr(graph, "ainvoke"):
-            result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
-        else:
-            result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+        hb_interval = max(1.0, min(30.0, self.lease_ttl_seconds / 3.0))
+
+        async def _heartbeat_loop() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(hb_interval)
+                    await asyncio.to_thread(
+                        self.backlog_store.heartbeat_ticket, ticket.ticket_id, self.worker_id
+                    )
+            except asyncio.CancelledError:
+                pass
+
+        hb_task = asyncio.create_task(_heartbeat_loop())
+        try:
+            if hasattr(graph, "ainvoke"):
+                result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+            else:
+                result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+        finally:
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
 
         return await asyncio.to_thread(
             self._finalize_ticket_outcome, ticket, prior_status, result_state
