@@ -165,3 +165,100 @@ def test_pr_publisher_blocks_unapproved_peer_review_and_renders_debate_summary()
     assert "### Post-Implementation Security & QA Diff Review" in body
     assert "Clean modular refactor" in body
     assert "Zero OWASP issues" in body
+
+
+def test_peer_review_runs_security_and_qa_concurrently_with_telemetry_context(
+    tmp_path, monkeypatch
+) -> None:
+    import threading
+    import time
+
+    from batuta.deliberation.peer_review import PostImplementationPeerReviewer
+    from batuta.deliberation.schemas import (
+        AuditVerdict,
+        FileModificationPlan,
+        ImplementationSpec,
+        QADiffReviewVerdict,
+        TestPlan,
+    )
+    from batuta.gateway.model_registry import (
+        _TELEMETRY_CONTEXT,
+        ModelBindingMetadata,
+        ModelRegistry,
+        active_telemetry_context,
+    )
+
+    registry = ModelRegistry("config/models.yaml")
+    reviewer = PostImplementationPeerReviewer(registry, dry_run=False)
+    routing = ModelBindingMetadata(
+        requested_rank=3,
+        resolved_rank=3,
+        max_configured_rank=4,
+        resolved_provider="openai",
+        resolved_model="gpt-4o",
+    )
+    barrier = threading.Barrier(2, timeout=3.0)
+    seen_contexts: list[dict[str, str] | None] = []
+
+    def _sec_audit(**kwargs):
+        del kwargs
+        seen_contexts.append(_TELEMETRY_CONTEXT.get())
+        barrier.wait()
+        time.sleep(0.02)
+        return AuditVerdict(
+            model_routing=routing,
+            audit_id="AUD-PAR-1",
+            ticket_id="PAR-1",
+            phase="POST_IMPLEMENTATION_DIFF",
+            verdict="APPROVED",
+            standards_compliance_notes="Clean",
+        )
+
+    def _qa_review(**kwargs):
+        del kwargs
+        seen_contexts.append(_TELEMETRY_CONTEXT.get())
+        barrier.wait()
+        time.sleep(0.02)
+        return QADiffReviewVerdict(
+            model_routing=routing,
+            ticket_id="PAR-1",
+            qa_sign_off="APPROVED",
+            review_notes="Tests pass",
+        )
+
+    monkeypatch.setattr(reviewer.security_auditor, "audit_diff", _sec_audit)
+    monkeypatch.setattr(reviewer.qa_strategist, "review_post_implementation_diff", _qa_review)
+
+    spec = ImplementationSpec(
+        model_routing=routing,
+        spec_id="SPEC-PAR-1",
+        ticket_id="PAR-1",
+        architectural_summary="Parallel review test",
+        file_plans=[FileModificationPlan(file_path="a.py", action="MODIFY", responsibilities="x")],
+        step_by_step_instructions=["edit a.py"],
+        modularity_and_complexity_notes="ok",
+        consensus_status="FINALIZED",
+    )
+    test_plan = TestPlan(
+        model_routing=routing,
+        plan_id="PLAN-PAR-1",
+        ticket_id="PAR-1",
+        acceptance_criteria=["works"],
+        test_cases=[],
+        minimum_coverage_expectations="100%",
+        qa_sign_off="APPROVED",
+    )
+
+    with active_telemetry_context(ticket_id="PAR-1", thread_id="batuta-PAR-1", phase="CODE_REVIEW"):
+        res = reviewer.review_patch(
+            ticket_id="PAR-1",
+            workspace_path=str(tmp_path),
+            spec=spec,
+            test_plan=test_plan,
+            patch_result={"modified_files": ["a.py"], "added_test_files": []},
+            verification_report={"overall_passed": True},
+        )
+
+    assert res.approved is True
+    assert len(seen_contexts) == 2
+    assert all(c is not None and c["ticket_id"] == "PAR-1" for c in seen_contexts)

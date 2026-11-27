@@ -1,3 +1,5 @@
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from batuta.deliberation.personas import (
@@ -89,22 +91,31 @@ class PostImplementationPeerReviewer:
             )
 
         git_diff = self.diff_validator.extract_workspace_diff(workspace_path)
-        audit_verdict = self.security_auditor.audit_diff(
-            ticket_id=ticket_id,
-            spec=spec,
-            test_plan=test_plan,
-            git_diff=git_diff,
-            verification_report=verification_report,
-            hydrated_context=hydrated_context,
-        )
-        qa_verdict = self.qa_strategist.review_post_implementation_diff(
-            ticket_id=ticket_id,
-            spec=spec,
-            test_plan=test_plan,
-            git_diff=git_diff,
-            verification_report=verification_report,
-            hydrated_context=hydrated_context,
-        )
+        sec_ctx = contextvars.copy_context()
+        qa_ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sec_future = pool.submit(
+                sec_ctx.run,
+                self.security_auditor.audit_diff,
+                ticket_id=ticket_id,
+                spec=spec,
+                test_plan=test_plan,
+                git_diff=git_diff,
+                verification_report=verification_report,
+                hydrated_context=hydrated_context,
+            )
+            qa_future = pool.submit(
+                qa_ctx.run,
+                self.qa_strategist.review_post_implementation_diff,
+                ticket_id=ticket_id,
+                spec=spec,
+                test_plan=test_plan,
+                git_diff=git_diff,
+                verification_report=verification_report,
+                hydrated_context=hydrated_context,
+            )
+            audit_verdict = sec_future.result()
+            qa_verdict = qa_future.result()
 
         vetoed = audit_verdict.verdict == "REJECTED_VETO"
         approved = (
