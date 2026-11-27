@@ -16,6 +16,8 @@ from batuta.governance.audit_log import (
     GovernanceAuditLog,
     compute_attestation_sha256,
 )
+from batuta.knowledge.schemas import KnowledgeEntry
+from batuta.knowledge.store import KnowledgeStore
 from batuta.telemetry.exporters import JsonlFileExporter, SpanExporter
 from batuta.telemetry.schemas import (
     SpanRecord,
@@ -881,3 +883,107 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                     "SELECT * FROM batuta_governance_audit_events ORDER BY created_at ASC"
                 ).fetchall()
         return [AuditAttestationRecord(**r) for r in rows]
+
+
+class PostgresKnowledgeStore(KnowledgeStore):
+    """Multi-host PostgreSQL-backed living codebase memory store with transactional upserts."""
+
+    def __init__(
+        self,
+        dsn: str,
+        knowledge_dir: str | Path = ".batuta/knowledge",
+        *,
+        auto_init: bool = True,
+        use_pool: bool = True,
+    ) -> None:
+        self.dsn = dsn
+        self.knowledge_dir = Path(knowledge_dir)
+        self._use_pool = use_pool
+        self.entries: dict[str, KnowledgeEntry] = {}
+        self.quarantined: dict[str, KnowledgeEntry] = {}
+        self._embedding_cache: dict[tuple[str, str], list[float]] = {}
+        self._loaded_entry_ids: set[str] = set()
+        self._loaded_quarantined_ids: set[str] = set()
+        self._dirty_ids: set[str] = set()
+        self._pruned_ids: set[str] = set()
+        if auto_init:
+            self._init_db()
+            self._load()
+
+    def _pg_connect(self) -> Any:
+        return _acquire_pg_connection(self.dsn, use_pool=self._use_pool)
+
+    def _init_db(self) -> None:
+        with self._pg_connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batuta_knowledge_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    payload_json JSONB NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pg_knowledge_state
+                ON batuta_knowledge_entries (state, category)
+                """
+            )
+            conn.commit()
+
+    def _load(self) -> None:
+        self.entries = {}
+        self.quarantined = {}
+        with self._pg_connect() as conn:
+            rows = conn.execute(
+                "SELECT entry_id, state, payload_json FROM batuta_knowledge_entries"
+            ).fetchall()
+        for row in rows:
+            raw_payload = row["payload_json"]
+            data = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
+            entry = KnowledgeEntry(**data)
+            if entry.state == "QUARANTINED":
+                self.quarantined[entry.entry_id] = entry
+            elif entry.state != "PRUNED":
+                self.entries[entry.entry_id] = entry
+        self._loaded_entry_ids = set(self.entries.keys())
+        self._loaded_quarantined_ids = set(self.quarantined.keys())
+
+    def save(self) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._pg_connect() as conn:
+            for pid in self._pruned_ids:
+                conn.execute("DELETE FROM batuta_knowledge_entries WHERE entry_id = %s", (pid,))
+            all_current = list(self.entries.values()) + list(self.quarantined.values())
+            for entry in all_current:
+                if (
+                    entry.entry_id in self._dirty_ids
+                    or entry.entry_id not in self._loaded_entry_ids | self._loaded_quarantined_ids
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO batuta_knowledge_entries (
+                            entry_id, state, category, payload_json, updated_at
+                        ) VALUES (%s, %s, %s, %s::jsonb, %s)
+                        ON CONFLICT (entry_id) DO UPDATE SET
+                            state = EXCLUDED.state,
+                            category = EXCLUDED.category,
+                            payload_json = EXCLUDED.payload_json,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (
+                            entry.entry_id,
+                            entry.state,
+                            entry.category,
+                            json.dumps(entry.model_dump()),
+                            now,
+                        ),
+                    )
+            conn.commit()
+        self._loaded_entry_ids = set(self.entries.keys())
+        self._loaded_quarantined_ids = set(self.quarantined.keys())
+        self._dirty_ids.clear()
+        self._pruned_ids.clear()

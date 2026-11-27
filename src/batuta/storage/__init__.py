@@ -3,9 +3,11 @@ from pathlib import Path
 
 from batuta.backlog.store import BacklogStore
 from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.knowledge.store import KnowledgeStore
 from batuta.storage.postgres_backends import (
     PostgresBacklogStore,
     PostgresGovernanceAuditLog,
+    PostgresKnowledgeStore,
     PostgresTelemetryStore,
     close_all_pg_pools,
     get_pg_pool,
@@ -45,13 +47,25 @@ def create_audit_log(
     return GovernanceAuditLog(db_path)
 
 
+def create_knowledge_store(
+    knowledge_dir: str | Path = ".batuta/knowledge",
+    postgres_dsn: str | None = None,
+) -> KnowledgeStore:
+    dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    if dsn:
+        return PostgresKnowledgeStore(dsn, knowledge_dir=knowledge_dir)
+    return KnowledgeStore(knowledge_dir)
+
+
 __all__ = [
     "PostgresBacklogStore",
     "PostgresGovernanceAuditLog",
+    "PostgresKnowledgeStore",
     "PostgresTelemetryStore",
     "close_all_pg_pools",
     "create_audit_log",
     "create_backlog_store",
+    "create_knowledge_store",
     "create_telemetry_store",
     "get_pg_pool",
 ]

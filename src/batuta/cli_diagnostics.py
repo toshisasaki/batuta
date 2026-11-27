@@ -13,8 +13,11 @@ from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
 from batuta.graph.workflow import create_checkpointer
-from batuta.knowledge.store import KnowledgeStore
-from batuta.storage import create_backlog_store, create_telemetry_store
+from batuta.storage import (
+    create_backlog_store,
+    create_knowledge_store,
+    create_telemetry_store,
+)
 
 
 def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
@@ -439,8 +442,8 @@ def run_status(
 
     # Knowledge store
     k_path = _rel(knowledge_dir)
-    if k_path.exists():
-        kstore = KnowledgeStore(k_path)
+    if use_pg or k_path.exists():
+        kstore = create_knowledge_store(k_path, postgres_dsn=effective_dsn)
         k_counts = {
             "active": sum(1 for e in kstore.entries.values() if e.state == "ACTIVE"),
             "suspect": sum(1 for e in kstore.entries.values() if e.state == "SUSPECT"),

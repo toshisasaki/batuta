@@ -1,10 +1,12 @@
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,54 @@ from batuta.knowledge.schemas import (
 )
 
 
+@contextlib.contextmanager
+def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-platform advisory lock preventing concurrent local KnowledgeStore save races."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as handle:
+        locked = False
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                locked = True
+            elif os.name == "nt":
+                import msvcrt
+
+                locking_fn = getattr(msvcrt, "locking", None)
+                lk_lock = getattr(msvcrt, "LK_LOCK", None)
+                if locking_fn is not None and lk_lock is not None:
+                    handle.seek(0)
+                    if handle.tell() == 0:
+                        handle.write(b"\0")
+                        handle.flush()
+                        handle.seek(0)
+                    locking_fn(handle.fileno(), lk_lock, 1)
+                    locked = True
+        except OSError:
+            locked = False
+        try:
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "posix":
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    elif os.name == "nt":
+                        import msvcrt
+
+                        locking_fn = getattr(msvcrt, "locking", None)
+                        lk_unlck = getattr(msvcrt, "LK_UNLCK", None)
+                        if locking_fn is not None and lk_unlck is not None:
+                            handle.seek(0)
+                            locking_fn(handle.fileno(), lk_unlck, 1)
+                except OSError:
+                    pass
+
+
 class KnowledgeStore:
     """Manages .batuta/knowledge/ hydration and enforces the ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED lifecycle."""
 
@@ -26,29 +76,43 @@ class KnowledgeStore:
         self.entries: dict[str, KnowledgeEntry] = {}
         self.quarantined: dict[str, KnowledgeEntry] = {}
         self._embedding_cache: dict[tuple[str, str], list[float]] = {}
+        self._loaded_entry_ids: set[str] = set()
+        self._loaded_quarantined_ids: set[str] = set()
+        self._dirty_ids: set[str] = set()
+        self._pruned_ids: set[str] = set()
         self._load()
 
-    def _load(self) -> None:
+    def _read_disk_state(self) -> tuple[dict[str, KnowledgeEntry], dict[str, KnowledgeEntry]]:
+        entries: dict[str, KnowledgeEntry] = {}
+        quarantined: dict[str, KnowledgeEntry] = {}
         arch_path = self.knowledge_dir / "architecture_map.json"
         if arch_path.exists():
-            data = json.loads(arch_path.read_text())
+            data = json.loads(arch_path.read_text(encoding="utf-8"))
             for item in data.get("entries", []):
                 entry = KnowledgeEntry(**item)
-                self.entries[entry.entry_id] = entry
+                entries[entry.entry_id] = entry
 
         lessons_path = self.knowledge_dir / "failure_lessons.json"
         if lessons_path.exists():
-            data = json.loads(lessons_path.read_text())
+            data = json.loads(lessons_path.read_text(encoding="utf-8"))
             for item in data.get("entries", []):
                 entry = KnowledgeEntry(**item)
-                self.entries[entry.entry_id] = entry
+                entries[entry.entry_id] = entry
 
         quar_path = self.knowledge_dir / "quarantine.json"
         if quar_path.exists():
-            data = json.loads(quar_path.read_text())
+            data = json.loads(quar_path.read_text(encoding="utf-8"))
             for item in data.get("quarantined_entries", []):
                 entry = KnowledgeEntry(**item)
-                self.quarantined[entry.entry_id] = entry
+                quarantined[entry.entry_id] = entry
+        return entries, quarantined
+
+    def _load(self) -> None:
+        entries, quarantined = self._read_disk_state()
+        self.entries = entries
+        self.quarantined = quarantined
+        self._loaded_entry_ids = set(entries.keys())
+        self._loaded_quarantined_ids = set(quarantined.keys())
 
     def load_quirks_markdown(self) -> str:
         quirks_path = self.knowledge_dir / "quirks_and_gotchas.md"
@@ -243,6 +307,8 @@ class KnowledgeStore:
         if entry_id in self.quarantined and prune_confirmed:
             entry = self.quarantined.pop(entry_id)
             entry.state = "PRUNED"
+            self._pruned_ids.add(entry_id)
+            self._dirty_ids.discard(entry_id)
             return RetrospectiveAction(
                 action_type="PRUNE",
                 entry_id=entry_id,
@@ -256,6 +322,7 @@ class KnowledgeStore:
             entry.verification_count += 1
             entry.failure_count = 0
             entry.unreferenced_runs = 0
+            self._dirty_ids.add(entry_id)
             return RetrospectiveAction(
                 action_type="VALIDATE",
                 entry_id=entry_id,
@@ -264,6 +331,7 @@ class KnowledgeStore:
 
         if mark_suspect and entry.state == "ACTIVE":
             entry.state = "SUSPECT"
+            self._dirty_ids.add(entry_id)
             return RetrospectiveAction(
                 action_type="MARK_SUSPECT",
                 entry_id=entry_id,
@@ -272,6 +340,7 @@ class KnowledgeStore:
 
         if validated is False:
             entry.failure_count += 1
+            self._dirty_ids.add(entry_id)
             if entry.state == "ACTIVE" and entry.failure_count == 1:
                 entry.state = "SUSPECT"
                 return RetrospectiveAction(
@@ -355,6 +424,8 @@ class KnowledgeStore:
             last_validated_commit=commit_sha,
         )
         self.entries[insight_id] = entry
+        self._dirty_ids.add(insight_id)
+        self._pruned_ids.discard(insight_id)
         return entry
 
     @staticmethod
@@ -376,26 +447,58 @@ class KnowledgeStore:
 
     def save(self) -> None:
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
-        arch_entries = [
-            e.model_dump()
-            for e in self.entries.values()
-            if e.category in ("INVARIANT", "GOTCHA", "COMPONENT_BOUNDARY")
-        ]
-        lesson_entries = [
-            e.model_dump() for e in self.entries.values() if e.category == "FAILURE_LESSON"
-        ]
-        quarantined_entries = [e.model_dump() for e in self.quarantined.values()]
+        with _advisory_file_lock(self.knowledge_dir / ".lock"):
+            disk_entries, disk_quarantined = self._read_disk_state()
 
-        self._atomic_write_json(
-            self.knowledge_dir / "architecture_map.json", {"entries": arch_entries}
-        )
-        self._atomic_write_json(
-            self.knowledge_dir / "failure_lessons.json", {"entries": lesson_entries}
-        )
-        self._atomic_write_json(
-            self.knowledge_dir / "quarantine.json",
-            {"quarantined_entries": quarantined_entries},
-        )
+            # Merge concurrent additions on disk with this instance's mutations and prunes
+            merged_entries = dict(disk_entries)
+            merged_quarantined = dict(disk_quarantined)
+
+            for pid in self._pruned_ids:
+                merged_entries.pop(pid, None)
+                merged_quarantined.pop(pid, None)
+
+            for eid, entry in self.entries.items():
+                if eid in self._dirty_ids or eid not in self._loaded_entry_ids:
+                    merged_entries[eid] = entry
+                    merged_quarantined.pop(eid, None)
+                elif eid not in merged_entries:
+                    merged_entries[eid] = entry
+
+            for qid, qentry in self.quarantined.items():
+                if qid in self._dirty_ids or qid not in self._loaded_quarantined_ids:
+                    merged_quarantined[qid] = qentry
+                    merged_entries.pop(qid, None)
+                elif qid not in merged_quarantined:
+                    merged_quarantined[qid] = qentry
+
+            self.entries = merged_entries
+            self.quarantined = merged_quarantined
+
+            arch_entries = [
+                e.model_dump()
+                for e in self.entries.values()
+                if e.category in ("INVARIANT", "GOTCHA", "COMPONENT_BOUNDARY")
+            ]
+            lesson_entries = [
+                e.model_dump() for e in self.entries.values() if e.category == "FAILURE_LESSON"
+            ]
+            quarantined_entries = [e.model_dump() for e in self.quarantined.values()]
+
+            self._atomic_write_json(
+                self.knowledge_dir / "architecture_map.json", {"entries": arch_entries}
+            )
+            self._atomic_write_json(
+                self.knowledge_dir / "failure_lessons.json", {"entries": lesson_entries}
+            )
+            self._atomic_write_json(
+                self.knowledge_dir / "quarantine.json",
+                {"quarantined_entries": quarantined_entries},
+            )
+            self._loaded_entry_ids = set(self.entries.keys())
+            self._loaded_quarantined_ids = set(self.quarantined.keys())
+            self._dirty_ids.clear()
+            self._pruned_ids.clear()
 
     @staticmethod
     def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:

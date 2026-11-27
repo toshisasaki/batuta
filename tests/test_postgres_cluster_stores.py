@@ -249,3 +249,79 @@ def test_postgres_telemetry_sql_aggregations_and_by_agent_role_schema(monkeypatc
     assert metrics.by_agent_role["implementer_coder"]["tokens"] == 500000
     assert any("GROUP BY agent_role" in s for s in executed_sql)
     assert not any("LIMIT 10000" in s for s in executed_sql)
+
+
+def test_local_knowledge_store_merges_concurrent_saves_and_postgres_knowledge_store(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from batuta.knowledge.schemas import CandidateInsight
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.storage import PostgresKnowledgeStore, create_knowledge_store
+
+    kdir = tmp_path / "knowledge"
+    s1 = KnowledgeStore(kdir)
+    s2 = KnowledgeStore(kdir)
+
+    s1.add_insight(
+        "INV-W1",
+        CandidateInsight(
+            category="INVARIANT",
+            target_files=["src/a.py"],
+            summary="Worker 1 invariant",
+            evidence="Verified in worker 1",
+        ),
+    )
+    s1.save()
+
+    s2.add_insight(
+        "LES-W2",
+        CandidateInsight(
+            category="FAILURE_LESSON",
+            target_files=["src/b.py"],
+            summary="Worker 2 lesson",
+            evidence="Verified in worker 2",
+        ),
+    )
+    s2.save()
+
+    reloaded = KnowledgeStore(kdir)
+    assert "INV-W1" in reloaded.entries
+    assert "LES-W2" in reloaded.entries
+
+    # Verify PostgresKnowledgeStore upsert & prune SQL
+    executed_sql: list[str] = []
+
+    class _PgKnowledgeConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> Self:
+            del params
+            executed_sql.append(sql)
+            return self
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return []
+
+        def commit(self) -> None:
+            return None
+
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kw: _PgKnowledgeConn())
+    pg_ks = create_knowledge_store(
+        kdir, postgres_dsn="postgresql://batuta:pass@localhost:5432/batuta"
+    )
+    assert isinstance(pg_ks, PostgresKnowledgeStore)
+    pg_ks.add_insight(
+        "INV-PG-1",
+        CandidateInsight(
+            category="INVARIANT",
+            target_files=["src/db.py"],
+            summary="Use pooled connections",
+            evidence="Verified",
+        ),
+    )
+    pg_ks.save()
+    assert any("INSERT INTO batuta_knowledge_entries" in s for s in executed_sql)

@@ -38,14 +38,18 @@ from batuta.graph.workflow import (
     create_checkpointer,
 )
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
-from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.http_server import BatutaControlHttpServer
 from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
 from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
-from batuta.storage import create_audit_log, create_backlog_store, create_telemetry_store
+from batuta.storage import (
+    create_audit_log,
+    create_backlog_store,
+    create_knowledge_store,
+    create_telemetry_store,
+)
 from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
@@ -67,7 +71,7 @@ def _build_deps(
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
 ) -> WorkflowDependencies:
-    knowledge_store = KnowledgeStore(knowledge_dir)
+    knowledge_store = create_knowledge_store(knowledge_dir, postgres_dsn=postgres_dsn)
     gov_cfg = load_governance_config(governance_config_path)
     telemetry_store = create_telemetry_store(
         telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
@@ -303,7 +307,9 @@ async def _resume_task(args: argparse.Namespace) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    knowledge_store = KnowledgeStore(args.knowledge_dir)
+    knowledge_store = create_knowledge_store(
+        args.knowledge_dir, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
@@ -527,7 +533,9 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
 
 def _cmd_post_merge(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    knowledge_store = KnowledgeStore(args.knowledge_dir)
+    knowledge_store = create_knowledge_store(
+        args.knowledge_dir, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
