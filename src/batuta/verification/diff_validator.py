@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 from batuta.deliberation.schemas import ImplementationSpec, TestPlan
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 _FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n")
 _ALLOWED_SINGLE_BINARIES = {
@@ -30,7 +31,7 @@ class DiffSpecValidator:
 
         parts: list[str] = []
         diff_proc = subprocess.run(
-            ["git", "-C", str(ws), "diff", "HEAD"],
+            safe_host_git_cmd(ws, "diff", "HEAD"),
             capture_output=True,
             text=True,
             check=False,
@@ -39,7 +40,7 @@ class DiffSpecValidator:
             parts.append(diff_proc.stdout.strip())
 
         untracked_proc = subprocess.run(
-            ["git", "-C", str(ws), "ls-files", "--others", "--exclude-standard"],
+            safe_host_git_cmd(ws, "ls-files", "--others", "--exclude-standard"),
             capture_output=True,
             text=True,
             check=False,

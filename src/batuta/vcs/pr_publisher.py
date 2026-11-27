@@ -2,6 +2,7 @@ import subprocess
 from typing import Any
 
 from batuta.gateway.model_registry import ModelBindingMetadata
+from batuta.vcs.git_safe import safe_host_git_cmd
 from batuta.vcs.rest_clients import create_pull_request_via_rest
 
 
@@ -167,28 +168,26 @@ class DraftPRPublisher:
             return f"https://github.com/dry-run/repo/pull/{ticket_id}"
 
         subprocess.run(
-            ["git", "-C", workspace_path, "checkout", "-B", branch_name],
+            safe_host_git_cmd(workspace_path, "checkout", "-B", branch_name),
             capture_output=True,
             text=True,
             check=True,
         )
         subprocess.run(
-            ["git", "-C", workspace_path, "add", "-A"],
+            safe_host_git_cmd(workspace_path, "add", "-A"),
             capture_output=True,
             text=True,
             check=True,
         )
         status_proc = subprocess.run(
-            ["git", "-C", workspace_path, "status", "--porcelain"],
+            safe_host_git_cmd(workspace_path, "status", "--porcelain"),
             capture_output=True,
             text=True,
             check=True,
         )
         if status_proc.stdout.strip():
             subprocess.run(
-                [
-                    "git",
-                    "-C",
+                safe_host_git_cmd(
                     workspace_path,
                     "-c",
                     "user.name=Batuta Bot",
@@ -197,14 +196,21 @@ class DraftPRPublisher:
                     "commit",
                     "-m",
                     f"[{ticket_id}] {title}",
-                ],
+                ),
                 capture_output=True,
                 text=True,
                 check=True,
             )
 
         subprocess.run(
-            ["git", "-C", workspace_path, "push", "-u", "origin", branch_name],
+            safe_host_git_cmd(
+                workspace_path,
+                "push",
+                "-u",
+                "origin",
+                branch_name,
+                disable_ssh_command=True,
+            ),
             capture_output=True,
             text=True,
             check=True,
@@ -220,7 +226,7 @@ class DraftPRPublisher:
             peer_review_result=peer_review_result,
         )
         remote_proc = subprocess.run(
-            ["git", "-C", workspace_path, "remote", "get-url", "origin"],
+            safe_host_git_cmd(workspace_path, "remote", "get-url", "origin"),
             capture_output=True,
             text=True,
             check=False,

@@ -9,6 +9,11 @@ from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy, parse_proxy_url
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import SandboxManager
+from batuta.vcs.git_safe import (
+    safe_host_git_cmd,
+    snapshot_git_metadata,
+    verify_git_metadata_unchanged,
+)
 
 
 class PatchExecutionResult(BaseModel):
@@ -168,7 +173,7 @@ class HeadlessCodingHarness:
             return [], []
 
         proc = subprocess.run(
-            ["git", "-C", str(ws), "status", "--porcelain", "-uall"],
+            safe_host_git_cmd(ws, "status", "--porcelain", "-uall"),
             capture_output=True,
             text=True,
             check=False,
@@ -264,7 +269,9 @@ class HeadlessCodingHarness:
             failure_diagnostics=None,
             model_name=primary_model.model,
         )
+        before_git_meta = snapshot_git_metadata(session.workspace_path)
         cmd_result = sandbox_manager.exec_in_sandbox(session_id, cmd, env=extra_env or None)
+        git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
 
         checklist: list[str] = []
         tracked, untracked = self._collect_git_changes(session.workspace_path)
@@ -276,7 +283,7 @@ class HeadlessCodingHarness:
         for bad_path in unauthorized:
             if bad_path in tracked_set:
                 subprocess.run(
-                    ["git", "-C", session.workspace_path, "checkout", "--", bad_path],
+                    safe_host_git_cmd(session.workspace_path, "checkout", "--", bad_path),
                     capture_output=True,
                     text=True,
                     check=False,
@@ -310,6 +317,8 @@ class HeadlessCodingHarness:
             unresolved_blockers.append(
                 f"Coding worker exited with code {cmd_result.exit_code}: {cmd_result.stderr.strip()[:400]}"
             )
+        for tamper in git_tamper_errors:
+            unresolved_blockers.append(f"SECURITY_BLOCKER: {tamper}")
 
         return PatchExecutionResult(
             model_routing=routing,
@@ -320,5 +329,5 @@ class HeadlessCodingHarness:
             added_test_files=added_test_files,
             spec_adherence_checklist=checklist,
             unresolved_blockers=unresolved_blockers,
-            ready_for_verification=(cmd_result.exit_code == 0),
+            ready_for_verification=(cmd_result.exit_code == 0 and not git_tamper_errors),
         )

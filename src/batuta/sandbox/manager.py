@@ -13,6 +13,7 @@ from typing import Literal
 import yaml
 
 from batuta.defaults import resolve_config_path
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,7 @@ class SandboxManager:
                 )
 
         subprocess.run(
-            ["git", "-C", ws_path, "checkout", "-B", branch_name],
+            safe_host_git_cmd(ws_path, "checkout", "-B", branch_name),
             capture_output=True,
             text=True,
             check=True,
@@ -230,6 +231,9 @@ class SandboxManager:
                 "-v",
                 f"{session.workspace_path}:/workspace:rw",
             ]
+            git_meta_path = Path(session.workspace_path) / ".git"
+            if git_meta_path.exists():
+                docker_cmd.extend(["-v", f"{git_meta_path}:/workspace/.git:ro"])
             if session.proxy_socket_dir:
                 docker_cmd.extend(["-v", f"{session.proxy_socket_dir}:/run/batuta:rw"])
             if env:
