@@ -1,4 +1,6 @@
+import atexit
 import json
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6,6 +8,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from batuta.backlog.store import BacklogStore, BacklogTicket, TicketQueueStatus
 from batuta.governance.audit_log import (
@@ -22,18 +25,61 @@ from batuta.telemetry.schemas import (
 from batuta.telemetry.store import TelemetryStore
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
 
+_ORIGINAL_PSYCOPG_CONNECT = psycopg.connect
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, ConnectionPool] = {}
+
+
+def get_pg_pool(dsn: str, *, min_size: int = 1, max_size: int = 10) -> ConnectionPool:
+    """Returns a shared bounded psycopg_pool.ConnectionPool for the given DSN."""
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(dsn)
+        if pool is None or getattr(pool, "closed", False):
+            pool = ConnectionPool(
+                conninfo=dsn,
+                min_size=min_size,
+                max_size=max_size,
+                kwargs={"row_factory": dict_row},
+                open=True,
+            )
+            _PG_POOLS[dsn] = pool
+        return pool
+
+
+def close_all_pg_pools() -> None:
+    """Closes and clears all cached PostgreSQL connection pools cleanly."""
+    with _PG_POOL_LOCK:
+        pools = list(_PG_POOLS.values())
+        _PG_POOLS.clear()
+    for pool in pools:
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_all_pg_pools)
+
+
+def _acquire_pg_connection(dsn: str, *, use_pool: bool = True) -> Any:
+    """Acquires a pooled PostgreSQL connection, honoring monkeypatched psycopg.connect in tests."""
+    if not use_pool or psycopg.connect is not _ORIGINAL_PSYCOPG_CONNECT:
+        return psycopg.connect(dsn, row_factory=dict_row)
+    return get_pg_pool(dsn).connection()
+
 
 class PostgresBacklogStore(BacklogStore):
     """Multi-host PostgreSQL dual-track queue using FOR UPDATE SKIP LOCKED for safe worker claims."""
 
-    def __init__(self, dsn: str, *, auto_init: bool = True) -> None:
+    def __init__(self, dsn: str, *, auto_init: bool = True, use_pool: bool = True) -> None:
         self.dsn = dsn
         self.db_path = Path(dsn)
+        self._use_pool = use_pool
         if auto_init:
             self._init_db()
 
     def _pg_connect(self) -> Any:
-        return psycopg.connect(self.dsn, row_factory=dict_row)
+        return _acquire_pg_connection(self.dsn, use_pool=self._use_pool)
 
     def _init_db(self) -> None:
         with self._pg_connect() as conn:
@@ -355,15 +401,17 @@ class PostgresTelemetryStore(TelemetryStore):
         exporters: list[SpanExporter] | None = None,
         *,
         auto_init: bool = True,
+        use_pool: bool = True,
     ) -> None:
         self.dsn = dsn
         self.db_path = Path(dsn)
         self.exporters: list[SpanExporter] = list(exporters or [])
+        self._use_pool = use_pool
         if auto_init:
             self._init_db()
 
     def _pg_connect(self) -> Any:
-        return psycopg.connect(self.dsn, row_factory=dict_row)
+        return _acquire_pg_connection(self.dsn, use_pool=self._use_pool)
 
     def _init_db(self) -> None:
         with self._pg_connect() as conn:
@@ -568,14 +616,15 @@ class PostgresTelemetryStore(TelemetryStore):
 class PostgresGovernanceAuditLog(GovernanceAuditLog):
     """Multi-host PostgreSQL immutable audit log for SHA-256 human approval attestations."""
 
-    def __init__(self, dsn: str, *, auto_init: bool = True) -> None:
+    def __init__(self, dsn: str, *, auto_init: bool = True, use_pool: bool = True) -> None:
         self.dsn = dsn
         self.db_path = Path(dsn)
+        self._use_pool = use_pool
         if auto_init:
             self._init_db()
 
     def _pg_connect(self) -> Any:
-        return psycopg.connect(self.dsn, row_factory=dict_row)
+        return _acquire_pg_connection(self.dsn, use_pool=self._use_pool)
 
     def _init_db(self) -> None:
         with self._pg_connect() as conn:

@@ -7,6 +7,8 @@ from batuta.storage.postgres_backends import (
     PostgresBacklogStore,
     PostgresGovernanceAuditLog,
     PostgresTelemetryStore,
+    close_all_pg_pools,
+    get_pg_pool,
 )
 from batuta.telemetry.exporters import SpanExporter
 from batuta.telemetry.store import TelemetryStore
@@ -47,7 +49,9 @@ __all__ = [
     "PostgresBacklogStore",
     "PostgresGovernanceAuditLog",
     "PostgresTelemetryStore",
+    "close_all_pg_pools",
     "create_audit_log",
     "create_backlog_store",
     "create_telemetry_store",
+    "get_pg_pool",
 ]

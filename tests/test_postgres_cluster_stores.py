@@ -108,3 +108,64 @@ def test_postgres_backlog_claim_uses_for_update_skip_locked_and_maps_ticket(monk
     assert ticket.priority_score == 95
     assert prior_status == "QUEUED"
     assert any("FOR UPDATE SKIP LOCKED" in sql for sql in executed_sql)
+
+
+def test_postgres_stores_share_connection_pool_and_close_cleanly(monkeypatch) -> None:
+    from batuta.storage import postgres_backends as pg_mod
+
+    created_pools: list[Any] = []
+    conn_acquisitions = 0
+
+    class _FakePooledConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> Self:
+            return self
+
+        def fetchone(self) -> dict[str, Any] | None:
+            return None
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return []
+
+        def commit(self) -> None:
+            return None
+
+    class _FakePool:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.closed = False
+            created_pools.append(self)
+
+        def connection(self) -> _FakePooledConn:
+            nonlocal conn_acquisitions
+            conn_acquisitions += 1
+            return _FakePooledConn()
+
+        def close(self) -> None:
+            self.closed = True
+
+    pg_mod.close_all_pg_pools()
+    monkeypatch.setattr(pg_mod, "ConnectionPool", _FakePool)
+
+    dsn = "postgresql://batuta:pass@pooled-host:5432/batuta"
+    b = PostgresBacklogStore(dsn, auto_init=False)
+    t = PostgresTelemetryStore(dsn, auto_init=False)
+    a = PostgresGovernanceAuditLog(dsn, auto_init=False)
+
+    b.get_ticket("X-1")
+    t.get_daily_cost_usd()
+    a.list_events()
+
+    # All 3 stores share exactly 1 ConnectionPool per DSN
+    assert len(created_pools) == 1
+    assert conn_acquisitions == 3
+    assert created_pools[0].kwargs["min_size"] == 1
+    assert created_pools[0].kwargs["max_size"] == 10
+
+    pg_mod.close_all_pg_pools()
+    assert created_pools[0].closed is True
