@@ -76,56 +76,46 @@ class DualTrackScheduler:
                 return True
         return False
 
-    def run_next_ticket(self, graph: Any) -> dict[str, Any] | None:
-        claimed = self.backlog_store.claim_next_runnable()
-        if claimed is None:
-            return None
+    @staticmethod
+    def _build_initial_state(ticket: BacklogTicket) -> dict[str, Any]:
+        return {
+            "task": {
+                "ticket_id": ticket.ticket_id,
+                "repo_url": ticket.repo_url,
+                "base_branch": ticket.base_branch,
+                "title": ticket.title,
+                "description": ticket.description,
+                "target_files": ticket.target_files or ["README.md"],
+                "test_commands": [],
+                "lint_commands": [],
+                "initial_rank": ticket.assigned_rank,
+                "max_attempts": 3,
+            },
+            "thread_id": ticket.thread_id,
+            "sandbox_id": None,
+            "branch_name": f"batuta/{ticket.ticket_id}",
+            "current_rank": ticket.assigned_rank,
+            "attempt_number": 1,
+            "hydrated_context": None,
+            "patch_result": None,
+            "verification_report": None,
+            "failure_diagnostics": [],
+            "session_annotations": [],
+            "retrospective_report": None,
+            "status": "INGESTED",
+            "pr_url": None,
+            "track": ticket.track,
+            "priority_score": ticket.priority_score,
+            "requires_triage_hitl": ticket.requires_hitl_gate,
+            "triage_approved": not ticket.requires_hitl_gate,
+        }
 
-        ticket, prior_status = claimed
-        if ticket.track == "TRACK_A_FEATURE" and not self.backlog_store.has_queued_track_a():
-            self.preemption.clear_preemption_flag()
-
-        config = {"configurable": {"thread_id": ticket.thread_id}}
-
-        if prior_status == "PAUSED_PREEMPTED":
-            result_state: dict[str, Any] = graph.invoke(
-                Command(resume={"action": "RESUME_PREEMPTED"}),
-                config=config,
-            )
-        else:
-            initial_state: dict[str, Any] = {
-                "task": {
-                    "ticket_id": ticket.ticket_id,
-                    "repo_url": ticket.repo_url,
-                    "base_branch": ticket.base_branch,
-                    "title": ticket.title,
-                    "description": ticket.description,
-                    "target_files": ticket.target_files or ["README.md"],
-                    "test_commands": [],
-                    "lint_commands": [],
-                    "initial_rank": ticket.assigned_rank,
-                    "max_attempts": 3,
-                },
-                "thread_id": ticket.thread_id,
-                "sandbox_id": None,
-                "branch_name": f"batuta/{ticket.ticket_id}",
-                "current_rank": ticket.assigned_rank,
-                "attempt_number": 1,
-                "hydrated_context": None,
-                "patch_result": None,
-                "verification_report": None,
-                "failure_diagnostics": [],
-                "session_annotations": [],
-                "retrospective_report": None,
-                "status": "INGESTED",
-                "pr_url": None,
-                "track": ticket.track,
-                "priority_score": ticket.priority_score,
-                "requires_triage_hitl": ticket.requires_hitl_gate,
-                "triage_approved": not ticket.requires_hitl_gate,
-            }
-            result_state = graph.invoke(initial_state, config=config)
-
+    def _finalize_ticket_outcome(
+        self,
+        ticket: BacklogTicket,
+        prior_status: str,
+        result_state: dict[str, Any],
+    ) -> dict[str, Any]:
         if self._is_preemption_interrupt(result_state):
             self.backlog_store.mark_preempted(ticket.ticket_id)
             outcome_status = "PAUSED_PREEMPTED"
@@ -151,6 +141,55 @@ class DualTrackScheduler:
             "state": result_state,
         }
 
+    def run_next_ticket(self, graph: Any) -> dict[str, Any] | None:
+        claimed = self.backlog_store.claim_next_runnable()
+        if claimed is None:
+            return None
+
+        ticket, prior_status = claimed
+        if ticket.track == "TRACK_A_FEATURE" and not self.backlog_store.has_queued_track_a():
+            self.preemption.clear_preemption_flag()
+
+        config = {"configurable": {"thread_id": ticket.thread_id}}
+
+        if prior_status == "PAUSED_PREEMPTED":
+            result_state: dict[str, Any] = graph.invoke(
+                Command(resume={"action": "RESUME_PREEMPTED"}),
+                config=config,
+            )
+        else:
+            result_state = graph.invoke(self._build_initial_state(ticket), config=config)
+
+        return self._finalize_ticket_outcome(ticket, prior_status, result_state)
+
+    async def arun_next_ticket(self, graph: Any) -> dict[str, Any] | None:
+        """Async ticket runner compatible with async-only checkpointers like AsyncPostgresSaver."""
+        claimed = await asyncio.to_thread(self.backlog_store.claim_next_runnable)
+        if claimed is None:
+            return None
+
+        ticket, prior_status = claimed
+        if ticket.track == "TRACK_A_FEATURE":
+            has_more = await asyncio.to_thread(self.backlog_store.has_queued_track_a)
+            if not has_more:
+                self.preemption.clear_preemption_flag()
+
+        config = {"configurable": {"thread_id": ticket.thread_id}}
+        graph_input: Any = (
+            Command(resume={"action": "RESUME_PREEMPTED"})
+            if prior_status == "PAUSED_PREEMPTED"
+            else self._build_initial_state(ticket)
+        )
+
+        if hasattr(graph, "ainvoke"):
+            result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+        else:
+            result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+
+        return await asyncio.to_thread(
+            self._finalize_ticket_outcome, ticket, prior_status, result_state
+        )
+
 
 async def run_worker_loop(
     scheduler: DualTrackScheduler,
@@ -160,13 +199,14 @@ async def run_worker_loop(
     max_cycles: int | None = None,
     on_cycle_complete: Callable[[dict[str, Any]], Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Continuously drains queued Track A/B tickets off the event loop via asyncio.to_thread."""
+    """Continuously drains queued Track A/B tickets using async LangGraph execution."""
     outcomes: list[dict[str, Any]] = []
     cycles = 0
     try:
         while max_cycles is None or cycles < max_cycles:
-            if scheduler.backlog_store.peek_next_runnable() is not None:
-                outcome = await asyncio.to_thread(scheduler.run_next_ticket, graph)
+            next_item = await asyncio.to_thread(scheduler.backlog_store.peek_next_runnable)
+            if next_item is not None:
+                outcome = await scheduler.arun_next_ticket(graph)
                 if outcome is not None:
                     cycles += 1
                     outcomes.append(outcome)

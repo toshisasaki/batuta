@@ -40,7 +40,7 @@ from batuta.graph.workflow import (
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.http_server import BatutaControlHttpServer
-from batuta.mcp_server.protocol import McpJsonRpcHandler, run_stdio_server
+from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
 from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
@@ -437,7 +437,7 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
             ) as checkpointer:
                 graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                outcome = await asyncio.to_thread(scheduler.run_next_ticket, graph)
+                outcome = await scheduler.arun_next_ticket(graph)
                 if outcome is None:
                     print(json.dumps({"event": "queue_empty"}, indent=2))
                     return 0
@@ -635,7 +635,7 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
                     audit_log=deps.audit_log,
                     notifier=deps.notifier,
                 )
-                await asyncio.to_thread(run_stdio_server, McpJsonRpcHandler(service))
+                await arun_stdio_server(McpJsonRpcHandler(service))
     finally:
         shutil.rmtree(socket_dir, ignore_errors=True)
     return 0

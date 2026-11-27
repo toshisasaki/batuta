@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import sys
@@ -304,6 +305,39 @@ def run_stdio_server(handler: McpJsonRpcHandler) -> None:
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
+
+
+async def arun_stdio_server(
+    handler: McpJsonRpcHandler,
+    stdin_stream: Any | None = None,
+    stdout_stream: Any | None = None,
+) -> None:
+    """Async JSON-RPC 2.0 MCP stdio server compatible with AsyncPostgresSaver."""
+    in_stream = stdin_stream if stdin_stream is not None else sys.stdin
+    out_stream = stdout_stream if stdout_stream is not None else sys.stdout
+    while True:
+        raw_line = await asyncio.to_thread(in_stream.readline)
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            out_stream.write(json.dumps(err) + "\n")
+            out_stream.flush()
+            continue
+
+        resp = await handler.ahandle_message(req)
+        if resp is not None:
+            out_stream.write(json.dumps(resp) + "\n")
+            out_stream.flush()
 
 
 def build_fastmcp_server(service: BatutaControlService) -> Any:

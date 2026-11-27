@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+from batuta.graph.workflow import create_checkpointer
 from batuta.knowledge.store import KnowledgeStore
 from batuta.storage import create_backlog_store, create_telemetry_store
 
@@ -326,6 +328,56 @@ def format_doctor_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _extract_interrupts_from_tuple(tid: str, tup: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if tup is None:
+        return found
+    writes = getattr(tup, "pending_writes", None) or []
+    for _, channel, val in writes:
+        if channel == "__interrupt__" and val:
+            intr_list = val if isinstance(val, (list, tuple)) else [val]
+            for intr in intr_list:
+                payload = getattr(intr, "value", intr)
+                if isinstance(payload, dict) and "trigger_reason" in payload:
+                    found.append(
+                        {
+                            "thread_id": tid,
+                            "ticket_id": payload.get("ticket_id", ""),
+                            "risk_level": payload.get("risk_level", "HIGH"),
+                            "trigger_reason": payload.get("trigger_reason", ""),
+                            "resume_command": (
+                                f"batuta resume --thread-id {tid} "
+                                f"--decision APPROVE --reviewer <you>"
+                            ),
+                        }
+                    )
+    return found
+
+
+async def _acollect_postgres_pending_interrupts(dsn: str) -> list[dict[str, Any]]:
+    pending: list[dict[str, Any]] = []
+    seen_threads: set[str] = set()
+    async with create_checkpointer(postgres_dsn=dsn, sqlite_path=None) as saver:
+        if not hasattr(saver, "alist"):
+            return pending
+        async for tup in saver.alist(None):
+            cfg = getattr(tup, "config", None) or {}
+            tid = str((cfg.get("configurable") or {}).get("thread_id") or "")
+            if not tid or tid in seen_threads:
+                continue
+            seen_threads.add(tid)
+            latest = await saver.aget_tuple({"configurable": {"thread_id": tid}})
+            pending.extend(_extract_interrupts_from_tuple(tid, latest))
+    return pending
+
+
+def _collect_postgres_pending_interrupts(dsn: str) -> list[dict[str, Any]]:
+    try:
+        return asyncio.run(_acollect_postgres_pending_interrupts(dsn))
+    except Exception:
+        return []
+
+
 def run_status(
     repo_path: str | Path = ".",
     *,
@@ -358,34 +410,16 @@ def run_status(
     track_b = [t for t in tickets if t.track == "TRACK_B_BUG"]
     queued = [t for t in tickets if t.status in ("QUEUED", "PAUSED_PREEMPTED", "IN_PROGRESS")]
 
-    # Pending HITL threads from SQLite checkpoints
+    # Pending HITL threads from Postgres or SQLite checkpoints
     cp_path = _rel(checkpoints_db)
     pending_interrupts: list[dict[str, Any]] = []
-    if cp_path.exists():
+    if use_pg and effective_dsn:
+        pending_interrupts.extend(_collect_postgres_pending_interrupts(effective_dsn))
+    elif cp_path.exists():
         saver = SqliteCheckpointSaver(cp_path)
         for tid in saver.list_thread_ids():
             tup = saver.get_tuple({"configurable": {"thread_id": tid}})
-            if tup is None:
-                continue
-            writes = tup.pending_writes or []
-            for _, channel, val in writes:
-                if channel == "__interrupt__" and val:
-                    intr_list = val if isinstance(val, (list, tuple)) else [val]
-                    for intr in intr_list:
-                        payload = getattr(intr, "value", intr)
-                        if isinstance(payload, dict) and "trigger_reason" in payload:
-                            pending_interrupts.append(
-                                {
-                                    "thread_id": tid,
-                                    "ticket_id": payload.get("ticket_id", ""),
-                                    "risk_level": payload.get("risk_level", "HIGH"),
-                                    "trigger_reason": payload.get("trigger_reason", ""),
-                                    "resume_command": (
-                                        f"batuta resume --thread-id {tid} "
-                                        f"--decision APPROVE --reviewer <you>"
-                                    ),
-                                }
-                            )
+            pending_interrupts.extend(_extract_interrupts_from_tuple(tid, tup))
 
     # Telemetry
     t_path = _rel(telemetry_db)

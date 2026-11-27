@@ -112,3 +112,103 @@ async def test_continuous_worker_loop_processes_injected_features_with_telemetry
     assert backlog.get_ticket("FEAT-LOOP-1").status == "PR_READY"  # type: ignore[union-attr]
     assert backlog.get_ticket("FEAT-LOOP-2") is not None
     assert backlog.get_ticket("FEAT-LOOP-2").status == "PR_READY"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_async_only_checkpointer_works_across_worker_stdio_and_service(tmp_path: Path):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
+
+    backlog, scheduler, telemetry, _, _ = _build_env(tmp_path)
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="ASYNC-PG-1",
+            source="HUMAN_CLI",
+            title="Async postgres worker task",
+            description="Verify ainvoke path without sync invoke",
+            repo_url=str(tmp_path),
+            target_files=["src/app.py"],
+            labels=["type:feature"],
+        )
+    )
+
+    class _AsyncOnlyCheckpointer:
+        async def alist(self, config):
+            del config
+            yield SimpleNamespace(config={"configurable": {"thread_id": "batuta-ORPHAN-1"}})
+
+    class _AsyncOnlyGraph:
+        checkpointer = _AsyncOnlyCheckpointer()
+
+        def invoke(self, *args, **kwargs):
+            raise NotImplementedError("Sync invoke forbidden on AsyncPostgresSaver")
+
+        def get_state(self, *args, **kwargs):
+            raise NotImplementedError("Sync get_state forbidden on AsyncPostgresSaver")
+
+        async def ainvoke(self, inp, config=None):
+            del inp, config
+            return {"pr_url": "https://example.org/pull/42", "status": "PR_CREATED"}
+
+        async def aget_state(self, config):
+            tid = config["configurable"]["thread_id"]
+            if tid == "batuta-ORPHAN-1":
+                intr = SimpleNamespace(
+                    value={
+                        "thread_id": tid,
+                        "ticket_id": "ORPHAN-1",
+                        "trigger_reason": "Schema migration",
+                        "risk_level": "HIGH",
+                        "architectural_summary": "Add column",
+                        "security_verdict_summary": "Needs approval",
+                        "diff_stat_summary": "1 file",
+                    }
+                )
+                return SimpleNamespace(
+                    next=("hitl_escalation",), tasks=[SimpleNamespace(interrupts=[intr])], values={}
+                )
+            return SimpleNamespace(next=(), tasks=[], values={})
+
+    async_graph = _AsyncOnlyGraph()
+
+    # 1. Worker loop runs via ainvoke without calling sync invoke()
+    outcomes = await run_worker_loop(scheduler, async_graph, poll_interval=0.01, max_cycles=1)
+    assert len(outcomes) == 1
+    assert outcomes[0]["queue_status"] == "PR_READY"
+
+    # 2. Control service discovers orphan Postgres thread via checkpointer.alist()
+    service = BatutaControlService(
+        graph=async_graph,
+        backlog_store=backlog,
+        scheduler=scheduler,
+        knowledge_store=KnowledgeStore(tmp_path / "k"),
+        telemetry_store=telemetry,
+        audit_log=GovernanceAuditLog(tmp_path / "a.db"),
+    )
+    pending = await service.acall_tool("list_pending_approvals", {})
+    assert any(p["thread_id"] == "batuta-ORPHAN-1" for p in pending["pending_approvals"])
+
+    # 3. arun_stdio_server dispatches through ahandle_message without sync get_state()
+    in_buf = io.StringIO(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "list_pending_approvals", "arguments": {}},
+            }
+        )
+        + "\n"
+    )
+    out_buf = io.StringIO()
+    await arun_stdio_server(McpJsonRpcHandler(service), stdin_stream=in_buf, stdout_stream=out_buf)
+    resp = json.loads(out_buf.getvalue().strip())
+    assert resp["id"] == 7
+    assert "error" not in resp
+    assert (
+        resp["result"]["structuredContent"]["pending_approvals"][0]["thread_id"]
+        == "batuta-ORPHAN-1"
+    )

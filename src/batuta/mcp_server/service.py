@@ -97,9 +97,23 @@ class BatutaControlService:
                     return InterruptReviewPayload(**val)
         return None
 
+    async def _aall_known_thread_ids(self) -> list[str]:
+        ids = set(self._all_known_thread_ids())
+        checkpointer = getattr(self.graph, "checkpointer", None)
+        if checkpointer is not None and hasattr(checkpointer, "alist"):
+            try:
+                async for tup in checkpointer.alist(None):
+                    cfg = getattr(tup, "config", None) or {}
+                    tid = (cfg.get("configurable") or {}).get("thread_id")
+                    if tid:
+                        ids.add(str(tid))
+            except Exception:
+                pass
+        return sorted(ids)
+
     async def _acollect_pending_approvals(self) -> list[InterruptReviewPayload]:
         pending: list[InterruptReviewPayload] = []
-        for tid in self._all_known_thread_ids():
+        for tid in await self._aall_known_thread_ids():
             payload = await self._aextract_interrupt_payload(tid)
             if payload is not None:
                 pending.append(payload)
