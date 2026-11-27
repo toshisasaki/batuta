@@ -114,10 +114,17 @@ class ScannerAnalyzerAgent:
         raise last_err
 
     def scan_repository(
-        self, repo_path: str | Path, target_files: list[str] | None = None
+        self,
+        repo_path: str | Path,
+        target_files: list[str] | None = None,
+        *,
+        since_ref: str | None = None,
+        max_files: int = 200,
     ) -> ScanSummary:
         root = Path(repo_path)
-        scanned_files, raw_findings = self.collector.collect_all(root, target_files=target_files)
+        scanned_files, raw_findings = self.collector.collect_all(
+            root, target_files=target_files, since_ref=since_ref, max_files=max_files
+        )
         grouped: dict[str, list[RawStaticFinding]] = defaultdict(list)
         for rf in raw_findings:
             grouped[rf.file_path].append(rf)

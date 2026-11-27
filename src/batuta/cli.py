@@ -44,6 +44,7 @@ from batuta.mcp_server.service import BatutaControlService
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
 from batuta.scanner.analyzer import ScannerAnalyzerAgent
+from batuta.scanner.static_collectors import StaticAnalysisCollector
 from batuta.storage import (
     create_audit_log,
     create_backlog_store,
@@ -315,13 +316,21 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     )
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
     scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
+    collector = StaticAnalysisCollector(
+        enable_cli_scanners=bool(getattr(args, "enable_cli_scanners", False))
+    )
     scanner = ScannerAnalyzerAgent(
         model_registry=registry,
         knowledge_store=knowledge_store,
+        collector=collector,
         dry_run=args.dry_run,
     )
 
-    summary = scanner.scan_repository(args.repo)
+    summary = scanner.scan_repository(
+        args.repo,
+        since_ref=getattr(args, "since", None),
+        max_files=int(getattr(args, "max_files", 200)),
+    )
     queued_count = 0
     duplicate_count = 0
     published_issues: list[int] = []
@@ -1057,6 +1066,11 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--models-config", default="config/models.yaml")
     scan_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     scan_p.add_argument("--postgres-dsn", default=None)
+    scan_p.add_argument("--enable-cli-scanners", action="store_true")
+    scan_p.add_argument(
+        "--since", default=None, help="Incremental scan of files changed since git ref"
+    )
+    scan_p.add_argument("--max-files", type=int, default=200)
     scan_p.add_argument("--publish-github-issues", action="store_true")
     scan_p.add_argument("--dry-run", action="store_true")
 

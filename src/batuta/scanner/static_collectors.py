@@ -1,11 +1,15 @@
 import ast
 import json
+import re
 import shutil
 import subprocess
+from collections import defaultdict
 from pathlib import Path
 
+from batuta.defaults import resolve_config_path
 from batuta.sandbox.manager import SandboxManager
 from batuta.scanner.schemas import FindingCategory, FindingSeverity, RawStaticFinding
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 _SKIP_DIRS = {
     ".git",
@@ -18,7 +22,70 @@ _SKIP_DIRS = {
     ".ruff_cache",
     "dist",
     "build",
+    "target",
     "tests",
+}
+
+_SUPPORTED_EXTENSIONS = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"}
+
+_POLYGLOT_PATTERNS: dict[
+    str, list[tuple[str, FindingCategory, FindingSeverity, re.Pattern[str], str]]
+] = {
+    "js": [
+        (
+            "POLY-JS-EVAL",
+            "SECURITY",
+            "CRITICAL",
+            re.compile(r"\b(?:eval\s*\(|new\s+Function\s*\()"),
+            "Dangerous dynamic eval() / new Function() invocation in JS/TS.",
+        ),
+        (
+            "POLY-JS-EXEC",
+            "SECURITY",
+            "HIGH",
+            re.compile(r"\b(?:child_process\.exec|execSync)\s*\("),
+            "Shell command execution detected in JS/TS; prefer execFile/spawn.",
+        ),
+        (
+            "POLY-JS-TLS-DISABLED",
+            "SECURITY",
+            "HIGH",
+            re.compile(r"rejectUnauthorized\s*:\s*false"),
+            "TLS certificate validation disabled via rejectUnauthorized: false.",
+        ),
+    ],
+    "go": [
+        (
+            "POLY-GO-SHELL",
+            "SECURITY",
+            "HIGH",
+            re.compile(r'exec\.Command\s*\(\s*"(?:sh|bash)"\s*,\s*"-c"'),
+            "Shell invocation via exec.Command detected in Go.",
+        ),
+        (
+            "POLY-GO-TLS-SKIP",
+            "SECURITY",
+            "HIGH",
+            re.compile(r"InsecureSkipVerify\s*:\s*true"),
+            "TLS InsecureSkipVerify enabled in Go.",
+        ),
+    ],
+    "rust": [
+        (
+            "POLY-RS-SHELL",
+            "SECURITY",
+            "HIGH",
+            re.compile(r'Command::new\s*\(\s*"(?:sh|bash)"\s*\).*\.arg\s*\(\s*"-c"'),
+            'Shell invocation via Command::new("sh") detected in Rust.',
+        ),
+        (
+            "POLY-RS-TRANSMUTE",
+            "SECURITY",
+            "MEDIUM",
+            re.compile(r"\b(?:std::mem::)?transmute\b"),
+            "Unsafe std::mem::transmute usage detected in Rust.",
+        ),
+    ],
 }
 
 
@@ -30,21 +97,118 @@ class StaticAnalysisCollector:
 
     @staticmethod
     def discover_source_files(repo_path: str | Path, max_files: int = 200) -> list[str]:
+        """Discovers polyglot source files using directory-stratified round-robin sampling."""
         root = Path(repo_path)
-        found: list[str] = []
         if not root.exists():
-            return found
+            return []
 
-        for path in sorted(root.rglob("*.py")):
-            if not path.is_file():
+        by_dir: dict[str, list[str]] = defaultdict(list)
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in _SUPPORTED_EXTENSIONS:
                 continue
             rel = path.relative_to(root)
             if _SKIP_DIRS.intersection(rel.parts):
                 continue
-            found.append(rel.as_posix())
-            if len(found) >= max_files:
+            by_dir[rel.parent.as_posix()].append(rel.as_posix())
+
+        found: list[str] = []
+        dir_keys = sorted(by_dir.keys())
+        idx = 0
+        while len(found) < max_files:
+            progressed = False
+            for dkey in dir_keys:
+                bucket = by_dir[dkey]
+                if idx < len(bucket):
+                    found.append(bucket[idx])
+                    progressed = True
+                    if len(found) >= max_files:
+                        break
+            if not progressed:
                 break
+            idx += 1
         return found
+
+    @staticmethod
+    def discover_changed_files(
+        repo_path: str | Path, since_ref: str, max_files: int = 200
+    ) -> list[str]:
+        """Discovers supported source files modified since a given git ref."""
+        root = Path(repo_path)
+        if not (root / ".git").exists():
+            return []
+        proc = subprocess.run(
+            safe_host_git_cmd(
+                root, "diff", "--name-only", "--diff-filter=ACMR", f"{since_ref}...HEAD"
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            proc = subprocess.run(
+                safe_host_git_cmd(root, "diff", "--name-only", "--diff-filter=ACMR", since_ref),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        if proc.returncode != 0:
+            return []
+        found: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            rel_str = raw_line.strip().replace("\\", "/")
+            if not rel_str:
+                continue
+            rel = Path(rel_str)
+            if rel.suffix.lower() not in _SUPPORTED_EXTENSIONS:
+                continue
+            if _SKIP_DIRS.intersection(rel.parts):
+                continue
+            if (root / rel).is_file():
+                found.append(rel.as_posix())
+                if len(found) >= max_files:
+                    break
+        return found
+
+    def scan_polyglot_patterns(
+        self, repo_path: str | Path, rel_paths: list[str]
+    ) -> list[RawStaticFinding]:
+        """Runs deterministic offline security pattern checks for TS/JS, Go, and Rust files."""
+        root = Path(repo_path)
+        findings: list[RawStaticFinding] = []
+        for rel in rel_paths:
+            suffix = Path(rel).suffix.lower()
+            if suffix in {".ts", ".tsx", ".js", ".jsx"}:
+                lang_key = "js"
+            elif suffix == ".go":
+                lang_key = "go"
+            elif suffix == ".rs":
+                lang_key = "rust"
+            else:
+                continue
+            full = root / rel
+            if not full.is_file():
+                continue
+            lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
+            for lineno, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith(("//", "/*")):
+                    continue
+                for rule_id, category, severity, pattern, msg in _POLYGLOT_PATTERNS[lang_key]:
+                    if pattern.search(line):
+                        findings.append(
+                            RawStaticFinding(
+                                tool="polyglot_static",
+                                rule_id=rule_id,
+                                category=category,
+                                severity=severity,
+                                file_path=rel,
+                                start_line=lineno,
+                                end_line=lineno,
+                                message=msg,
+                                code_snippet=self._snippet(lines, lineno, lineno),
+                            )
+                        )
+        return findings
 
     @staticmethod
     def _snippet(lines: list[str], start_line: int, end_line: int) -> str:
@@ -304,10 +468,19 @@ class StaticAnalysisCollector:
     def run_semgrep_json(
         repo_path: str | Path, rules_path: str = "docker/semgrep-rules.yaml"
     ) -> list[RawStaticFinding]:
-        if shutil.which("semgrep") is None or not Path(rules_path).exists():
+        resolved_rules = resolve_config_path(rules_path, "semgrep-rules.yaml")
+        if shutil.which("semgrep") is None or not resolved_rules.exists():
             return []
         proc = subprocess.run(
-            ["semgrep", "scan", "--config", rules_path, "--json", "--quiet", str(repo_path)],
+            [
+                "semgrep",
+                "scan",
+                "--config",
+                str(resolved_rules),
+                "--json",
+                "--quiet",
+                str(repo_path),
+            ],
             capture_output=True,
             text=True,
             timeout=30,
@@ -349,14 +522,23 @@ class StaticAnalysisCollector:
         return out
 
     def collect_all(
-        self, repo_path: str | Path, target_files: list[str] | None = None
+        self,
+        repo_path: str | Path,
+        target_files: list[str] | None = None,
+        *,
+        since_ref: str | None = None,
+        max_files: int = 200,
     ) -> tuple[list[str], list[RawStaticFinding]]:
-        rel_files = (
-            list(target_files)
-            if target_files is not None
-            else self.discover_source_files(repo_path)
-        )
-        findings = self.scan_python_ast(repo_path, rel_files)
+        if target_files is not None:
+            rel_files = list(target_files)
+        elif since_ref:
+            rel_files = self.discover_changed_files(repo_path, since_ref, max_files=max_files)
+        else:
+            rel_files = self.discover_source_files(repo_path, max_files=max_files)
+
+        py_files = [p for p in rel_files if Path(p).suffix.lower() == ".py"]
+        findings = self.scan_python_ast(repo_path, py_files)
+        findings.extend(self.scan_polyglot_patterns(repo_path, rel_files))
         if self.enable_cli_scanners:
             findings.extend(self.run_ruff_json(repo_path))
             findings.extend(self.run_semgrep_json(repo_path))

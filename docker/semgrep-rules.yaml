@@ -76,3 +76,70 @@ rules:
     message: Use defusedxml instead of xml.etree.ElementTree to prevent XXE (CWE-611).
     languages: [python]
     severity: ERROR
+
+  # --- TypeScript / JavaScript Polyglot SAST Rules ---
+  - id: batuta-js-eval-injection
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function(...)
+    message: Avoid dynamic eval() or new Function() on untrusted input (CWE-95).
+    languages: [typescript, javascript]
+    severity: ERROR
+
+  - id: batuta-js-child-process-exec
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: execSync(...)
+    message: Prefer execFile/spawn with argument arrays over shell execution (CWE-78).
+    languages: [typescript, javascript]
+    severity: ERROR
+
+  - id: batuta-js-unsafe-dom-xss
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: dangerouslySetInnerHTML
+    message: Avoid raw HTML injection without sanitization (CWE-79).
+    languages: [typescript, javascript]
+    severity: WARNING
+
+  - id: batuta-js-tls-reject-unauthorized-false
+    pattern: "rejectUnauthorized: false"
+    message: TLS certificate verification must not be disabled (CWE-295).
+    languages: [typescript, javascript]
+    severity: ERROR
+
+  # --- Go Polyglot SAST Rules ---
+  - id: batuta-go-shell-exec
+    pattern-either:
+      - pattern: exec.Command("sh", "-c", ...)
+      - pattern: exec.Command("bash", "-c", ...)
+    message: Avoid invoking a shell via exec.Command; pass binary and args directly (CWE-78).
+    languages: [go]
+    severity: ERROR
+
+  - id: batuta-go-tls-insecure-skip-verify
+    pattern: "InsecureSkipVerify: true"
+    message: TLS InsecureSkipVerify must not be enabled in production (CWE-295).
+    languages: [go]
+    severity: ERROR
+
+  - id: batuta-go-sql-sprintf
+    pattern-either:
+      - pattern: $DB.Query(fmt.Sprintf(...))
+      - pattern: $DB.Exec(fmt.Sprintf(...))
+    message: Use parameterized SQL queries instead of fmt.Sprintf (CWE-89).
+    languages: [go]
+    severity: ERROR
+
+  # --- Rust Polyglot SAST Rules ---
+  - id: batuta-rust-shell-exec
+    pattern: Command::new("sh").arg("-c")
+    message: Avoid spawning sh -c from Rust; invoke target executables directly (CWE-78).
+    languages: [rust]
+    severity: ERROR
+
+  - id: batuta-rust-mem-transmute
+    pattern: std::mem::transmute(...)
+    message: Audit std::mem::transmute for undefined behavior and prefer safe conversions.
+    languages: [rust]
+    severity: WARNING

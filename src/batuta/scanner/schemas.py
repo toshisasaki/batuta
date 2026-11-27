@@ -16,7 +16,7 @@ class CodeLocation(BaseModel):
 
 
 class RawStaticFinding(BaseModel):
-    tool: Literal["ast", "ruff", "semgrep"]
+    tool: Literal["ast", "ruff", "semgrep", "polyglot_static"]
     rule_id: str
     category: FindingCategory
     severity: FindingSeverity
