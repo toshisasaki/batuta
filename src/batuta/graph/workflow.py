@@ -423,6 +423,7 @@ def build_workflow_graph(
             semantic_query,
             exclude_ids=exact_ids,
             top_k=3,
+            embedder=deps.model_registry.build_embedder(),
         )
 
         return {

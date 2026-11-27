@@ -168,3 +168,65 @@ def test_live_benchmark_case_attaches_model_gateway_proxy(tmp_path: Path, monkey
     assert attempts == 1
     assert len(seen_proxies) == 1
     assert seen_proxies[0] is not None
+
+
+def test_configurable_litellm_embedder_and_pgvector_fallback(tmp_path: Path, monkeypatch) -> None:
+    import psycopg
+
+    from batuta.backlog.embeddings import DeterministicHashEmbedder, LiteLLMEmbedder
+    from batuta.storage.postgres_backends import PostgresBacklogStore
+
+    registry = ModelRegistry("config/models.yaml")
+    assert isinstance(registry.build_embedder(), DeterministicHashEmbedder)
+
+    registry.config.embeddings.provider = "litellm"
+    litellm_emb = registry.build_embedder()
+    assert isinstance(litellm_emb, LiteLLMEmbedder)
+
+    # Verify custom embedder is invoked by KnowledgeStore.retrieve_semantic_entries
+    called_texts: list[str] = []
+
+    class _StubDenseEmbedder:
+        def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]:
+            del file_paths
+            called_texts.append(text)
+            return [1.0, 0.0] if "oauth" in text.lower() or "token" in text.lower() else [0.0, 1.0]
+
+    kstore = KnowledgeStore(tmp_path / "k_dense", embedder=_StubDenseEmbedder())
+    kstore.entries["INV-OAUTH"] = KnowledgeEntry(
+        entry_id="INV-OAUTH",
+        category="INVARIANT",
+        target_files=["src/security/oauth.py"],
+        content="Validate OAuth state nonce before exchanging authorization codes.",
+        state="ACTIVE",
+    )
+    hits = kstore.retrieve_semantic_entries("Fix bearer token replay", min_similarity=0.5)
+    assert [e.entry_id for e in hits] == ["INV-OAUTH"]
+    assert len(called_texts) >= 2
+
+    # Verify PostgresBacklogStore.search_similar_active_tickets falls back cleanly without pgvector
+    class _NoPgVecConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def execute(self, sql: str, params=None):
+            del params
+            self._sql = sql
+            return self
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def commit(self):
+            return None
+
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kw: _NoPgVecConn())
+    pg_store = PostgresBacklogStore("postgresql://u:p@localhost:5432/db", auto_init=False)
+    assert pg_store.has_pgvector_extension() is False
+    assert pg_store.search_similar_active_tickets([0.5, 0.5]) == []

@@ -140,10 +140,17 @@ class EscalationPolicyConfig(BaseModel):
     request_timeout_seconds: int = 90
 
 
+class EmbeddingsConfig(BaseModel):
+    provider: Literal["hash", "litellm"] = "hash"
+    model: str = "text-embedding-3-small"
+    dimensions: int = Field(default=256, ge=16)
+
+
 class ModelGatewayConfig(BaseModel):
     escalation_policy: EscalationPolicyConfig
     tiers: list[TierConfig]
     agent_overrides: dict[str, dict[str, int]] = Field(default_factory=dict)
+    embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
 
 
 def _normalize_litellm_response(raw_response: Any) -> dict[str, Any]:
@@ -269,6 +276,15 @@ class ModelRegistry:
     @property
     def max_rank(self) -> int:
         return self.config.escalation_policy.max_rank
+
+    def build_embedder(self) -> Any:
+        """Builds configured TextEmbedder (LiteLLMEmbedder or DeterministicHashEmbedder)."""
+        from batuta.backlog.embeddings import DeterministicHashEmbedder, LiteLLMEmbedder
+
+        cfg = self.config.embeddings
+        if cfg.provider == "litellm":
+            return LiteLLMEmbedder(model=cfg.model, dimensions=cfg.dimensions)
+        return DeterministicHashEmbedder(dimensions=cfg.dimensions)
 
     def step_up_rank(self, current_rank: int) -> int:
         return min(current_rank + 1, self.max_rank)

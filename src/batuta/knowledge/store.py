@@ -71,8 +71,13 @@ def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
 class KnowledgeStore:
     """Manages .batuta/knowledge/ hydration and enforces the ACTIVE -> SUSPECT -> QUARANTINED -> PRUNED lifecycle."""
 
-    def __init__(self, knowledge_dir: str | Path = ".batuta/knowledge") -> None:
+    def __init__(
+        self,
+        knowledge_dir: str | Path = ".batuta/knowledge",
+        embedder: Any | None = None,
+    ) -> None:
         self.knowledge_dir = Path(knowledge_dir)
+        self.embedder = embedder
         self.entries: dict[str, KnowledgeEntry] = {}
         self.quarantined: dict[str, KnowledgeEntry] = {}
         self._embedding_cache: dict[tuple[str, str], list[float]] = {}
@@ -269,6 +274,7 @@ class KnowledgeStore:
         exclude_ids: set[str] | None = None,
         top_k: int = 3,
         min_similarity: float = 0.25,
+        embedder: Any | None = None,
     ) -> list[KnowledgeEntry]:
         """Retrieves top-K ACTIVE knowledge entries semantically related to query_text."""
         if not query_text.strip() or top_k <= 0:
@@ -276,18 +282,19 @@ class KnowledgeStore:
         from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
 
         excluded = exclude_ids or set()
-        embedder = DeterministicHashEmbedder()
-        query_vec = embedder.embed(query_text)
+        active_embedder = embedder or self.embedder or DeterministicHashEmbedder()
+        embedder_key = type(active_embedder).__name__
+        query_vec = active_embedder.embed(query_text)
 
         scored: list[tuple[float, KnowledgeEntry]] = []
         for entry in self.entries.values():
             if entry.state != "ACTIVE" or entry.entry_id in excluded:
                 continue
-            cache_key = (entry.entry_id, entry.content)
+            cache_key = (f"{embedder_key}:{entry.entry_id}", entry.content)
             doc_vec = self._embedding_cache.get(cache_key)
             if doc_vec is None:
                 doc_text = f"{entry.category} {' '.join(entry.target_files)} {entry.content}"
-                doc_vec = embedder.embed(doc_text, file_paths=entry.target_files)
+                doc_vec = active_embedder.embed(doc_text, file_paths=entry.target_files)
                 self._embedding_cache[cache_key] = doc_vec
             sim = cosine_similarity(query_vec, doc_vec)
             if sim >= min_similarity:

@@ -63,3 +63,8 @@ agent_overrides:
   knowledge_curator:
     min_rank: 1
     max_rank: 4
+
+embeddings:
+  provider: hash  # hash (offline deterministic) or litellm (dense semantic embeddings)
+  model: text-embedding-3-small
+  dimensions: 256

@@ -514,6 +514,52 @@ class PostgresBacklogStore(BacklogStore):
             conn.execute("SELECT pg_notify(%s, %s)", (channel, payload))
             conn.commit()
 
+    def has_pgvector_extension(self) -> bool:
+        """Returns True if the optional pgvector extension is installed on the PostgreSQL host."""
+        try:
+            with self._pg_connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM pg_extension WHERE extname = 'vector' LIMIT 1"
+                ).fetchone()
+                return row is not None
+        except Exception:
+            return False
+
+    def search_similar_active_tickets(
+        self,
+        query_embedding: list[float],
+        *,
+        top_k: int = 10,
+    ) -> list[BacklogTicket]:
+        """Ranks active backlog tickets by cosine similarity (uses pgvector when available, else Python fallback)."""
+        if not query_embedding or top_k <= 0:
+            return []
+        if self.has_pgvector_extension():
+            vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in query_embedding) + "]"
+            try:
+                with self._pg_connect() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM batuta_backlog_tickets
+                        WHERE status NOT IN ('MERGED', 'DUPLICATE', 'FAILED')
+                        ORDER BY (embedding_json::text::vector <=> %s::vector) ASC
+                        LIMIT %s
+                        """,
+                        (vec_literal, top_k),
+                    ).fetchall()
+                    return [self._dict_to_ticket(r) for r in rows]
+            except Exception:
+                pass
+
+        from batuta.backlog.embeddings import cosine_similarity
+
+        active = self.list_active_for_dedup()
+        scored = [
+            (cosine_similarity(query_embedding, t.embedding), t) for t in active if t.embedding
+        ]
+        scored.sort(key=lambda pair: (-pair[0], pair[1].ticket_id))
+        return [t for _, t in scored[:top_k]]
+
 
 class PostgresTelemetryStore(TelemetryStore):
     """Multi-host PostgreSQL telemetry store sharing cluster-wide daily USD spend budgets."""
@@ -972,9 +1018,11 @@ class PostgresKnowledgeStore(KnowledgeStore):
         *,
         auto_init: bool = True,
         use_pool: bool = True,
+        embedder: Any | None = None,
     ) -> None:
         self.dsn = dsn
         self.knowledge_dir = Path(knowledge_dir)
+        self.embedder = embedder
         self._use_pool = use_pool
         self.entries: dict[str, KnowledgeEntry] = {}
         self.quarantined: dict[str, KnowledgeEntry] = {}
