@@ -1,0 +1,109 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+
+from batuta.backlog.scheduler import DualTrackScheduler
+from batuta.backlog.store import BacklogStore
+from batuta.gateway.model_registry import ModelRegistry
+from batuta.gateway.proxy import ModelGatewayProxy
+from batuta.governance.audit_log import GovernanceAuditLog
+from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
+from batuta.knowledge.store import KnowledgeStore
+from batuta.mcp_server.http_server import BatutaControlHttpServer
+from batuta.mcp_server.service import BatutaControlService
+from batuta.sandbox.manager import SandboxManager
+from batuta.telemetry.store import TelemetryStore
+from batuta.triage.router import TriageRouterAgent
+from batuta.vcs.pr_publisher import DraftPRPublisher
+from batuta.verification.gate_runner import VerificationGateRunner
+from batuta.workers.coding_harness import HeadlessCodingHarness
+
+
+def _build_control_service(tmp_path: Path) -> BatutaControlService:
+    registry = ModelRegistry("config/models.yaml")
+    backlog = BacklogStore(tmp_path / "b.db")
+    telemetry = TelemetryStore(tmp_path / "t.db")
+    audit = GovernanceAuditLog(tmp_path / "a.db")
+    kstore = KnowledgeStore(tmp_path / "k")
+    scheduler = DualTrackScheduler(backlog, TriageRouterAgent(registry, dry_run=True))
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=kstore,
+        sandbox_manager=SandboxManager("config/sandbox.yaml", dry_run=True),
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        telemetry_store=telemetry,
+        audit_log=audit,
+    )
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
+    return BatutaControlService(
+        graph=graph,
+        backlog_store=backlog,
+        scheduler=scheduler,
+        knowledge_store=kstore,
+        telemetry_store=telemetry,
+        audit_log=audit,
+    )
+
+
+async def _raw_http(port: int, payload: bytes) -> str:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        if payload:
+            writer.write(payload)
+            await writer.drain()
+        data = await asyncio.wait_for(reader.read(4096), timeout=3.0)
+        return data.decode("latin-1", errors="replace")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_http_server_and_proxy_enforce_body_header_and_timeout_limits(tmp_path: Path) -> None:
+    service = _build_control_service(tmp_path)
+    async with BatutaControlHttpServer(
+        service,
+        host="127.0.0.1",
+        port=0,
+        auth_token="secret-token",
+        header_timeout_seconds=0.2,
+        max_body_bytes=1024,
+    ) as server:
+        assert server.bound_port is not None
+
+        # 1. Oversized Content-Length rejected with 413 pre-auth without reading body
+        resp_413 = await _raw_http(
+            server.bound_port,
+            b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n",
+        )
+        assert "413 Payload Too Large" in resp_413
+
+        # 2. Header count flood (>64) rejected with 431
+        flood_headers = "".join(f"X-H-{i}: val\r\n" for i in range(70)).encode()
+        resp_431 = await _raw_http(
+            server.bound_port,
+            b"GET /healthz HTTP/1.1\r\n" + flood_headers + b"\r\n",
+        )
+        assert "431 Request Header Fields Too Large" in resp_431
+
+        # 3. Slowloris partial header times out with 408
+        resp_408 = await _raw_http(server.bound_port, b"GET /healthz HTTP/1.1\r\n")
+        assert "408 Request Timeout" in resp_408
+
+    # 4. Sandbox ModelGatewayProxy enforces identical 413 bound
+    registry = ModelRegistry("config/models.yaml")
+    async with ModelGatewayProxy(
+        registry, socket_dir=None, tcp_port=0, max_body_bytes=512
+    ) as proxy:
+        assert proxy.bound_tcp_port is not None
+        proxy_413 = await _raw_http(
+            proxy.bound_tcp_port,
+            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 4096\r\n\r\n",
+        )
+        assert "413 Payload Too Large" in proxy_413

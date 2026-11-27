@@ -7,6 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
+from batuta.gateway.http_limits import (
+    DEFAULT_HEADER_TIMEOUT_SECONDS,
+    DEFAULT_MAX_BODY_BYTES,
+    HttpRequestLimitError,
+    read_bounded_http_request,
+)
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelRegistry,
@@ -34,6 +40,8 @@ class ModelGatewayProxy:
         socket_dir: str | Path | None = None,
         tcp_host: str = "127.0.0.1",
         tcp_port: int | None = None,
+        header_timeout_seconds: float = DEFAULT_HEADER_TIMEOUT_SECONDS,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
         self.model_registry = model_registry
         self.socket_dir = Path(socket_dir) if socket_dir else None
@@ -42,6 +50,8 @@ class ModelGatewayProxy:
         )
         self.tcp_host = tcp_host
         self.tcp_port = tcp_port
+        self.header_timeout_seconds = header_timeout_seconds
+        self.max_body_bytes = max_body_bytes
 
         self._sessions_by_token: dict[str, _SessionRouting] = {}
         self._sessions_by_id: dict[str, _SessionRouting] = {}
@@ -147,27 +157,19 @@ class ModelGatewayProxy:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            request_line = await reader.readline()
-            if not request_line:
+            try:
+                parsed_req = await read_bounded_http_request(
+                    reader,
+                    header_timeout_seconds=self.header_timeout_seconds,
+                    max_body_bytes=self.max_body_bytes,
+                )
+            except HttpRequestLimitError as exc:
+                await self._send_json(writer, exc.status_code, {"error": exc.message})
                 return
-            parts = request_line.decode("latin-1").strip().split(" ")
-            if len(parts) < 2:
-                await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
+            if parsed_req is None:
                 return
-            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
-
-            headers: dict[str, str] = {}
-            while True:
-                line = await reader.readline()
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-                decoded = line.decode("latin-1").strip()
-                if ":" in decoded:
-                    k, v = decoded.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-
-            content_length = int(headers.get("content-length", "0") or "0")
-            body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
+            method, raw_target, headers, body_bytes = parsed_req
+            path = raw_target.split("?", 1)[0]
 
             auth_header = headers.get("authorization", "")
             token = ""
@@ -316,6 +318,10 @@ class ModelGatewayProxy:
             400: "Bad Request",
             401: "Unauthorized",
             404: "Not Found",
+            408: "Request Timeout",
+            413: "Payload Too Large",
+            414: "URI Too Long",
+            431: "Request Header Fields Too Large",
             500: "Internal Server Error",
             502: "Bad Gateway",
         }

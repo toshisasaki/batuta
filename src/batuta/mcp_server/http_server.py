@@ -7,6 +7,12 @@ from urllib.parse import parse_qs, unquote
 
 from batuta.backlog.github_sync import GitHubIssueSync, verify_github_signature
 from batuta.dashboard import load_static_asset
+from batuta.gateway.http_limits import (
+    DEFAULT_HEADER_TIMEOUT_SECONDS,
+    DEFAULT_MAX_BODY_BYTES,
+    HttpRequestLimitError,
+    read_bounded_http_request,
+)
 from batuta.governance.auth import ReviewerClaims, ReviewerTokenManager
 from batuta.mcp_server.protocol import McpJsonRpcHandler
 from batuta.mcp_server.service import BatutaControlService
@@ -40,6 +46,8 @@ class BatutaControlHttpServer:
         github_sync: GitHubIssueSync | None = None,
         github_webhook_secret: str | None = None,
         require_signed_reviewer_tokens: bool = False,
+        header_timeout_seconds: float = DEFAULT_HEADER_TIMEOUT_SECONDS,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
         self.service = service
         self.rpc_handler = McpJsonRpcHandler(service)
@@ -51,6 +59,8 @@ class BatutaControlHttpServer:
             "BATUTA_GITHUB_WEBHOOK_SECRET", ""
         )
         self.require_signed_reviewer_tokens = require_signed_reviewer_tokens
+        self.header_timeout_seconds = header_timeout_seconds
+        self.max_body_bytes = max_body_bytes
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
 
@@ -103,29 +113,20 @@ class BatutaControlHttpServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            req_line = await reader.readline()
-            if not req_line:
+            try:
+                parsed_req = await read_bounded_http_request(
+                    reader,
+                    header_timeout_seconds=self.header_timeout_seconds,
+                    max_body_bytes=self.max_body_bytes,
+                )
+            except HttpRequestLimitError as exc:
+                await self._send_json(writer, exc.status_code, {"error": exc.message})
                 return
-            parts = req_line.decode("latin-1").strip().split(" ")
-            if len(parts) < 2:
-                await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
+            if parsed_req is None:
                 return
-            method = parts[0].upper()
-            path, _, query_str = parts[1].partition("?")
+            method, raw_target, headers, body_bytes = parsed_req
+            path, _, query_str = raw_target.partition("?")
             query_params = parse_qs(query_str)
-
-            headers: dict[str, str] = {}
-            while True:
-                line = await reader.readline()
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-                decoded = line.decode("latin-1").strip()
-                if ":" in decoded:
-                    k, v = decoded.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-
-            content_length = int(headers.get("content-length", "0") or "0")
-            body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
 
             # Public PWA shell & health routes
             if method == "GET" and path == "/":
@@ -395,6 +396,10 @@ class BatutaControlHttpServer:
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
+            408: "Request Timeout",
+            413: "Payload Too Large",
+            414: "URI Too Long",
+            431: "Request Header Fields Too Large",
             500: "Internal Server Error",
             503: "Service Unavailable",
         }
