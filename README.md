@@ -1,6 +1,6 @@
-# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.0.0`)
+# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.1.0`)
 
-Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a living codebase memory with cross-module semantic retrieval, dual-track autonomous backlog with lossless priority preemption, zero-setup SQLite durability + multi-host PostgreSQL (`FOR UPDATE SKIP LOCKED`) scaling, enterprise governance & cryptographic reviewer tokens, OpenTelemetry/Langfuse observability, a standalone MCP Control Server, and an XSS-hardened, live-streaming Mobile PWA HITL dashboard.
+Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a pluggable coding worker layer (`auto`/`aider`/`native_patch`/`custom_cli`), living codebase memory with file-locked local merging + `PostgresKnowledgeStore` and configurable dense embeddings, dual-track autonomous backlog with heartbeat leases & cross-process preemption, zero-setup SQLite + pooled multi-host PostgreSQL (`psycopg_pool` + `AsyncPostgresSaver` + `LISTEN/NOTIFY`), enterprise governance & revocable HMAC reviewer tokens, GitHub/GitLab/Forgejo webhooks & REST publishing, a hardened MCP Control Server, and a CSP-protected Mobile PWA dashboard.
 
 ## Documentation
 
@@ -9,12 +9,12 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 - **[Architecture, Execution Flow & Threat Model](docs/architecture.md)** — Vision, goals, 6-plane architecture, tech stack, Mermaid flow/sequence diagrams, and STRIDE threat model
 - **[Complete User Guide](docs/user-guide.md)** — Step-by-step installation, zero-config onboarding (`init`, `doctor`, `fix`, `status`), sandbox profiles, live & dry-run workflows, HITL resume, MCP & Mobile PWA setup
 - **[Configuration Reference](docs/configuration.md)** — Exhaustive schemas for `models.yaml`, `sandbox.yaml`, `governance.yaml`, `benchmarks.yaml`, task JSON, env vars, storage backends, and API/MCP endpoints
-- **[Current Limitations](docs/limitations.md)** — Known `v1.2.0` constraints and workarounds
+- **[Current Limitations](docs/limitations.md)** — Known `v2.1.0` constraints and workarounds
 - **[CLI Manpage (`batuta(1)`)](docs/man/batuta.1)** — View locally with `man docs/man/batuta.1`
 
 ---
 
-## Core Capabilities (`v2.0.0`)
+## Core Capabilities (`v2.1.0`)
 
 ### 1. Provider-Agnostic N-Tier Model Gateway & Metered Streaming Proxy
 - **N-Tier Model Registry** (`src/batuta/gateway/model_registry.py`, `config/models.yaml`):
@@ -30,18 +30,20 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
   - **Top-K Cross-Module Semantic Lesson Retrieval** (`retrieve_semantic_entries`) surfaces relevant `FAILURE_LESSON` entries into deliberation and coding prompts even for newly created files with zero exact path overlap.
 
 ### 3. Pluggable Polyglot Sandboxes, Persistent Container Reuse & 6-Gate Verification
-- **Sandbox Manager & Multi-Toolchain Profiles** (`src/batuta/sandbox/`, `docker/Dockerfile.sandbox`):
-  - Supports `docker` (gVisor `runsc` with automatic fallback), `arapuca_vm`, and `arapuca_process` with `--network=none`, `--read-only`, `--cap-drop=ALL`, non-root UID `10001`, secret stripping, and persistent detached container reuse (`reuse_container: true` via `docker exec`).
+- **Sandbox Manager, Read-Only `.git` Isolation & Pluggable Coding Workers** (`src/batuta/sandbox/`, `src/batuta/workers/`, `docker/Dockerfile.sandbox`):
+  - Supports `docker` (gVisor `runsc` with automatic fallback, read-only `/workspace/.git:ro` mount, host-UID alignment, `GOTMPDIR`/`CARGO_TARGET_DIR` inside `/home/batuta` tmpfs while keeping `/tmp:noexec`), `arapuca_vm`, and `arapuca_process` with `--network=none`, `--read-only`, `--cap-drop=ALL`, and persistent container reuse.
+  - Pluggable `CodingWorkerAdapter` (`coding_worker: auto` defaults to `aider` with automatic `native_patch` fallback, plus `custom_cli` YAML templates for OpenCode/Claude/Codex and `batuta.coding_workers` entry-point plugins).
   - Multi-toolchain build profiles (`python`, `node`, `rust`, `go`, `polyglot`) managed via `batuta sandbox build` and `batuta sandbox inspect`.
-- **Auto-Detected Polyglot Verification & Native REST VCS** (`src/batuta/verification/`, `src/batuta/vcs/`):
+- **Auto-Detected Polyglot Verification, Polyglot SAST & Multi-Forge VCS** (`src/batuta/verification/`, `src/batuta/scanner/`, `src/batuta/vcs/`):
   - Auto-detects `Cargo.toml`, `go.mod`, `package.json`/`tsconfig.json`, and `pyproject.toml` toolchains across `BUILD -> LINTER -> GITLEAKS_SECRETS -> SEMGREP_SAST -> UNIT_TESTS -> INTEGRATION_TESTS`.
-  - Native REST PR/MR and issue publishing for **GitHub**, **GitLab**, and **Forgejo/Gitea** (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `FORGEJO_TOKEN`) with automatic fallback to `gh` CLI.
+  - Polyglot SAST rules (Python, TypeScript/JavaScript, Go, Rust) with directory-stratified sampling, `--enable-cli-scanners`, and incremental `--since <git-ref>` scanning.
+  - Native REST PR/MR & issue publishing plus inbound signed webhooks (`/webhooks/github`, `/webhooks/gitlab`, `/webhooks/forgejo`) with neutralized host Git flags (`core.hooksPath=/dev/null`, `core.fsmonitor=false`).
 
 ### 4. Bounded Multi-Agent Deliberation, Autonomous Discovery & Continuous Worker
-- **Bounded 6-Turn Deliberation & Peer Review** (`src/batuta/deliberation/`):
-  - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` produce signed `ImplementationSpec`, `TestPlan`, and `AuditVerdict` artifacts before coding, followed by post-implementation Security + QA diff review with 2-strike veto escalation.
-- **Unified LangGraph Workflow Engine & Zero-Setup Durability** (`src/batuta/graph/`):
-  - Single `build_workflow_graph(deps, checkpointer, options=WorkflowOptions(...))` engine backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`) for cross-process HITL resume—or multi-host PostgreSQL (`AsyncPostgresSaver` + `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore`, `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog` in `src/batuta/storage/`).
+- **Bounded 6-Turn Deliberation & Concurrent Peer Review** (`src/batuta/deliberation/`):
+  - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` produce signed `ImplementationSpec`, `TestPlan`, and `AuditVerdict` artifacts before coding, followed by concurrent Security + QA post-implementation diff review with 2-strike veto escalation.
+- **Unified Async LangGraph Engine, Pooled PostgreSQL & Worker Leases** (`src/batuta/graph/`, `src/batuta/storage/`):
+  - Single `build_workflow_graph(deps, checkpointer, options=WorkflowOptions(...))` engine backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`)—or pooled multi-host PostgreSQL (`psycopg_pool.ConnectionPool`, end-to-end `AsyncPostgresSaver`, `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore` with heartbeat leases & stale zombie reaping, SQL-aggregated `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay).
 - **Continuous Worker & Zero-Config CLI UX** (`src/batuta/cli.py`, `src/batuta/cli_diagnostics.py`, `src/batuta/defaults/`):
   - Bundled default YAML configs let you run `batuta init`, `batuta doctor`, `batuta fix "<prompt>"`, `batuta status`, `batuta worker`, and `batuta serve --with-worker` in any external repository without manual YAML copying.
 

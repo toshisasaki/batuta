@@ -4,6 +4,7 @@ import json
 import sys
 from typing import Any
 
+from batuta import __version__ as BATUTA_VERSION
 from batuta.mcp_server.prompts import MCP_BRIDGE_SYSTEM_PROMPT
 from batuta.mcp_server.service import BatutaControlService
 
@@ -127,7 +128,7 @@ class McpJsonRpcHandler:
                 result: dict[str, Any] = {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "batuta-mcp-control", "version": "1.0.0"},
+                    "serverInfo": {"name": "batuta-mcp-control", "version": BATUTA_VERSION},
                 }
             elif method == "ping":
                 result = {}

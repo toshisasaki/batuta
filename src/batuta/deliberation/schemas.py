@@ -1,4 +1,4 @@
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,7 @@ class ImplementationSpec(BaseModel):
 
 
 class TestCaseSpec(BaseModel):
+    __test__: ClassVar[bool] = False
     test_name: str
     test_type: Literal["UNIT", "INTEGRATION", "REGRESSION", "SECURITY_NEGATIVE"]
     target_file: str
@@ -45,6 +46,7 @@ class TestCaseSpec(BaseModel):
 
 
 class TestPlan(BaseModel):
+    __test__: ClassVar[bool] = False
     model_routing: ModelBindingMetadata
     plan_id: str
     ticket_id: str

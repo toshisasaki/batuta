@@ -100,7 +100,7 @@ rules:
       - pattern: dangerouslySetInnerHTML
     message: Avoid raw HTML injection without sanitization (CWE-79).
     languages: [typescript, javascript]
-    severity: WARNING
+    severity: ERROR
 
   - id: batuta-js-tls-reject-unauthorized-false
     pattern: "rejectUnauthorized: false"
@@ -142,4 +142,4 @@ rules:
     pattern: std::mem::transmute(...)
     message: Audit std::mem::transmute for undefined behavior and prefer safe conversions.
     languages: [rust]
-    severity: WARNING
+    severity: ERROR

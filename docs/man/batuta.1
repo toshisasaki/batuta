@@ -1,4 +1,4 @@
-.TH BATUTA 1 "2026-11-23" "Batuta 2.0.0" "User Commands"
+.TH BATUTA 1 "2026-11-28" "Batuta 2.1.0" "User Commands"
 .SH NAME
 batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .SH SYNOPSIS
@@ -120,12 +120,16 @@ plus the same workflow/storage options as
 .BR run .
 .TP
 .B scan
-Scan a repository using AST/ruff/semgrep collectors, deduplicate findings, and
+Scan a repository using polyglot static/AST/ruff/semgrep collectors, deduplicate findings, and
 enqueue Track B bug tickets. Accepts
 .BR \-\-repo ,
 .BR \-\-backlog\-db ,
 .BR \-\-models\-config ,
 .BR \-\-knowledge\-dir ,
+.BR \-\-postgres\-dsn ,
+.BR \-\-enable\-cli\-scanners ,
+.BR "\-\-since REF" ,
+.BR "\-\-max\-files N" ,
 .BR \-\-publish\-github\-issues ,
 and
 .BR \-\-dry\-run .
@@ -174,18 +178,24 @@ mode. Accepts
 and
 .BR "\-\-write\-overrides PATH" .
 .TP
-.B token issue
+.B token issue | revoke
 Issue an HMAC-SHA256 signed per-reviewer bearer token
 .RI ( btk.* )
 binding
 .I reviewer_identity
-cryptographically on the control server. Accepts
-.BR "\-\-reviewer IDENTITY" ,
+cryptographically on the control server
+.RB ( "\-\-reviewer IDENTITY" ,
 .BR "\-\-role {admin,reviewer,operator}" ,
 .BR "\-\-ttl\-hours HOURS" ,
 .BR "\-\-auth\-token SECRET" ,
-and
-.BR "\-\-format {text,json}" .
+.BR "\-\-format {text,json}" ),
+or revoke an issued token by
+.I jti
+.RB ( "\-\-jti ID" ,
+.BR "\-\-reviewer ADMIN" ,
+.BR "\-\-reason TEXT" ,
+.BR "\-\-audit\-db PATH" ,
+.BR "\-\-postgres\-dsn DSN" ).
 .TP
 .B sandbox build | inspect
 Build hardened multi-toolchain sandbox images

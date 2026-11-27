@@ -23,6 +23,9 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 | `tiers[].fallbacks` | `list` | `[]` | Ordered list of intra-rank failover endpoints (same schema as `primary`) |
 | `agent_overrides.<role>.min_rank` | `int` | `1` | Minimum rank allowed for this agent role (clamps lower requests upward) |
 | `agent_overrides.<role>.max_rank` | `int` | `max_rank` | Maximum rank allowed for this agent role (clamps higher requests downward) |
+| `embeddings.provider` | `enum` | `hash` | Semantic embedder for memory retrieval & deduplication: `hash` (offline) or `litellm` |
+| `embeddings.model` | `str` | `text-embedding-3-small` | LiteLLM embedding model used when `embeddings.provider: litellm` |
+| `embeddings.dimensions` | `int` | `256` | Vector dimensionality (`>= 16`) |
 
 ### Supported Agent Role Keys
 
@@ -103,6 +106,8 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | :--- | :--- | :--- | :--- |
 | `default_driver` | `enum` | `docker` | Default sandbox backend: `docker`, `arapuca_vm`, or `arapuca_process` |
 | `gvisor_enabled` | `bool` | `true` | Attempt `--runtime=runsc` for Docker; falls back gracefully to host runtime if absent |
+| `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`aider` with `native_patch` fallback), `aider`, `native_patch`, `custom_cli`, or plugin name |
+| `custom_worker_cli.command_template` | `list[str]` | `[]` | Template argv for `coding_worker: custom_cli` supporting `{prompt}`, `{model}`, `{provider}`, `{files}` |
 
 ### `drivers.docker`
 
@@ -114,7 +119,7 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | `network_mode` | `none` | Disables all outbound/inbound container networking |
 | `read_only` | `true` | Mounts root filesystem read-only (with writable `/tmp` tmpfs) |
 | `cap_drop` | `[ALL]` | Drops all Linux kernel capabilities |
-| `user` | `"10001:10001"` | Unprivileged non-root UID:GID |
+| `user` | `"10001:10001"` | Unprivileged non-root UID:GID (or `"host"` / `"auto"` to match host POSIX UID:GID) |
 | `reuse_container` | `true` | Starts one persistent detached container per ticket (`docker exec`) instead of cold-booting per gate |
 | `resources.cpus` | `2.0` | CPU core quota |
 | `resources.memory` | `4g` | Memory ceiling |
@@ -211,10 +216,13 @@ Passed to `batuta run --task-file <path>`:
 | `OPENAI_API_KEY` | `ModelRegistry` | OpenAI API key (if referenced by `api_key_env`) |
 | `ANTHROPIC_API_KEY` | `ModelRegistry` | Anthropic API key (if referenced by `api_key_env`) |
 | `LITELLM_LOCAL_MODEL_COST_MAP` | `ModelRegistry` | Automatically defaulted to `"True"` to avoid network calls on import |
-| `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling multi-host `AsyncPostgresSaver`, `PostgresBacklogStore` (`FOR UPDATE SKIP LOCKED`), `PostgresTelemetryStore`, and `PostgresGovernanceAuditLog` |
+| `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling pooled (`psycopg_pool`) `AsyncPostgresSaver`, `PostgresBacklogStore`, `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay |
 | `BATUTA_CONTROL_TOKEN` | `BatutaControlHttpServer` & `ReviewerTokenManager` | Master Bearer token / HMAC-SHA256 signing secret for `btk.*` reviewer tokens |
+| `BATUTA_CONTROL_PREVIOUS_TOKEN` | `BatutaControlHttpServer` | Optional comma-separated prior signing secrets for zero-downtime key rotation |
 | `BATUTA_WEBHOOK_SECRET` | `InterruptNotifier` | HMAC-SHA256 secret for `X-Batuta-Signature-256` outbound HITL webhook signatures |
 | `BATUTA_GITHUB_WEBHOOK_SECRET` | `BatutaControlHttpServer` | HMAC-SHA256 shared secret for validating `POST /webhooks/github` |
+| `BATUTA_GITLAB_WEBHOOK_SECRET` | `BatutaControlHttpServer` | Shared `X-Gitlab-Token` secret for validating `POST /webhooks/gitlab` |
+| `BATUTA_FORGEJO_WEBHOOK_SECRET` | `BatutaControlHttpServer` | HMAC-SHA256 shared secret for validating `POST /webhooks/forgejo` |
 | `GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_API_URL` | `rest_clients` | Native GitHub / GitHub Enterprise REST API authentication for PRs & issues |
 | `GITLAB_TOKEN` | `rest_clients` | Native GitLab REST API authentication for Merge Requests & issues |
 | `FORGEJO_TOKEN` / `GITEA_TOKEN` | `rest_clients` | Native Forgejo / Gitea REST API authentication for Pull Requests & issues |
@@ -244,7 +252,11 @@ When running `batuta serve`:
 | :--- | :--- | :--- |
 | `GET /`, `/manifest.webmanifest`, `/sw.js` | Public | Mobile-first PWA shell & service worker |
 | `GET /healthz` | Public | Liveness probe (`{"status": "ok", "service": "batuta-control"}`) |
+| `POST /api/v1/auth/session` | Public (Token body) | Exchange a valid Bearer/`btk.*` token for an `HttpOnly; SameSite=Strict` session cookie |
+| `POST /api/v1/auth/logout` | Public | Clear `batuta_session` cookie |
 | `POST /webhooks/github` | `X-Hub-Signature-256` | Receives GitHub `issues` and merged `pull_request` webhooks |
+| `POST /webhooks/gitlab` | `X-Gitlab-Token` | Receives GitLab `Issue Hook` and merged `Merge Request Hook` webhooks |
+| `POST /webhooks/forgejo` | `X-Forgejo-Signature` | Receives Forgejo/Gitea `issues` and merged `pull_request` webhooks |
 | `POST /mcp` | `Bearer <token>` | JSON-RPC 2.0 MCP endpoint (resources, tools, prompts) |
 | `GET /sse` | `Bearer <token>` | Live pub/sub Server-Sent Events stream (`?once=1` or `X-SSE-Mode: snapshot` for one-shot snapshot) |
 | `GET /api/v1/approvals` | `Bearer <token>` | List pending HITL approval interrupts |
