@@ -1,0 +1,300 @@
+import importlib.metadata
+import shutil
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from batuta.deliberation.personas import extract_json_object
+from batuta.gateway.model_registry import (
+    ModelBindingMetadata,
+    ModelEndpointConfig,
+    ModelRegistry,
+)
+from batuta.knowledge.schemas import CandidateInsight
+from batuta.sandbox.manager import DriverKind, SandboxManager
+
+_NATIVE_PATCH_SYSTEM_PROMPT = """You are Batuta's deterministic code patcher.
+Return ONLY a valid JSON object matching this schema:
+{
+  "operations": [
+    {
+      "action": "PATCH" | "CREATE" | "DELETE",
+      "file_path": "relative/path/to/file",
+      "search": "exact substring to replace (required for PATCH)",
+      "replace": "replacement text (required for PATCH)",
+      "content": "full file contents (required for CREATE)"
+    }
+  ]
+}
+Rules:
+- Never modify files outside the requested target_files (or corresponding test files under tests/).
+- Never touch .git/ or paths containing '..'.
+- Keep edits minimal, idiomatic, and syntactically valid."""
+
+
+@dataclass
+class WorkerExecutionContext:
+    ticket_id: str
+    session_id: str
+    workspace_path: str
+    driver: DriverKind
+    target_files: list[str]
+    prompt: str
+    current_rank: int
+    escalated_from_rank: int | None
+    primary_model: ModelEndpointConfig
+    model_registry: ModelRegistry
+    sandbox_manager: SandboxManager
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class WorkerRunOutcome:
+    adapter_name: str
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    model_routing: ModelBindingMetadata | None = None
+    discovered_insights: list[CandidateInsight] = field(default_factory=list)
+
+
+class CodingWorkerAdapter(Protocol):
+    """Pluggable coding worker interface (Aider, NativePatch, Generic CLI, or external plugins)."""
+
+    name: str
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome: ...
+
+
+class AiderWorkerAdapter:
+    """Executes headless Aider CLI inside the isolated sandbox."""
+
+    name: str = "aider"
+
+    @staticmethod
+    def build_command(
+        target_files: list[str],
+        prompt: str,
+        model_name: str | None = None,
+    ) -> list[str]:
+        cmd = [
+            "aider",
+            "--yes-always",
+            "--no-auto-commits",
+            "--map-tokens",
+            "2048",
+        ]
+        if model_name:
+            cmd.extend(["--model", f"openai/{model_name}"])
+        cmd.extend(["--message", prompt, *target_files])
+        return cmd
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
+        cmd = self.build_command(
+            target_files=ctx.target_files,
+            prompt=ctx.prompt,
+            model_name=ctx.primary_model.model,
+        )
+        res = ctx.sandbox_manager.exec_in_sandbox(ctx.session_id, cmd, env=ctx.extra_env or None)
+        return WorkerRunOutcome(
+            adapter_name=self.name,
+            exit_code=res.exit_code,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+
+
+class NativePatchWorkerAdapter:
+    """Zero-CLI structured SEARCH/REPLACE patcher routed directly through ModelRegistry."""
+
+    name: str = "native_patch"
+
+    @staticmethod
+    def _safe_resolve(workspace_root: Path, rel_path: str) -> Path:
+        clean = rel_path.strip().replace("\\", "/").lstrip("/")
+        if not clean or ".." in Path(clean).parts or ".git" in Path(clean).parts:
+            raise ValueError(f"Unsafe patch target path rejected: {rel_path}")
+        resolved_root = workspace_root.resolve()
+        candidate = (resolved_root / clean).resolve()
+        if resolved_root not in candidate.parents and candidate != resolved_root:
+            raise ValueError(f"Path escapes workspace root: {rel_path}")
+        return candidate
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
+        if ctx.sandbox_manager.dry_run:
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout="DRY_RUN_NATIVE_PATCH_OK",
+            )
+
+        ws = Path(ctx.workspace_path)
+        file_sections: list[str] = []
+        total_chars = 0
+        for rel in ctx.target_files:
+            p = ws / rel
+            if p.is_file() and total_chars < 48000:
+                content = p.read_text(encoding="utf-8", errors="replace")[:16000]
+                file_sections.append(f"### File: {rel}\n```\n{content}\n```")
+                total_chars += len(content)
+
+        user_msg = ctx.prompt
+        if file_sections:
+            user_msg = f"{user_msg}\n\n## Current Target File Contents\n\n" + "\n\n".join(
+                file_sections
+            )
+
+        try:
+            resp, routing = ctx.model_registry.chat_completion(
+                requested_rank=ctx.current_rank,
+                messages=[
+                    {"role": "system", "content": _NATIVE_PATCH_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ],
+                agent_name="implementer_coder",
+                escalated_from_rank=ctx.escalated_from_rank,
+                temperature=0.0,
+            )
+            choices = resp.get("choices") or []
+            raw_text = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+            payload = extract_json_object(raw_text)
+            operations = payload.get("operations") or []
+            if not isinstance(operations, list):
+                raise TypeError("Missing operations list in native_patch response")
+
+            applied: list[str] = []
+            for op in operations:
+                if not isinstance(op, dict):
+                    continue
+                action = str(op.get("action") or "PATCH").upper()
+                rel_path = str(op.get("file_path") or "")
+                target = self._safe_resolve(ws, rel_path)
+                if action == "CREATE":
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(str(op.get("content") or ""), encoding="utf-8")
+                    applied.append(f"CREATE {rel_path}")
+                elif action == "DELETE":
+                    target.unlink(missing_ok=True)
+                    applied.append(f"DELETE {rel_path}")
+                elif action == "PATCH":
+                    if not target.is_file():
+                        raise FileNotFoundError(f"PATCH target not found: {rel_path}")
+                    current = target.read_text(encoding="utf-8", errors="replace")
+                    search = str(op.get("search") or "")
+                    replace = str(op.get("replace") or "")
+                    if not search or search not in current:
+                        raise ValueError(f"SEARCH block not found in {rel_path}")
+                    updated = current.replace(search, replace, 1)
+                    target.write_text(updated, encoding="utf-8")
+                    applied.append(f"PATCH {rel_path}")
+                else:
+                    raise ValueError(f"Unsupported native_patch action: {action}")
+
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout="\n".join(applied),
+                model_routing=routing,
+            )
+        except Exception as exc:
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=1,
+                stderr=f"NativePatchWorkerAdapter failed: {exc}",
+            )
+
+
+class GenericCliWorkerAdapter:
+    """Template-driven CLI adapter supporting OpenCode, Claude Code, Codex CLI, or custom tools."""
+
+    def __init__(
+        self,
+        command_template: list[str],
+        *,
+        adapter_name: str = "custom_cli",
+    ) -> None:
+        if not command_template:
+            raise ValueError("command_template must be non-empty for GenericCliWorkerAdapter")
+        self.command_template = list(command_template)
+        self.name = adapter_name
+
+    def build_command(self, ctx: WorkerExecutionContext) -> list[str]:
+        cmd: list[str] = []
+        for token in self.command_template:
+            if token == "{files}":
+                cmd.extend(ctx.target_files)
+            else:
+                cmd.append(
+                    token.replace("{prompt}", ctx.prompt)
+                    .replace("{model}", ctx.primary_model.model)
+                    .replace("{provider}", ctx.primary_model.provider)
+                )
+        return cmd
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
+        cmd = self.build_command(ctx)
+        res = ctx.sandbox_manager.exec_in_sandbox(ctx.session_id, cmd, env=ctx.extra_env or None)
+        return WorkerRunOutcome(
+            adapter_name=self.name,
+            exit_code=res.exit_code,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+
+
+_CUSTOM_ADAPTER_REGISTRY: dict[str, Callable[..., CodingWorkerAdapter]] = {}
+
+
+def register_worker_adapter(name: str, factory: Callable[..., CodingWorkerAdapter]) -> None:
+    """Registers a custom coding worker adapter factory by name."""
+    _CUSTOM_ADAPTER_REGISTRY[name.strip().lower()] = factory
+
+
+def _discover_entrypoint_adapter(name: str) -> CodingWorkerAdapter | None:
+    try:
+        eps = importlib.metadata.entry_points(group="batuta.coding_workers")
+        for ep in eps:
+            if ep.name.lower() == name:
+                loaded = ep.load()
+                return loaded() if callable(loaded) else loaded
+    except Exception:
+        pass
+    return None
+
+
+def resolve_coding_worker_adapter(
+    mode: str = "auto",
+    *,
+    driver: DriverKind = "docker",
+    dry_run: bool = False,
+    custom_cli_config: dict[str, Any] | None = None,
+) -> CodingWorkerAdapter:
+    """Resolves the active CodingWorkerAdapter (defaulting to auto: aider with native_patch fallback)."""
+    normalized = (mode or "auto").strip().lower()
+
+    if normalized == "auto":
+        if driver in ("docker", "arapuca_vm") or dry_run or shutil.which("aider") is not None:
+            return AiderWorkerAdapter()
+        return NativePatchWorkerAdapter()
+
+    if normalized == "aider":
+        return AiderWorkerAdapter()
+
+    if normalized == "native_patch":
+        return NativePatchWorkerAdapter()
+
+    if normalized == "custom_cli":
+        cfg = custom_cli_config or {}
+        template = list(cfg.get("command_template") or [])
+        cli_name = str(cfg.get("name") or "custom_cli")
+        return GenericCliWorkerAdapter(template, adapter_name=cli_name)
+
+    if normalized in _CUSTOM_ADAPTER_REGISTRY:
+        return _CUSTOM_ADAPTER_REGISTRY[normalized]()
+
+    ep_adapter = _discover_entrypoint_adapter(normalized)
+    if ep_adapter is not None:
+        return ep_adapter
+
+    raise ValueError(f"Unknown coding_worker adapter: {mode}")

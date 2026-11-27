@@ -14,6 +14,12 @@ from batuta.vcs.git_safe import (
     snapshot_git_metadata,
     verify_git_metadata_unchanged,
 )
+from batuta.workers.adapters import (
+    AiderWorkerAdapter,
+    CodingWorkerAdapter,
+    WorkerExecutionContext,
+    resolve_coding_worker_adapter,
+)
 
 
 class PatchExecutionResult(BaseModel):
@@ -21,6 +27,7 @@ class PatchExecutionResult(BaseModel):
     ticket_id: str
     current_rank: int = Field(ge=1)
     attempt_number: int = Field(ge=1, le=3)
+    worker_adapter: str = "aider"
     modified_files: list[str]
     added_test_files: list[str]
     spec_adherence_checklist: list[str]
@@ -31,7 +38,15 @@ class PatchExecutionResult(BaseModel):
 
 
 class HeadlessCodingHarness:
-    """Wraps headless CLI coding workers (e.g., Aider / OpenHands) inside the isolated sandbox."""
+    """Wraps pluggable coding workers (auto/aider/native_patch/custom_cli) inside the sandbox."""
+
+    def __init__(
+        self,
+        adapter: CodingWorkerAdapter | None = None,
+        worker_mode: str | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self.worker_mode = worker_mode
 
     def build_implementer_prompt(
         self,
@@ -140,17 +155,11 @@ class HeadlessCodingHarness:
             joined_diag = "\n".join(failure_diagnostics)
             full_message = f"{prompt}\n\nFix the following verification errors:\n{joined_diag}"
 
-        cmd = [
-            "aider",
-            "--yes-always",
-            "--no-auto-commits",
-            "--map-tokens",
-            "2048",
-        ]
-        if model_name:
-            cmd.extend(["--model", f"openai/{model_name}"])
-        cmd.extend(["--message", full_message, *target_files])
-        return cmd
+        return AiderWorkerAdapter.build_command(
+            target_files=target_files,
+            prompt=full_message,
+            model_name=model_name,
+        )
 
     @staticmethod
     def validate_diff_scope(
@@ -265,15 +274,30 @@ class HeadlessCodingHarness:
             implementation_spec=implementation_spec,
             test_plan=test_plan,
         )
-        # failure_diagnostics already included in build_implementer_prompt
-        cmd = self.build_aider_command(
+
+        active_adapter = self.adapter or resolve_coding_worker_adapter(
+            mode=self.worker_mode or str(sandbox_manager.config.get("coding_worker", "auto")),
+            driver=session.driver,
+            dry_run=sandbox_manager.dry_run,
+            custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
+        )
+        worker_ctx = WorkerExecutionContext(
+            ticket_id=ticket_id,
+            session_id=session_id,
+            workspace_path=session.workspace_path,
+            driver=session.driver,
             target_files=effective_target_files,
             prompt=prompt,
-            failure_diagnostics=None,
-            model_name=primary_model.model,
+            current_rank=current_rank,
+            escalated_from_rank=escalated_from_rank,
+            primary_model=primary_model,
+            model_registry=model_registry,
+            sandbox_manager=sandbox_manager,
+            extra_env=extra_env,
         )
+
         before_git_meta = snapshot_git_metadata(session.workspace_path)
-        cmd_result = sandbox_manager.exec_in_sandbox(session_id, cmd, env=extra_env or None)
+        run_outcome = active_adapter.run(worker_ctx)
         git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
 
         checklist: list[str] = []
@@ -303,7 +327,9 @@ class HeadlessCodingHarness:
         added_test_files = [p for p in authorized_changes if p.startswith("tests/") or "test_" in p]
         modified_files = [p for p in authorized_changes if p not in set(added_test_files)]
 
-        routing = proxy.get_last_routing_metadata(session_id) if proxy is not None else None
+        routing = run_outcome.model_routing or (
+            proxy.get_last_routing_metadata(session_id) if proxy is not None else None
+        )
         if routing is None:
             routing = ModelBindingMetadata(
                 requested_rank=current_rank,
@@ -316,9 +342,10 @@ class HeadlessCodingHarness:
             )
 
         unresolved_blockers: list[str] = []
-        if cmd_result.exit_code != 0:
+        if run_outcome.exit_code != 0:
             unresolved_blockers.append(
-                f"Coding worker exited with code {cmd_result.exit_code}: {cmd_result.stderr.strip()[:400]}"
+                f"Coding worker ({run_outcome.adapter_name}) exited with code "
+                f"{run_outcome.exit_code}: {run_outcome.stderr.strip()[:400]}"
             )
         for tamper in git_tamper_errors:
             unresolved_blockers.append(f"SECURITY_BLOCKER: {tamper}")
@@ -328,9 +355,11 @@ class HeadlessCodingHarness:
             ticket_id=ticket_id,
             current_rank=current_rank,
             attempt_number=attempt_number,
+            worker_adapter=run_outcome.adapter_name,
             modified_files=modified_files,
             added_test_files=added_test_files,
             spec_adherence_checklist=checklist,
             unresolved_blockers=unresolved_blockers,
-            ready_for_verification=(cmd_result.exit_code == 0 and not git_tamper_errors),
+            ready_for_verification=(run_outcome.exit_code == 0 and not git_tamper_errors),
+            discovered_insights=run_outcome.discovered_insights,
         )

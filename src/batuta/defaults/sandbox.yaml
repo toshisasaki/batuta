@@ -1,5 +1,6 @@
 default_driver: docker
 gvisor_enabled: true
+coding_worker: auto
 
 drivers:
   docker:
