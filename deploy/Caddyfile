@@ -1,0 +1,13 @@
+# Automatic HTTPS reverse proxy for Batuta Control Server & Mobile PWA.
+# Enable with: docker compose --profile tls up -d
+# When deploying behind Caddy, set `control_server.trust_proxy_headers: true` in governance.yaml.
+{$BATUTA_DOMAIN:localhost} {
+	encode gzip
+
+	reverse_proxy batuta:8765 {
+		# Disable response buffering so /sse Server-Sent Events stream immediately
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+	}
+}

@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-batuta}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-batuta-local-dev}
+      POSTGRES_DB: ${POSTGRES_DB:-batuta}
+    volumes:
+      - batuta_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-batuta} -d ${POSTGRES_DB:-batuta}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  batuta:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BATUTA_CONTROL_TOKEN: ${BATUTA_CONTROL_TOKEN:?Set BATUTA_CONTROL_TOKEN in .env before starting Docker Compose}
+      BATUTA_POSTGRES_DSN: postgresql://${POSTGRES_USER:-batuta}:${POSTGRES_PASSWORD:-batuta-local-dev}@postgres:5432/${POSTGRES_DB:-batuta}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
+      FORGEJO_TOKEN: ${FORGEJO_TOKEN:-}
+      BATUTA_GITHUB_WEBHOOK_SECRET: ${BATUTA_GITHUB_WEBHOOK_SECRET:-}
+      BATUTA_GITLAB_WEBHOOK_SECRET: ${BATUTA_GITLAB_WEBHOOK_SECRET:-}
+      BATUTA_FORGEJO_WEBHOOK_SECRET: ${BATUTA_FORGEJO_WEBHOOK_SECRET:-}
+      BATUTA_WEBHOOK_SECRET: ${BATUTA_WEBHOOK_SECRET:-}
+      BATUTA_LOG_LEVEL: ${BATUTA_LOG_LEVEL:-INFO}
+    ports:
+      - "${BATUTA_BIND_HOST:-127.0.0.1}:${BATUTA_PORT:-8765}:8765"
+    volumes:
+      - ${BATUTA_REPO_PATH:-.}:/repo
+      - batuta_state:/data/.batuta
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      - batuta
+    environment:
+      BATUTA_DOMAIN: ${BATUTA_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  batuta_pgdata:
+  batuta_state:
+  caddy_data:
+  caddy_config:
