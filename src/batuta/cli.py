@@ -12,7 +12,12 @@ from typing import Any
 from langgraph.types import Command
 
 from batuta.backlog.github_sync import GitHubIssueSync
-from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator, run_worker_loop
+from batuta.backlog.scheduler import (
+    DualTrackScheduler,
+    PreemptionCoordinator,
+    default_worker_concurrency,
+    run_worker_loop,
+)
 from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.cli_diagnostics import (
     format_doctor_text,
@@ -561,6 +566,7 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
                     graph,
                     poll_interval=args.poll_interval,
                     max_cycles=args.max_cycles,
+                    concurrency=args.concurrency,
                     on_cycle_complete=_emit_cycle,
                 )
                 return 0
@@ -772,12 +778,18 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                         listener_task = asyncio.create_task(
                             service.listen_cluster_events(effective_pg_dsn)
                         )
+                    effective_concurrency = (
+                        args.concurrency
+                        if args.concurrency is not None
+                        else default_worker_concurrency()
+                    )
                     if args.with_worker:
                         worker_task = asyncio.create_task(
                             run_worker_loop(
                                 scheduler,
                                 graph,
                                 poll_interval=args.poll_interval,
+                                concurrency=effective_concurrency,
                                 on_cycle_complete=_broadcast_worker_cycle,
                             )
                         )
@@ -789,6 +801,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                                 "port": server.bound_port,
                                 "dashboard_url": f"http://{args.host}:{server.bound_port}/",
                                 "with_worker": bool(args.with_worker),
+                                "concurrency": effective_concurrency if args.with_worker else 0,
                             }
                         ),
                         flush=True,
@@ -1213,6 +1226,12 @@ def build_parser() -> argparse.ArgumentParser:
     wrkd_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     wrkd_p.add_argument("--poll-interval", type=float, default=2.0)
     wrkd_p.add_argument("--max-cycles", type=int, default=None)
+    wrkd_p.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Concurrent ticket workers (default: min(N/2, 4) based on CPU count)",
+    )
     wrkd_p.add_argument("--dry-run", action="store_true")
 
     pm_p = sub.add_parser("post-merge", help="Synchronize knowledge store after PR merge")
@@ -1266,6 +1285,12 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
     srv_p.add_argument("--with-worker", action="store_true")
     srv_p.add_argument("--poll-interval", type=float, default=2.0)
+    srv_p.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Concurrent ticket workers when --with-worker is enabled (default: min(N/2, 4))",
+    )
     srv_p.add_argument("--dry-run", action="store_true")
 
     init_p = sub.add_parser("init", help="Initialize .batuta/ config and knowledge store in a repo")

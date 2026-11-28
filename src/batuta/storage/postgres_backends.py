@@ -108,16 +108,27 @@ class PostgresBacklogStore(BacklogStore):
                     claimed_at TEXT,
                     heartbeat_at TEXT,
                     prior_status_before_claim TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at TEXT,
                     embedding_json JSONB NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
-            for col in ("claimed_by", "claimed_at", "heartbeat_at", "prior_status_before_claim"):
+            for col in (
+                "claimed_by",
+                "claimed_at",
+                "heartbeat_at",
+                "prior_status_before_claim",
+                "next_retry_at",
+            ):
                 conn.execute(
                     f"ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS {col} TEXT"
                 )
+            conn.execute(
+                "ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0"
+            )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_pg_backlog_sched
@@ -161,6 +172,8 @@ class PostgresBacklogStore(BacklogStore):
             claimed_by=row.get("claimed_by"),
             claimed_at=row.get("claimed_at"),
             heartbeat_at=row.get("heartbeat_at"),
+            retry_count=int(row.get("retry_count") or 0),
+            next_retry_at=row.get("next_retry_at"),
             embedding=embedding,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -257,17 +270,20 @@ class PostgresBacklogStore(BacklogStore):
             return row is not None
 
     def peek_next_runnable(self) -> BacklogTicket | None:
+        now = datetime.now(UTC).isoformat()
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM batuta_backlog_tickets
                 WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                  AND (next_retry_at IS NULL OR next_retry_at <= %s)
                 ORDER BY
                   CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
                   priority_score DESC,
                   created_at ASC
                 LIMIT 1
-                """
+                """,
+                (now,),
             ).fetchone()
             return self._dict_to_ticket(row) if row is not None else None
 
@@ -283,6 +299,7 @@ class PostgresBacklogStore(BacklogStore):
                     SELECT ticket_id, status AS prior_status
                     FROM batuta_backlog_tickets
                     WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                      AND (next_retry_at IS NULL OR next_retry_at <= %s)
                     ORDER BY
                       CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
                       priority_score DESC,
@@ -296,12 +313,13 @@ class PostgresBacklogStore(BacklogStore):
                     claimed_at = %s,
                     heartbeat_at = %s,
                     prior_status_before_claim = next_ticket.prior_status,
+                    next_retry_at = NULL,
                     updated_at = %s
                 FROM next_ticket
                 WHERE b.ticket_id = next_ticket.ticket_id
                 RETURNING b.*, next_ticket.prior_status
                 """,
-                (effective_worker, now, now, now),
+                (now, effective_worker, now, now, now),
             ).fetchone()
             conn.commit()
             if row is None:
@@ -353,6 +371,48 @@ class PostgresBacklogStore(BacklogStore):
             ).fetchall()
             conn.commit()
         return [str(r["ticket_id"]) for r in rows]
+
+    def schedule_retry(
+        self,
+        ticket_id: str,
+        delay_seconds: float,
+        *,
+        max_retries: int = 3,
+    ) -> tuple[bool, int]:
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        next_at = (now_dt + timedelta(seconds=max(0.0, float(delay_seconds)))).isoformat()
+        with self._pg_connect() as conn:
+            row = conn.execute(
+                "SELECT retry_count FROM batuta_backlog_tickets WHERE ticket_id = %s FOR UPDATE",
+                (ticket_id,),
+            ).fetchone()
+            current_retries = int(row["retry_count"] or 0) if row else 0
+            new_retries = current_retries + 1
+            requeued = new_retries <= max_retries
+            conn.execute(
+                """
+                UPDATE batuta_backlog_tickets
+                SET status = %s,
+                    retry_count = %s,
+                    next_retry_at = %s,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
+                    updated_at = %s
+                WHERE ticket_id = %s
+                """,
+                (
+                    "QUEUED" if requeued else "FAILED",
+                    new_retries,
+                    next_at if requeued else None,
+                    now_iso,
+                    ticket_id,
+                ),
+            )
+            conn.commit()
+            return requeued, new_retries
 
     def mark_preempted(self, ticket_id: str) -> None:
         now = datetime.now(UTC).isoformat()

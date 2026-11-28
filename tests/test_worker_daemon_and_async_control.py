@@ -294,3 +294,129 @@ async def test_cross_process_preemption_and_worker_sse_event_broadcast(tmp_path:
     assert evt["event"] == "worker_cycle_complete"
     assert evt["data"]["ticket_id"] == "SSE-WRK-1"
     service.unsubscribe_events(queue)
+
+
+@pytest.mark.asyncio
+async def test_default_worker_concurrency_parallel_pool_and_retry_backoff(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    from batuta.backlog.scheduler import default_worker_concurrency
+
+    # 1. Default concurrency formula: min(N/2, 4) floored to 1
+    for cpus, expected in [(1, 1), (2, 1), (4, 2), (6, 3), (8, 4), (16, 4), (None, 1)]:
+        monkeypatch.setattr("os.cpu_count", lambda c=cpus: c)
+        assert default_worker_concurrency() == expected
+
+    # 2. Parallel worker pool executes multiple tickets concurrently
+    backlog = BacklogStore(tmp_path / "par_backlog.db")
+    registry = ModelRegistry("config/models.yaml")
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog,
+        triage_router=TriageRouterAgent(registry, dry_run=True),
+        max_retries=2,
+        retry_base_delay_seconds=0.05,
+    )
+    for idx in range(3):
+        scheduler.submit_work_item(
+            IncomingWorkItem(
+                ticket_id=f"PAR-{idx}",
+                source="HUMAN_CLI",
+                title=f"Parallel task {idx}",
+                description="Run concurrently",
+                repo_url=str(tmp_path),
+                target_files=[f"src/p{idx}.py"],
+                labels=["type:feature"],
+            )
+        )
+
+    active_now = 0
+    peak_concurrent = 0
+
+    class _ParallelFakeGraph:
+        async def ainvoke(self, inp, config=None):
+            nonlocal active_now, peak_concurrent
+            del config
+            active_now += 1
+            peak_concurrent = max(peak_concurrent, active_now)
+            await asyncio.sleep(0.06)
+            active_now -= 1
+            tid = inp["task"]["ticket_id"]
+            return {"pr_url": f"https://example.org/pull/{tid}", "status": "PR_CREATED"}
+
+    outcomes = await run_worker_loop(
+        scheduler, _ParallelFakeGraph(), poll_interval=0.01, max_cycles=3, concurrency=3
+    )
+    assert len(outcomes) == 3
+    assert all(o["queue_status"] == "PR_READY" for o in outcomes)
+    assert peak_concurrent >= 2
+
+    # 3. Transient failure triggers exponential backoff retry and recovers on attempt 2
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="FLAKY-1",
+            source="HUMAN_CLI",
+            title="Transient outage test",
+            description="Fails once then succeeds",
+            repo_url=str(tmp_path),
+            target_files=["src/flaky.py"],
+            labels=["type:feature"],
+        )
+    )
+    attempts_seen = 0
+
+    class _FlakyGraph:
+        async def ainvoke(self, inp, config=None):
+            nonlocal attempts_seen
+            del inp, config
+            attempts_seen += 1
+            if attempts_seen == 1:
+                raise RuntimeError("503 upstream timeout")
+            return {"pr_url": "https://example.org/pull/FLAKY-1", "status": "PR_CREATED"}
+
+    flaky_graph = _FlakyGraph()
+    first = await scheduler.arun_next_ticket(flaky_graph)
+    assert first is not None
+    assert first["queue_status"] == "RETRY_SCHEDULED"
+    assert first["retry_count"] == 1
+    # Immediately polling during backoff window returns None
+    assert backlog.peek_next_runnable() is None
+
+    await asyncio.sleep(0.07)
+    second = await scheduler.arun_next_ticket(flaky_graph)
+    assert second is not None
+    assert second["queue_status"] == "PR_READY"
+    assert attempts_seen == 2
+
+    # 4. Exhausting max_retries marks ticket FAILED permanently
+    scheduler_exhaust = DualTrackScheduler(
+        backlog_store=backlog,
+        triage_router=TriageRouterAgent(registry, dry_run=True),
+        max_retries=1,
+        retry_base_delay_seconds=0.01,
+    )
+    scheduler_exhaust.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="PERMFAIL-1",
+            source="HUMAN_CLI",
+            title="Permanent failure test",
+            description="Always raises",
+            repo_url=str(tmp_path),
+            target_files=["src/fail.py"],
+            labels=["type:feature"],
+        )
+    )
+
+    class _AlwaysFailGraph:
+        async def ainvoke(self, inp, config=None):
+            del inp, config
+            raise RuntimeError("boom")
+
+    r1 = await scheduler_exhaust.arun_next_ticket(_AlwaysFailGraph())
+    assert r1 is not None and r1["queue_status"] == "RETRY_SCHEDULED"
+    await asyncio.sleep(0.03)
+    r2 = await scheduler_exhaust.arun_next_ticket(_AlwaysFailGraph())
+    assert r2 is not None and r2["queue_status"] == "FAILED"
+    failed_t = backlog.get_ticket("PERMFAIL-1")
+    assert failed_t is not None and failed_t.status == "FAILED"

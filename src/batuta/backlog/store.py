@@ -40,6 +40,8 @@ class BacklogTicket(BaseModel):
     claimed_by: str | None = None
     claimed_at: str | None = None
     heartbeat_at: str | None = None
+    retry_count: int = 0
+    next_retry_at: str | None = None
     embedding: list[float] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -84,6 +86,8 @@ class BacklogStore:
                     claimed_at TEXT,
                     heartbeat_at TEXT,
                     prior_status_before_claim TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at TEXT,
                     embedding_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -94,9 +98,19 @@ class BacklogStore:
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(backlog_tickets)").fetchall()
             }
-            for col in ("claimed_by", "claimed_at", "heartbeat_at", "prior_status_before_claim"):
+            for col in (
+                "claimed_by",
+                "claimed_at",
+                "heartbeat_at",
+                "prior_status_before_claim",
+                "next_retry_at",
+            ):
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE backlog_tickets ADD COLUMN {col} TEXT")
+            if "retry_count" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE backlog_tickets ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_backlog_sched
@@ -142,6 +156,10 @@ class BacklogStore:
             claimed_by=row["claimed_by"] if "claimed_by" in keys else None,
             claimed_at=row["claimed_at"] if "claimed_at" in keys else None,
             heartbeat_at=row["heartbeat_at"] if "heartbeat_at" in keys else None,
+            retry_count=int(row["retry_count"])
+            if "retry_count" in keys and row["retry_count"] is not None
+            else 0,
+            next_retry_at=row["next_retry_at"] if "next_retry_at" in keys else None,
             embedding=json.loads(row["embedding_json"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -223,17 +241,20 @@ class BacklogStore:
             return row is not None
 
     def peek_next_runnable(self) -> BacklogTicket | None:
+        now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM backlog_tickets
                 WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 ORDER BY
                   CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
                   priority_score DESC,
                   created_at ASC
                 LIMIT 1
-                """
+                """,
+                (now,),
             ).fetchone()
             return self._row_to_ticket(row) if row is not None else None
 
@@ -241,6 +262,7 @@ class BacklogStore:
         self, worker_id: str | None = None
     ) -> tuple[BacklogTicket, TicketQueueStatus] | None:
         """Atomically claims highest-priority runnable ticket and returns (ticket, prior_status)."""
+        now = datetime.now(UTC).isoformat()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -248,19 +270,20 @@ class BacklogStore:
                 """
                 SELECT * FROM backlog_tickets
                 WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 ORDER BY
                   CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
                   priority_score DESC,
                   created_at ASC
                 LIMIT 1
-                """
+                """,
+                (now,),
             ).fetchone()
             if row is None:
                 conn.rollback()
                 return None
 
             prior_status: TicketQueueStatus = row["status"]
-            now = datetime.now(UTC).isoformat()
             conn.execute(
                 """
                 UPDATE backlog_tickets
@@ -269,6 +292,7 @@ class BacklogStore:
                     claimed_at = ?,
                     heartbeat_at = ?,
                     prior_status_before_claim = ?,
+                    next_retry_at = NULL,
                     updated_at = ?
                 WHERE ticket_id = ?
                 """,
@@ -350,6 +374,69 @@ class BacklogStore:
         finally:
             conn.close()
         return recovered
+
+    def schedule_retry(
+        self,
+        ticket_id: str,
+        delay_seconds: float,
+        *,
+        max_retries: int = 3,
+    ) -> tuple[bool, int]:
+        """Schedules exponential-backoff retry if under max_retries, else marks ticket FAILED."""
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        next_at = (now_dt + timedelta(seconds=max(0.0, float(delay_seconds)))).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT retry_count FROM backlog_tickets WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
+            current_retries = (
+                int(row["retry_count"]) if row and row["retry_count"] is not None else 0
+            )
+            new_retries = current_retries + 1
+            if new_retries <= max_retries:
+                conn.execute(
+                    """
+                    UPDATE backlog_tickets
+                    SET status = 'QUEUED',
+                        retry_count = ?,
+                        next_retry_at = ?,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL,
+                        prior_status_before_claim = NULL,
+                        updated_at = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (new_retries, next_at, now_iso, ticket_id),
+                )
+                conn.commit()
+                return True, new_retries
+            conn.execute(
+                """
+                UPDATE backlog_tickets
+                SET status = 'FAILED',
+                    retry_count = ?,
+                    next_retry_at = NULL,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
+                    updated_at = ?
+                WHERE ticket_id = ?
+                """,
+                (new_retries, now_iso, ticket_id),
+            )
+            conn.commit()
+            return False, new_retries
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def mark_preempted(self, ticket_id: str) -> None:
         now = datetime.now(UTC).isoformat()

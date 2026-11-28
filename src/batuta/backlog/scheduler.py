@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import os
 import socket
 import uuid
 from collections.abc import Callable
@@ -6,10 +8,17 @@ from typing import Any
 
 from langgraph.types import Command
 
-from batuta.backlog.store import BacklogStore, BacklogTicket
+from batuta.backlog.store import BacklogStore, BacklogTicket, TicketQueueStatus
 from batuta.triage.deduplicator import BacklogDeduplicator
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
+
+logger = logging.getLogger(__name__)
+
+
+def default_worker_concurrency() -> int:
+    """Returns default concurrent worker slots: min(N/2, 4) where N is CPU count, floored to 1."""
+    return max(1, min((os.cpu_count() or 2) // 2, 4))
 
 
 class PreemptionCoordinator:
@@ -60,6 +69,8 @@ class DualTrackScheduler:
         preemption: PreemptionCoordinator | None = None,
         worker_id: str | None = None,
         lease_ttl_seconds: float = 900.0,
+        max_retries: int = 3,
+        retry_base_delay_seconds: float = 5.0,
     ) -> None:
         self.backlog_store = backlog_store
         self.triage_router = triage_router
@@ -67,6 +78,8 @@ class DualTrackScheduler:
         self.preemption = preemption or PreemptionCoordinator(backlog_store)
         self.worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}"
         self.lease_ttl_seconds = lease_ttl_seconds
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
 
     def submit_work_item(self, item: IncomingWorkItem) -> tuple[BacklogTicket, TriageDecision]:
         active = self.backlog_store.list_active_for_dedup()
@@ -186,18 +199,12 @@ class DualTrackScheduler:
 
         return self._finalize_ticket_outcome(ticket, prior_status, result_state)
 
-    async def arun_next_ticket(self, graph: Any) -> dict[str, Any] | None:
-        """Async ticket runner compatible with async-only checkpointers like AsyncPostgresSaver."""
-        await asyncio.to_thread(
-            self.backlog_store.reap_stale_leases, lease_ttl_seconds=self.lease_ttl_seconds
-        )
-        claimed = await asyncio.to_thread(
-            self.backlog_store.claim_next_runnable, worker_id=self.worker_id
-        )
-        if claimed is None:
-            return None
-
-        ticket, prior_status = claimed
+    async def _arun_claimed_ticket(
+        self,
+        graph: Any,
+        ticket: BacklogTicket,
+        prior_status: TicketQueueStatus,
+    ) -> dict[str, Any]:
         if ticket.track == "TRACK_A_FEATURE":
             has_more = await asyncio.to_thread(self.backlog_store.has_queued_track_a)
             if not has_more:
@@ -228,6 +235,33 @@ class DualTrackScheduler:
                 result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
             else:
                 result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+        except Exception as exc:
+            delay = self.retry_base_delay_seconds * (2**ticket.retry_count)
+            requeued, attempts = await asyncio.to_thread(
+                self.backlog_store.schedule_retry,
+                ticket.ticket_id,
+                delay,
+                max_retries=self.max_retries,
+            )
+            logger.warning(
+                "Worker execution failed for %s (attempt %d/%d, requeued=%s): %s",
+                ticket.ticket_id,
+                attempts,
+                self.max_retries,
+                requeued,
+                exc,
+            )
+            return {
+                "ticket_id": ticket.ticket_id,
+                "track": ticket.track,
+                "priority_score": ticket.priority_score,
+                "resumed_from_preemption": prior_status == "PAUSED_PREEMPTED",
+                "queue_status": "RETRY_SCHEDULED" if requeued else "FAILED",
+                "retry_count": attempts,
+                "error": str(exc),
+                "pr_url": None,
+                "state": {},
+            }
         finally:
             hb_task.cancel()
             await asyncio.gather(hb_task, return_exceptions=True)
@@ -236,6 +270,20 @@ class DualTrackScheduler:
             self._finalize_ticket_outcome, ticket, prior_status, result_state
         )
 
+    async def arun_next_ticket(self, graph: Any) -> dict[str, Any] | None:
+        """Async ticket runner compatible with async-only checkpointers like AsyncPostgresSaver."""
+        await asyncio.to_thread(
+            self.backlog_store.reap_stale_leases, lease_ttl_seconds=self.lease_ttl_seconds
+        )
+        claimed = await asyncio.to_thread(
+            self.backlog_store.claim_next_runnable, worker_id=self.worker_id
+        )
+        if claimed is None:
+            return None
+
+        ticket, prior_status = claimed
+        return await self._arun_claimed_ticket(graph, ticket, prior_status)
+
 
 async def run_worker_loop(
     scheduler: DualTrackScheduler,
@@ -243,23 +291,56 @@ async def run_worker_loop(
     *,
     poll_interval: float = 2.0,
     max_cycles: int | None = None,
+    concurrency: int | None = None,
     on_cycle_complete: Callable[[dict[str, Any]], Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Continuously drains queued Track A/B tickets using async LangGraph execution."""
+    """Continuously drains queued Track A/B tickets with bounded async concurrency."""
+    slots = max(
+        1,
+        int(concurrency if concurrency is not None else default_worker_concurrency()),
+    )
     outcomes: list[dict[str, Any]] = []
-    cycles = 0
+    in_flight: set[asyncio.Task[dict[str, Any]]] = set()
     try:
-        while max_cycles is None or cycles < max_cycles:
-            next_item = await asyncio.to_thread(scheduler.backlog_store.peek_next_runnable)
-            if next_item is not None:
-                outcome = await scheduler.arun_next_ticket(graph)
-                if outcome is not None:
-                    cycles += 1
-                    outcomes.append(outcome)
-                    if on_cycle_complete is not None:
-                        on_cycle_complete(outcome)
-                    continue
-            await asyncio.sleep(poll_interval)
+        while max_cycles is None or len(outcomes) < max_cycles:
+            await asyncio.to_thread(
+                scheduler.backlog_store.reap_stale_leases,
+                lease_ttl_seconds=scheduler.lease_ttl_seconds,
+            )
+            while len(in_flight) < slots and (
+                max_cycles is None or len(outcomes) + len(in_flight) < max_cycles
+            ):
+                claimed = await asyncio.to_thread(
+                    scheduler.backlog_store.claim_next_runnable,
+                    worker_id=scheduler.worker_id,
+                )
+                if claimed is None:
+                    break
+                ticket, prior_status = claimed
+                task = asyncio.create_task(
+                    scheduler._arun_claimed_ticket(graph, ticket, prior_status)
+                )
+                in_flight.add(task)
+
+            if not in_flight:
+                await asyncio.sleep(poll_interval)
+                continue
+
+            done, in_flight = await asyncio.wait(
+                in_flight,
+                timeout=poll_interval,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for finished in done:
+                outcome = finished.result()
+                outcomes.append(outcome)
+                if on_cycle_complete is not None:
+                    on_cycle_complete(outcome)
     except asyncio.CancelledError:
         pass
+    finally:
+        for pending in in_flight:
+            pending.cancel()
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
     return outcomes
