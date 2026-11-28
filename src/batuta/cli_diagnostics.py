@@ -208,12 +208,15 @@ def run_doctor(
         coding_worker_mode = str(sandbox_cfg.get("coding_worker") or "auto").strip().lower()
 
         docker_bin = shutil.which("docker")
+        podman_bin = shutil.which("podman")
+        container_bin = docker_bin or podman_bin
+        container_name = "docker" if docker_bin else ("podman" if podman_bin else "")
         arapuca_bin = shutil.which("arapuca")
         docker_reachable = False
-        if docker_bin:
+        if container_bin:
             try:
                 info_proc = subprocess.run(
-                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    [container_name, "info", "--format", "{{.ServerVersion}}"],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -225,7 +228,7 @@ def run_doctor(
                 docker_reachable = True
                 try:
                     img_proc = subprocess.run(
-                        ["docker", "image", "inspect", configured_image],
+                        [container_name, "image", "inspect", configured_image],
                         capture_output=True,
                         text=True,
                         timeout=5,
@@ -234,11 +237,12 @@ def run_doctor(
                     has_img = img_proc.returncode == 0
                 except (subprocess.TimeoutExpired, OSError):
                     has_img = False
+                engine_label = container_name.capitalize()
                 out.append(
                     {
                         "name": "sandbox_runtime",
                         "status": "PASS" if has_img else "WARN",
-                        "detail": f"Docker daemon reachable ({info_proc.stdout.strip()}); "
+                        "detail": f"{engine_label} daemon reachable ({info_proc.stdout.strip()}); "
                         f"{configured_image}={'present' if has_img else 'missing'}; config={resolved_sandbox}",
                         "fix": ""
                         if has_img
@@ -250,7 +254,7 @@ def run_doctor(
                     {
                         "name": "sandbox_runtime",
                         "status": "WARN",
-                        "detail": "Docker CLI found but daemon is not reachable (dry-run works)",
+                        "detail": f"{container_name.capitalize()} CLI found but daemon is not reachable (dry-run works)",
                         "fix": "Start Docker/Podman daemon",
                     }
                 )
@@ -380,6 +384,13 @@ def run_doctor(
                     "status": "PASS",
                     "detail": "PostgreSQL checkpointer connectivity verified (SELECT 1 OK)",
                     "fix": "",
+                }
+            except ModuleNotFoundError:
+                return {
+                    "name": "checkpointer_storage",
+                    "status": "FAIL",
+                    "detail": "BATUTA_POSTGRES_DSN is set but PostgreSQL drivers are not installed",
+                    "fix": 'pip install "batuta[postgres]"',
                 }
             except Exception as exc:
                 return {

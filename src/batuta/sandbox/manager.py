@@ -20,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 DriverKind = Literal["docker", "arapuca_vm", "arapuca_process"]
 
+
+def resolve_container_runtime_binary() -> str:
+    """Returns 'docker' if installed, falling back to 'podman' when only Podman is in PATH."""
+    if shutil.which("docker"):
+        return "docker"
+    if shutil.which("podman"):
+        return "podman"
+    return "docker"
+
+
 _STRIPPED_ENV_PATTERNS = (
     "ARAPUCA_*",
     "*API_KEY*",
@@ -86,9 +96,10 @@ class SandboxManager:
         if self._cached_docker_runtime is not None:
             return self._cached_docker_runtime
 
+        engine = resolve_container_runtime_binary()
         try:
             proc = subprocess.run(
-                ["docker", "info", "--format", "{{json .Runtimes}}"],
+                [engine, "info", "--format", "{{json .Runtimes}}"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -99,9 +110,9 @@ class SandboxManager:
                 if isinstance(runtimes, dict) and "runsc" in runtimes:
                     self._cached_docker_runtime = "runsc"
                     return "runsc"
-            # Podman CLI emulation exposes host.ociRuntime.name (e.g. "crun") instead of .Runtimes
+            # Podman CLI exposes host.ociRuntime.name (e.g. "crun") instead of .Runtimes
             podman_proc = subprocess.run(
-                ["docker", "info", "--format", "{{.Host.OCIRuntime.Name}}"],
+                [engine, "info", "--format", "{{.Host.OCIRuntime.Name}}"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -248,13 +259,14 @@ class SandboxManager:
         resources = driver_cfg.get("resources", {})
 
         if session.driver == "docker":
+            engine = resolve_container_runtime_binary()
             runtime = self._resolve_docker_runtime()
             user_arg, uid_s, gid_s = self._resolve_docker_user(driver_cfg)
             cpus = str(resources.get("cpus", 2.0))
             memory = str(resources.get("memory", "4g"))
             pids_limit = str(resources.get("pids_limit", 256))
             docker_cmd = [
-                "docker",
+                engine,
                 "run",
                 "--rm",
                 f"--name={session.sandbox_id}",
@@ -392,8 +404,9 @@ class SandboxManager:
         timeout_seconds: int | None = None,
     ) -> CommandResult:
         session = self._active_sessions[session_id]
+        engine = resolve_container_runtime_binary()
         if session.driver == "docker" and session.container_running:
-            wrapped_cmd = ["docker", "exec"]
+            wrapped_cmd = [engine, "exec"]
             if env:
                 for k, v in env.items():
                     wrapped_cmd.extend(["-e", f"{k}={v}"])
@@ -428,7 +441,7 @@ class SandboxManager:
         except subprocess.TimeoutExpired:
             if session.driver == "docker" and not session.container_running:
                 subprocess.run(
-                    ["docker", "rm", "-f", session.sandbox_id],
+                    [engine, "rm", "-f", session.sandbox_id],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -446,7 +459,7 @@ class SandboxManager:
             return
         if session.container_running and not self.dry_run and session.driver == "docker":
             subprocess.run(
-                ["docker", "rm", "-f", session.sandbox_id],
+                [resolve_container_runtime_binary(), "rm", "-f", session.sandbox_id],
                 capture_output=True,
                 text=True,
                 check=False,

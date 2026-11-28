@@ -170,9 +170,14 @@ async def create_checkpointer(
 ) -> AsyncIterator[Any]:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-        from psycopg.rows import dict_row
-        from psycopg_pool import AsyncConnectionPool
+        try:
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+            from psycopg.rows import dict_row
+            from psycopg_pool import AsyncConnectionPool
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                'PostgreSQL checkpointer requires the optional extra: pip install "batuta[postgres]"'
+            ) from exc
 
         async with AsyncConnectionPool(
             conninfo=dsn,

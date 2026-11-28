@@ -7,7 +7,7 @@ from typing import Any, Literal
 import yaml
 
 from batuta.defaults import get_bundled_default_path, resolve_config_path
-from batuta.sandbox.manager import CommandResult
+from batuta.sandbox.manager import CommandResult, resolve_container_runtime_binary
 
 SandboxProfile = Literal["python", "node", "rust", "go", "polyglot"]
 
@@ -22,8 +22,9 @@ def _run_docker_build(
     tag: str,
     dry_run: bool,
 ) -> CommandResult:
+    engine = resolve_container_runtime_binary()
     cmd = [
-        "docker",
+        engine,
         "build",
         "--build-arg",
         f"PROFILE={profile}",
@@ -77,10 +78,11 @@ def inspect_sandbox_config(sandbox_config: str | Path = "config/sandbox.yaml") -
     image = str(docker_cfg.get("image", "batuta-sandbox:latest"))
     profile = str(docker_cfg.get("profile", "python"))
 
+    engine = resolve_container_runtime_binary()
     image_present = False
     try:
         proc = subprocess.run(
-            ["docker", "image", "inspect", image],
+            [engine, "image", "inspect", image],
             capture_output=True,
             text=True,
             timeout=5,
@@ -93,6 +95,7 @@ def inspect_sandbox_config(sandbox_config: str | Path = "config/sandbox.yaml") -
     return {
         "event": "sandbox_inspect",
         "config_path": str(resolved),
+        "container_engine": engine,
         "default_driver": cfg.get("default_driver", "docker"),
         "gvisor_enabled": bool(cfg.get("gvisor_enabled", True)),
         "docker_profile": profile,

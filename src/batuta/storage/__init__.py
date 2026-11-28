@@ -1,19 +1,42 @@
+import importlib
 import os
 from pathlib import Path
+from typing import Any
 
 from batuta.backlog.store import BacklogStore
 from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.knowledge.store import KnowledgeStore
-from batuta.storage.postgres_backends import (
-    PostgresBacklogStore,
-    PostgresGovernanceAuditLog,
-    PostgresKnowledgeStore,
-    PostgresTelemetryStore,
-    close_all_pg_pools,
-    get_pg_pool,
-)
 from batuta.telemetry.exporters import SpanExporter
 from batuta.telemetry.store import TelemetryStore
+
+_POSTGRES_EXTRA_HINT = (
+    'PostgreSQL backend requires the optional extra: pip install "batuta[postgres]"'
+)
+
+_PG_EXPORTS = frozenset(
+    {
+        "PostgresBacklogStore",
+        "PostgresGovernanceAuditLog",
+        "PostgresKnowledgeStore",
+        "PostgresTelemetryStore",
+        "close_all_pg_pools",
+        "get_pg_pool",
+    }
+)
+
+
+def _import_pg_attr(name: str) -> Any:
+    try:
+        mod = importlib.import_module("batuta.storage.postgres_backends")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(_POSTGRES_EXTRA_HINT) from exc
+    return getattr(mod, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _PG_EXPORTS:
+        return _import_pg_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def create_backlog_store(
@@ -22,7 +45,8 @@ def create_backlog_store(
 ) -> BacklogStore:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        return PostgresBacklogStore(dsn)
+        cls = _import_pg_attr("PostgresBacklogStore")
+        return cls(dsn)
     return BacklogStore(db_path)
 
 
@@ -33,7 +57,8 @@ def create_telemetry_store(
 ) -> TelemetryStore:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        return PostgresTelemetryStore(dsn, exporters=exporters)
+        cls = _import_pg_attr("PostgresTelemetryStore")
+        return cls(dsn, exporters=exporters)
     return TelemetryStore(db_path, exporters=exporters)
 
 
@@ -43,7 +68,8 @@ def create_audit_log(
 ) -> GovernanceAuditLog:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        return PostgresGovernanceAuditLog(dsn)
+        cls = _import_pg_attr("PostgresGovernanceAuditLog")
+        return cls(dsn)
     return GovernanceAuditLog(db_path)
 
 
@@ -53,7 +79,8 @@ def create_knowledge_store(
 ) -> KnowledgeStore:
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        return PostgresKnowledgeStore(dsn, knowledge_dir=knowledge_dir)
+        cls = _import_pg_attr("PostgresKnowledgeStore")
+        return cls(dsn, knowledge_dir=knowledge_dir)
     return KnowledgeStore(knowledge_dir)
 
 

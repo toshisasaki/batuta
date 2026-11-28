@@ -155,3 +155,37 @@ async def test_proxy_sse_streaming_accounts_exact_tokens_and_trips_circuit_break
 
     with pytest.raises(CircuitBreakerTrippedError):
         breaker.check_before_step("STREAM-1")
+
+
+def test_version_flag_podman_runtime_fallback_and_postgres_extra_hint(monkeypatch, capsys) -> None:
+    import importlib
+
+    from batuta import __version__
+    from batuta.sandbox.manager import resolve_container_runtime_binary
+    from batuta.storage import create_backlog_store
+
+    # 1. batuta --version exits cleanly with version string
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["--version"])
+    assert exc_info.value.code == 0
+    assert f"batuta {__version__}" in capsys.readouterr().out
+
+    # 2. Podman fallback when docker is absent from PATH
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/bin/podman" if name == "podman" else None
+    )
+    assert resolve_container_runtime_binary() == "podman"
+    res = build_sandbox_image(profile="python", dry_run=True)
+    assert res.command[0] == "podman"
+
+    # 3. Clear actionable error when BATUTA_POSTGRES_DSN is set without optional [postgres] extra
+    real_import = importlib.import_module
+
+    def _missing_pg(name: str, package=None):
+        if name == "batuta.storage.postgres_backends":
+            raise ModuleNotFoundError("No module named 'psycopg'")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_pg)
+    with pytest.raises(RuntimeError, match=r"batuta\[postgres\]"):
+        create_backlog_store(postgres_dsn="postgresql://user:pass@localhost/batuta")

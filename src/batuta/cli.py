@@ -15,6 +15,7 @@ from typing import Any
 
 from langgraph.types import Command
 
+from batuta import __version__ as BATUTA_VERSION
 from batuta.backlog.github_sync import GitHubIssueSync
 from batuta.backlog.scheduler import (
     DualTrackScheduler,
@@ -1067,6 +1068,13 @@ def _add_workflow_args(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"batuta {BATUTA_VERSION}",
+        help="Show Batuta version and exit",
+    )
     parser.add_argument(
         "-v", "--verbose", action="store_true", default=False, help="Enable DEBUG logging on stderr"
     )
