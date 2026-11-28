@@ -27,8 +27,12 @@ from batuta.backlog.scheduler import (
 )
 from batuta.benchmark.runner import BenchmarkSuiteRunner
 from batuta.cli_diagnostics import (
+    collect_pending_interrupts_detailed,
+    detect_default_reviewer,
+    format_config_show_text,
     format_doctor_text,
     format_status_text,
+    run_config_show,
     run_doctor,
     run_init,
     run_interactive_init,
@@ -845,6 +849,137 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _run_interactive_approve(
+    args: argparse.Namespace,
+    *,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> int:
+    pending = collect_pending_interrupts_detailed(
+        args.repo,
+        checkpoints_db=args.checkpoints_db,
+        postgres_dsn=args.postgres_dsn,
+        thread_id=args.thread_id,
+    )
+    if not pending:
+        if args.format == "json":
+            output_fn(json.dumps({"event": "approve_complete", "decisions": []}, indent=2))
+        else:
+            output_fn("No pending HITL approvals.")
+        return 0
+
+    reviewer = args.reviewer or detect_default_reviewer(args.repo)
+    decisions_made: list[dict[str, Any]] = []
+
+    async with _managed_workflow_runtime(
+        args, fast_path=bool(getattr(args, "fast_path", False))
+    ) as (_, graph, _):
+        for idx, item in enumerate(pending, start=1):
+            tid = str(item["thread_id"])
+            output_fn(
+                f"\n[{idx}/{len(pending)}] Thread: {tid} | Ticket: {item.get('ticket_id') or '-'} | "
+                f"Risk: {item.get('risk_level', 'HIGH')}"
+            )
+            output_fn(f"  Reason  : {item.get('trigger_reason', '')}")
+            if item.get("architectural_summary"):
+                output_fn(f"  Summary : {item['architectural_summary']}")
+            if item.get("security_verdict_summary"):
+                output_fn(f"  Security: {item['security_verdict_summary']}")
+            if item.get("diff_stat_summary"):
+                output_fn(f"  Diff    : {item['diff_stat_summary']}")
+
+            chosen_decision: str | None = None
+            revision_instructions: str | None = None
+            while True:
+                raw = (
+                    input_fn(
+                        f"Action for {tid} as {reviewer} "
+                        "([a]pprove / [r]evise / [x]abort / [d]iff / [s]kip): "
+                    )
+                    .strip()
+                    .lower()
+                )
+                if raw in ("d", "diff"):
+                    diff_text = str(item.get("latest_git_diff") or "").strip()
+                    output_fn(diff_text or "(no git diff recorded in checkpoint)")
+                    continue
+                if raw in ("", "s", "skip"):
+                    output_fn(f"Skipped {tid}.")
+                    break
+                if raw in ("a", "approve"):
+                    chosen_decision = "APPROVE"
+                    break
+                if raw in ("x", "abort"):
+                    chosen_decision = "ABORT"
+                    break
+                if raw in ("r", "revise"):
+                    instr = input_fn("Revision instructions: ").strip()
+                    if not instr:
+                        output_fn("Revision instructions cannot be empty; try again.")
+                        continue
+                    chosen_decision = "REVISE"
+                    revision_instructions = instr
+                    break
+                output_fn("Invalid choice. Enter a, r, x, d, or s.")
+
+            if chosen_decision is None:
+                continue
+
+            decision_obj = HumanApprovalDecision(
+                thread_id=tid,
+                decision=chosen_decision,  # type: ignore[arg-type]
+                reviewer_identity=reviewer,
+                revision_instructions=revision_instructions,
+            )
+            cfg = {"configurable": {"thread_id": tid}}
+            snapshot, _ = await _stream_workflow_events(
+                graph,
+                Command(resume=decision_obj.model_dump()),
+                cfg,
+                json_events=False,
+                quiet=bool(getattr(args, "quiet", False)),
+            )
+            values = snapshot.values
+            record = {
+                "thread_id": tid,
+                "decision": chosen_decision,
+                "reviewer_identity": reviewer,
+                "status": values.get("status"),
+                "pr_url": values.get("pr_url"),
+            }
+            decisions_made.append(record)
+            if args.format != "json":
+                output_fn(
+                    f"  -> {tid}: {chosen_decision} submitted "
+                    f"(status={record['status']}, pr={record['pr_url']})"
+                )
+
+    if args.format == "json":
+        output_fn(json.dumps({"event": "approve_complete", "decisions": decisions_made}, indent=2))
+    return 0
+
+
+async def _cmd_approve(args: argparse.Namespace) -> int:
+    return await _run_interactive_approve(args)
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    if args.config_command == "show":
+        report = run_config_show(
+            args.repo,
+            models_config=args.models_config,
+            sandbox_config=args.sandbox_config,
+            governance_config=args.governance_config,
+            benchmarks_config=args.benchmarks_config,
+        )
+        if args.format == "json":
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_config_show_text(report))
+        return 0
+    return 1
+
+
 async def _cmd_fix(args: argparse.Namespace) -> int:
     prompt_text = args.prompt.strip()
     ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
@@ -1277,6 +1412,34 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_args(st_p, governance=True)
     _add_storage_args(st_p, backlog=True, telemetry=True, checkpoints=True, knowledge=True)
     st_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    app_p = _add_cmd(
+        "approve",
+        "Interactively inspect diffs and approve, revise, or abort pending HITL interrupts",
+        _cmd_approve,
+    )
+    app_p.add_argument("--repo", default=".")
+    app_p.add_argument("--thread-id", default=None, help="Optional specific thread ID to review")
+    app_p.add_argument(
+        "--reviewer",
+        default=None,
+        help="Reviewer identity (defaults to git config user.email or OS user)",
+    )
+    _add_workflow_args(app_p, fast_path=True)
+    app_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    cfg_p = _add_cmd(
+        "config", "Inspect active Batuta configuration sources and settings", _cmd_config
+    )
+    cfg_sub = cfg_p.add_subparsers(dest="config_command", required=True)
+    cfg_show = cfg_sub.add_parser(
+        "show", help="Print resolved config paths, N-tier ranks, sandbox runtime & circuit breakers"
+    )
+    _add_verbosity_args(cfg_show)
+    cfg_show.add_argument("--repo", default=".")
+    _add_config_args(cfg_show, models=True, sandbox=True, governance=True)
+    cfg_show.add_argument("--benchmarks-config", default="config/benchmarks.yaml")
+    cfg_show.add_argument("--format", choices=["text", "json"], default="text")
 
     fix_p = _add_cmd("fix", "Run an ad-hoc governed fix without writing a task JSON", _cmd_fix)
     fix_p.add_argument("prompt", help="Natural-language description of the fix or change")

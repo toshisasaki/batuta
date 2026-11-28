@@ -19,6 +19,7 @@ from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
 from batuta.graph.workflow import create_checkpointer
+from batuta.sandbox.manager import resolve_container_runtime_binary
 from batuta.sandbox.profiles import SandboxProfile, default_image_tag_for_profile
 from batuta.storage import (
     create_backlog_store,
@@ -796,10 +797,16 @@ def format_doctor_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _extract_interrupts_from_tuple(tid: str, tup: Any) -> list[dict[str, Any]]:
+def _extract_interrupts_from_tuple(
+    tid: str, tup: Any, *, include_details: bool = False
+) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     if tup is None:
         return found
+    checkpoint_obj = getattr(tup, "checkpoint", None) or {}
+    channel_values = (
+        checkpoint_obj.get("channel_values", {}) if isinstance(checkpoint_obj, dict) else {}
+    )
     writes = getattr(tup, "pending_writes", None) or []
     for _, channel, val in writes:
         if channel == "__interrupt__" and val:
@@ -807,22 +814,37 @@ def _extract_interrupts_from_tuple(tid: str, tup: Any) -> list[dict[str, Any]]:
             for intr in intr_list:
                 payload = getattr(intr, "value", intr)
                 if isinstance(payload, dict) and "trigger_reason" in payload:
-                    found.append(
-                        {
-                            "thread_id": tid,
-                            "ticket_id": payload.get("ticket_id", ""),
-                            "risk_level": payload.get("risk_level", "HIGH"),
-                            "trigger_reason": payload.get("trigger_reason", ""),
-                            "resume_command": (
-                                f"batuta resume --thread-id {tid} "
-                                f"--decision APPROVE --reviewer <you>"
-                            ),
-                        }
-                    )
+                    item: dict[str, Any] = {
+                        "thread_id": tid,
+                        "ticket_id": payload.get("ticket_id", ""),
+                        "risk_level": payload.get("risk_level", "HIGH"),
+                        "trigger_reason": payload.get("trigger_reason", ""),
+                        "resume_command": (
+                            f"batuta resume --thread-id {tid} --decision APPROVE --reviewer <you>"
+                        ),
+                    }
+                    if include_details:
+                        patch_res = channel_values.get("patch_result") or {}
+                        latest_diff = str(
+                            channel_values.get("latest_git_diff")
+                            or (patch_res.get("git_diff") if isinstance(patch_res, dict) else "")
+                            or ""
+                        )
+                        item["architectural_summary"] = str(
+                            payload.get("architectural_summary") or ""
+                        )
+                        item["security_verdict_summary"] = str(
+                            payload.get("security_verdict_summary") or ""
+                        )
+                        item["diff_stat_summary"] = str(payload.get("diff_stat_summary") or "")
+                        item["latest_git_diff"] = latest_diff
+                    found.append(item)
     return found
 
 
-async def _acollect_postgres_pending_interrupts(dsn: str) -> list[dict[str, Any]]:
+async def _acollect_postgres_pending_interrupts(
+    dsn: str, *, include_details: bool = False
+) -> list[dict[str, Any]]:
     pending: list[dict[str, Any]] = []
     seen_threads: set[str] = set()
     async with create_checkpointer(postgres_dsn=dsn, sqlite_path=None) as saver:
@@ -835,15 +857,200 @@ async def _acollect_postgres_pending_interrupts(dsn: str) -> list[dict[str, Any]
                 continue
             seen_threads.add(tid)
             latest = await saver.aget_tuple({"configurable": {"thread_id": tid}})
-            pending.extend(_extract_interrupts_from_tuple(tid, latest))
+            pending.extend(
+                _extract_interrupts_from_tuple(tid, latest, include_details=include_details)
+            )
     return pending
 
 
-def _collect_postgres_pending_interrupts(dsn: str) -> list[dict[str, Any]]:
+def _collect_postgres_pending_interrupts(
+    dsn: str, *, include_details: bool = False
+) -> list[dict[str, Any]]:
     try:
-        return asyncio.run(_acollect_postgres_pending_interrupts(dsn))
+        return asyncio.run(
+            _acollect_postgres_pending_interrupts(dsn, include_details=include_details)
+        )
     except Exception:
         return []
+
+
+def collect_pending_interrupts_detailed(
+    repo_path: str | Path = ".",
+    *,
+    checkpoints_db: str = ".batuta/checkpoints.db",
+    postgres_dsn: str | None = None,
+    thread_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Lists paused HITL interrupts with diff & summary metadata for interactive approval."""
+    repo = Path(repo_path).resolve()
+    effective_dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    pending: list[dict[str, Any]] = []
+    if effective_dsn:
+        pending.extend(_collect_postgres_pending_interrupts(effective_dsn, include_details=True))
+    else:
+        cp_path = Path(checkpoints_db)
+        if not cp_path.is_absolute():
+            cp_path = repo / cp_path
+        if cp_path.exists():
+            saver = SqliteCheckpointSaver(cp_path)
+            for tid in saver.list_thread_ids():
+                if thread_id and tid != thread_id:
+                    continue
+                tup = saver.get_tuple({"configurable": {"thread_id": tid}})
+                pending.extend(_extract_interrupts_from_tuple(tid, tup, include_details=True))
+    if thread_id:
+        pending = [p for p in pending if p.get("thread_id") == thread_id]
+    return pending
+
+
+def detect_default_reviewer(repo_path: str | Path = ".") -> str:
+    """Detects default reviewer identity from git config user.email or OS user."""
+    repo = Path(repo_path).resolve()
+    try:
+        proc = subprocess.run(
+            safe_host_git_cmd(repo, "config", "user.email"),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return (
+        os.environ.get("BATUTA_REVIEWER")
+        or os.environ.get("USER")
+        or os.environ.get("USERNAME")
+        or "reviewer"
+    )
+
+
+def _resolve_config_with_source(requested: str, default_name: str, repo: Path) -> tuple[Path, str]:
+    explicit = Path(requested)
+    if explicit.exists():
+        return explicit.resolve(), "explicit"
+    repo_rel = repo / requested
+    if not explicit.is_absolute() and repo_rel.exists():
+        return repo_rel.resolve(), "explicit"
+    repo_local = repo / ".batuta" / "config" / default_name
+    if repo_local.exists():
+        return repo_local.resolve(), "repo (.batuta/config)"
+    cwd_local = Path(".batuta") / "config" / default_name
+    if cwd_local.exists():
+        return cwd_local.resolve(), "repo (.batuta/config)"
+    bundled = get_bundled_default_path(default_name)
+    if bundled.exists():
+        return bundled.resolve(), "bundled default"
+    return explicit, "missing"
+
+
+def run_config_show(
+    repo_path: str | Path = ".",
+    *,
+    models_config: str = "config/models.yaml",
+    sandbox_config: str = "config/sandbox.yaml",
+    governance_config: str = "config/governance.yaml",
+    benchmarks_config: str = "config/benchmarks.yaml",
+) -> dict[str, Any]:
+    """Resolves active config file sources and summarizes runtime settings."""
+    repo = Path(repo_path).resolve()
+    files: dict[str, dict[str, str]] = {}
+    resolved_paths: dict[str, Path] = {}
+    for key, req, default_name in (
+        ("models", models_config, "models.yaml"),
+        ("sandbox", sandbox_config, "sandbox.yaml"),
+        ("governance", governance_config, "governance.yaml"),
+        ("benchmarks", benchmarks_config, "benchmarks.yaml"),
+    ):
+        rpath, src = _resolve_config_with_source(req, default_name, repo)
+        resolved_paths[key] = rpath
+        files[key] = {"path": str(rpath), "source": src}
+
+    registry = ModelRegistry(resolved_paths["models"])
+    tiers = [
+        {
+            "rank": t.rank,
+            "primary": f"{t.primary.provider}/{t.primary.model}",
+            "fallbacks": [f"{f.provider}/{f.model}" for f in t.fallbacks],
+        }
+        for t in registry.config.tiers
+    ]
+
+    sb_raw = (
+        yaml.safe_load(resolved_paths["sandbox"].read_text(encoding="utf-8")) or {}
+        if resolved_paths["sandbox"].is_file()
+        else {}
+    )
+    docker_cfg = (sb_raw.get("drivers") or {}).get("docker") or {}
+    gov_cfg = load_governance_config(resolved_paths["governance"])
+
+    return {
+        "event": "config_show",
+        "repo": str(repo),
+        "files": files,
+        "models": {
+            "max_rank": registry.max_rank,
+            "step_up_on_failure": registry.config.escalation_policy.step_up_on_failure,
+            "request_timeout_seconds": registry.config.escalation_policy.request_timeout_seconds,
+            "tiers": tiers,
+        },
+        "sandbox": {
+            "default_driver": sb_raw.get("default_driver", "docker"),
+            "coding_worker": sb_raw.get("coding_worker", "auto"),
+            "container_runtime": resolve_container_runtime_binary(),
+            "docker_profile": docker_cfg.get("profile", "python"),
+            "docker_image": docker_cfg.get("image", "batuta-sandbox:latest"),
+            "gvisor_enabled": bool(sb_raw.get("gvisor_enabled", True)),
+        },
+        "governance": {
+            "max_tokens_per_ticket": gov_cfg.circuit_breakers.max_tokens_per_ticket,
+            "max_cost_usd_per_ticket": gov_cfg.circuit_breakers.max_cost_usd_per_ticket,
+            "max_daily_cost_usd": gov_cfg.circuit_breakers.max_daily_cost_usd,
+            "max_wall_time_seconds_per_ticket": gov_cfg.circuit_breakers.max_wall_time_seconds_per_ticket,
+            "control_server_host": gov_cfg.control_server.host,
+            "control_server_port": gov_cfg.control_server.port,
+            "require_signed_reviewer_tokens": gov_cfg.control_server.require_signed_reviewer_tokens,
+            "trust_proxy_headers": gov_cfg.control_server.trust_proxy_headers,
+        },
+    }
+
+
+def format_config_show_text(report: dict[str, Any]) -> str:
+    lines = [f"Batuta Active Configuration ({report['repo']})"]
+    lines.append("\nConfig Files:")
+    for name, info in report["files"].items():
+        lines.append(f"  {name:<11} [{info['source']}] {info['path']}")
+
+    models = report["models"]
+    lines.append(
+        f"\nModel Gateway (max_rank={models['max_rank']}, "
+        f"step_up={models['step_up_on_failure']}, timeout={models['request_timeout_seconds']}s):"
+    )
+    for tier in models["tiers"]:
+        fb = f" (fallbacks: {', '.join(tier['fallbacks'])})" if tier["fallbacks"] else ""
+        lines.append(f"  Rank {tier['rank']}: {tier['primary']}{fb}")
+
+    sb = report["sandbox"]
+    lines.append(
+        f"\nSandbox & Coding Worker:\n"
+        f"  driver={sb['default_driver']} | runtime={sb['container_runtime']} | "
+        f"coding_worker={sb['coding_worker']} | profile={sb['docker_profile']} | "
+        f"image={sb['docker_image']}"
+    )
+
+    gov = report["governance"]
+    lines.append(
+        f"\nGovernance & Circuit Breakers:\n"
+        f"  ticket_limits: {gov['max_tokens_per_ticket']} tokens, "
+        f"${gov['max_cost_usd_per_ticket']:.2f}/ticket, "
+        f"${gov['max_daily_cost_usd']:.2f}/day, "
+        f"{gov['max_wall_time_seconds_per_ticket']}s wall-time\n"
+        f"  control_server: http://{gov['control_server_host']}:{gov['control_server_port']} | "
+        f"signed_tokens={gov['require_signed_reviewer_tokens']} | "
+        f"trust_proxy_headers={gov['trust_proxy_headers']}"
+    )
+    return "\n".join(lines)
 
 
 def run_status(
