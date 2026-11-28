@@ -4,10 +4,12 @@ import inspect
 import json
 import math
 import os
+import secrets
 import shutil
 import sys
 import tempfile
 import uuid
+import webbrowser
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -657,7 +659,34 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
     return 0
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _resolve_serve_auth_token(
+    host: str,
+    explicit_token: str | None,
+) -> tuple[str, bool]:
+    """Resolves control server token; auto-generates an ephemeral token on loopback hosts only."""
+    configured = (explicit_token or os.environ.get("BATUTA_CONTROL_TOKEN") or "").strip()
+    if configured:
+        return configured, False
+    if host.strip().lower() in _LOOPBACK_HOSTS:
+        return secrets.token_urlsafe(24), True
+    raise ValueError(
+        f"Refusing to bind non-loopback interface '{host}' without authentication. "
+        "Set BATUTA_CONTROL_TOKEN (or .batuta/.env) or pass --auth-token."
+    )
+
+
 async def _cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        effective_token, token_auto_generated = _resolve_serve_auth_token(
+            args.host, args.auth_token
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
     async with _managed_workflow_runtime(
         args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
@@ -693,7 +722,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
             service,
             host=args.host,
             port=args.port,
-            auth_token=args.auth_token,
+            auth_token=effective_token,
             github_sync=gh_sync,
             require_signed_reviewer_tokens=(
                 effective_gov.control_server.require_signed_reviewer_tokens
@@ -716,15 +745,32 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                         on_cycle_complete=_broadcast_worker_cycle,
                     )
                 )
+            display_host = f"[{args.host}]" if ":" in args.host else args.host
+            dashboard_url = f"http://{display_host}:{server.bound_port}/"
+            if token_auto_generated and not getattr(args, "quiet", False):
+                print(
+                    "\nBatuta Control Server started (localhost ephemeral token):\n"
+                    f"  Dashboard : {dashboard_url}\n"
+                    f"  Token     : {effective_token}\n"
+                    "  Tip       : Run `batuta setup` or set BATUTA_CONTROL_TOKEN in .batuta/.env to persist.\n",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if getattr(args, "open", False):
+                try:
+                    webbrowser.open(dashboard_url)
+                except Exception:
+                    pass
             print(
                 json.dumps(
                     {
                         "event": "control_server_started",
                         "host": args.host,
                         "port": server.bound_port,
-                        "dashboard_url": f"http://{args.host}:{server.bound_port}/",
+                        "dashboard_url": dashboard_url,
                         "with_worker": bool(args.with_worker),
                         "concurrency": effective_concurrency if args.with_worker else 0,
+                        "ephemeral_token_generated": token_auto_generated,
                     }
                 ),
                 flush=True,
@@ -1197,6 +1243,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help="Concurrent ticket workers when --with-worker is enabled (default: min(N/2, 4))",
+    )
+    srv_p.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the Mobile PWA Dashboard in the default browser after startup",
     )
 
     init_p = _add_cmd("init", "Initialize .batuta/ config and knowledge store in a repo", _cmd_init)

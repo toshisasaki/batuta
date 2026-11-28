@@ -94,3 +94,35 @@ def test_interactive_init_wizard_writes_valid_preset_sandbox_and_dotenv(
     assert dotenv_map["GEMINI_API_KEY"] == "gem-xyz"
     assert len(dotenv_map["BATUTA_CONTROL_TOKEN"]) >= 20
     assert ".batuta/.env" in (tmp_path / ".gitignore").read_text("utf-8")
+
+
+def test_serve_localhost_auto_token_and_non_loopback_guard(monkeypatch, capsys) -> None:
+    import pytest
+
+    from batuta.cli import _resolve_serve_auth_token, build_parser
+    from batuta.cli import main as cli_main
+
+    monkeypatch.delenv("BATUTA_CONTROL_TOKEN", raising=False)
+    monkeypatch.setenv("BATUTA_NO_DOTENV", "1")
+
+    # 1. Loopback generates a strong ephemeral token automatically
+    tok, auto = _resolve_serve_auth_token("127.0.0.1", None)
+    assert auto is True
+    assert len(tok) >= 24
+
+    tok_explicit, auto_explicit = _resolve_serve_auth_token("0.0.0.0", "my-prod-secret")
+    assert auto_explicit is False
+    assert tok_explicit == "my-prod-secret"
+
+    # 2. Non-loopback without token fails closed with exit code 2
+    with pytest.raises(ValueError, match="non-loopback"):
+        _resolve_serve_auth_token("0.0.0.0", None)
+
+    rc = cli_main(["serve", "--host", "0.0.0.0"])
+    assert rc == 2
+    assert "BATUTA_CONTROL_TOKEN" in capsys.readouterr().err
+
+    # 3. --open flag accepted by serve parser
+    parsed = build_parser().parse_args(["serve", "--open", "--with-worker"])
+    assert parsed.open is True
+    assert parsed.with_worker is True
