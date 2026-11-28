@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from batuta.deliberation.repo_context import RepoContextExtractor
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.knowledge.retrospective import RetrospectiveCurator
 from batuta.knowledge.schemas import (
@@ -13,6 +14,22 @@ from batuta.knowledge.schemas import (
 )
 from batuta.knowledge.store import KnowledgeStore
 from batuta.vcs.git_safe import safe_host_git_cmd
+
+_INDEXABLE_SOURCE_PREFIXES = ("src/", "app/", "pkg/", "cmd/", "lib/", "internal/")
+_INDEXABLE_SOURCE_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"})
+_TEST_FILE_SUFFIXES = (
+    "_test.go",
+    "_test.rs",
+    "_test.py",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+)
 
 _CURATOR_FAILURE_PROMPT = """\
 You are Batuta's Retrospective & Knowledge Curator Agent (Rank 1).
@@ -162,25 +179,52 @@ class RetrospectiveCuratorAgent:
         return added, modified, deleted
 
     @staticmethod
+    def _is_indexable_module(rel_path: str) -> bool:
+        norm = rel_path.replace("\\", "/").lstrip("/")
+        path_obj = Path(norm)
+        if path_obj.suffix.lower() not in _INDEXABLE_SOURCE_EXTS:
+            return False
+        if not norm.startswith(_INDEXABLE_SOURCE_PREFIXES):
+            return False
+        parts_lower = {part.lower() for part in path_obj.parts}
+        if parts_lower & {"tests", "test", "__tests__"}:
+            return False
+        name_lower = path_obj.name.lower()
+        return not (name_lower.startswith("test_") or name_lower.endswith(_TEST_FILE_SUFFIXES))
+
+    @staticmethod
     def _summarize_new_module(repo_path: Path, rel_path: str) -> str:
         full = repo_path / rel_path
         if not full.is_file():
             return f"New module {rel_path}"
-        try:
-            tree = ast.parse(full.read_text(encoding="utf-8", errors="replace"))
-        except SyntaxError:
-            return f"New module {rel_path}"
+        source = full.read_text(encoding="utf-8", errors="replace")
+        ext = full.suffix.lower()
 
-        classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
-        funcs = [
-            n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if ext == ".py":
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:
+                return f"New module {rel_path}"
+
+            classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+            funcs = [
+                n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+            parts: list[str] = []
+            if classes:
+                parts.append(f"classes: {', '.join(classes[:8])}")
+            if funcs:
+                parts.append(f"functions: {', '.join(funcs[:8])}")
+            detail = "; ".join(parts) if parts else "module boundary"
+            return f"Component boundary for {rel_path} ({detail})"
+
+        summary_block = RepoContextExtractor.summarize_polyglot_symbols(source, rel_path)
+        exports = [
+            line[2:].strip()
+            for line in summary_block.splitlines()[1:]
+            if line.startswith("- ") and line[2:].strip()
         ]
-        parts: list[str] = []
-        if classes:
-            parts.append(f"classes: {', '.join(classes[:8])}")
-        if funcs:
-            parts.append(f"functions: {', '.join(funcs[:8])}")
-        detail = "; ".join(parts) if parts else "module boundary"
+        detail = f"exports: {', '.join(exports[:8])}" if exports else "module boundary"
         return f"Component boundary for {rel_path} ({detail})"
 
     def sync_merged_pr(
@@ -201,9 +245,7 @@ class RetrospectiveCuratorAgent:
         else:
             effective_changed = list(changed_files or [])
             effective_deleted = list(deleted_files or [])
-            added_files = [
-                f for f in effective_changed if f.startswith("src/") and f.endswith(".py")
-            ]
+            added_files = [f for f in effective_changed if self._is_indexable_module(f)]
 
         blob_shas = self.store.compute_git_blob_shas(root, effective_changed)
         ast_hashes = self.store.compute_ast_symbol_hashes(root, effective_changed)
@@ -244,7 +286,7 @@ class RetrospectiveCuratorAgent:
             elif entry.state == "ACTIVE":
                 actions.append(self.store.transition_entry(entry_id, mark_suspect=True))
 
-        # Generate COMPONENT_BOUNDARY entries for newly added src/*.py modules
+        # Generate COMPONENT_BOUNDARY entries for newly added polyglot source modules
         existing_targets = {
             tf
             for e in self.store.entries.values()
@@ -253,7 +295,7 @@ class RetrospectiveCuratorAgent:
         }
         next_idx = 1
         for rel_path in added_files:
-            if not (rel_path.startswith("src/") and rel_path.endswith(".py")):
+            if not self._is_indexable_module(rel_path):
                 continue
             if rel_path in existing_targets:
                 continue

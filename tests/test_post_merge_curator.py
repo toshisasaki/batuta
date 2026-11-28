@@ -147,3 +147,62 @@ def test_post_merge_curator_updates_arch_map_and_deprecates_deleted_files(tmp_pa
         e.category == "COMPONENT_BOUNDARY" and "src/new_engine.py" in e.target_files
         for e in reloaded.entries.values()
     )
+
+
+def test_post_merge_curator_indexes_polyglot_ts_go_rust_modules_and_skips_tests(tmp_path):
+    subprocess.run(["git", "init", "-b", "main", str(tmp_path)], check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("# polyglot\n", encoding="utf-8")
+    _git_commit(tmp_path, "initial")
+
+    (tmp_path / "pkg" / "billing").mkdir(parents=True)
+    (tmp_path / "pkg" / "billing" / "checkout.go").write_text(
+        "package billing\n\nfunc ChargeOrder(id string) error { return nil }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "web").mkdir(parents=True)
+    (tmp_path / "app" / "web" / "auth.ts").write_text(
+        "export async function verifySession(token: string): Promise<boolean> { return true; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "web" / "auth.test.ts").write_text(
+        "export function testSession() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "core").mkdir(parents=True)
+    (tmp_path / "lib" / "core" / "engine.rs").write_text(
+        "pub fn run_engine(jobs: usize) -> bool { jobs > 0 }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "tests").mkdir(parents=True)
+    (tmp_path / "src" / "tests" / "test_skip.py").write_text(
+        "def test_nothing():\n    assert True\n",
+        encoding="utf-8",
+    )
+    merge_sha = _git_commit(tmp_path, "add polyglot modules")
+
+    store = KnowledgeStore(tmp_path / ".batuta" / "knowledge")
+    curator = RetrospectiveCuratorAgent(store, dry_run=True)
+    curator.sync_merged_pr(
+        ticket_id="T-POLY-MERGE",
+        repo_path=tmp_path,
+        merge_commit_sha=merge_sha,
+        persist=True,
+    )
+
+    by_target = {
+        e.target_files[0]: e
+        for e in store.entries.values()
+        if e.category == "COMPONENT_BOUNDARY" and e.target_files
+    }
+    assert "pkg/billing/checkout.go" in by_target
+    assert "ChargeOrder" in by_target["pkg/billing/checkout.go"].content
+    assert by_target["pkg/billing/checkout.go"].ast_symbol_hash is not None
+
+    assert "app/web/auth.ts" in by_target
+    assert "verifySession" in by_target["app/web/auth.ts"].content
+
+    assert "lib/core/engine.rs" in by_target
+    assert "run_engine" in by_target["lib/core/engine.rs"].content
+
+    assert "app/web/auth.test.ts" not in by_target
+    assert "src/tests/test_skip.py" not in by_target
