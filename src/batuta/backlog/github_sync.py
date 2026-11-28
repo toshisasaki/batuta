@@ -76,99 +76,133 @@ class GitHubIssueSync:
         self.curator_agent = curator_agent
         self.repo_path = Path(repo_path)
 
+    _ACTIVE_TRACKED_STATUSES = frozenset(
+        {"IN_PROGRESS", "PAUSED_PREEMPTED", "ESCALATED_HITL", "PR_READY", "MERGED"}
+    )
+
+    def _ingest_webhook_issue(
+        self,
+        *,
+        ticket_id: str,
+        issue_num: int,
+        title: str,
+        body: str,
+        labels: list[str],
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        labels_lower = {lbl.lower() for lbl in labels}
+        is_feature = "type:feature" in labels_lower
+        is_queued_bug = "type:bug" in labels_lower and "agent:queued" in labels_lower
+        if not is_feature and not is_queued_bug:
+            prefix = f"{provider.capitalize()} issue" if provider else "Issue"
+            return {"handled": False, "reason": f"{prefix} labels not tracked by Batuta"}
+
+        existing = self.scheduler.backlog_store.get_ticket(ticket_id)
+        if existing is not None and existing.status in self._ACTIVE_TRACKED_STATUSES:
+            resp: dict[str, Any] = {
+                "handled": True,
+                "event": "issues",
+                "ticket_id": existing.ticket_id,
+                "track": existing.track,
+                "status": existing.status,
+                "priority_score": existing.priority_score,
+                "preempt_triggered": False,
+                "already_tracked": True,
+            }
+            if provider:
+                resp["provider"] = provider
+            return resp
+
+        item = IncomingWorkItem(
+            ticket_id=ticket_id,
+            source="GITHUB_ISSUE",
+            title=title,
+            description=body or title,
+            repo_url=str(self.repo_path),
+            target_files=extract_target_files_from_body(body),
+            labels=labels,
+            github_issue_number=issue_num,
+        )
+        ticket, decision = self.scheduler.submit_work_item(item)
+        resp = {
+            "handled": True,
+            "event": "issues",
+            "ticket_id": ticket.ticket_id,
+            "track": ticket.track,
+            "status": ticket.status,
+            "priority_score": ticket.priority_score,
+            "preempt_triggered": decision.preempt_active_track_b and not decision.is_duplicate,
+        }
+        if provider:
+            resp["provider"] = provider
+        return resp
+
+    def _handle_merged_change(
+        self,
+        *,
+        title: str,
+        head_ref: str,
+        merge_sha: str,
+        fallback_ticket_id: str,
+        event_name: str,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        match = _TICKET_TITLE_RE.search(title)
+        if match:
+            ticket_id = match.group(1)
+        elif head_ref.startswith("batuta/"):
+            ticket_id = head_ref.split("batuta/", 1)[1]
+        else:
+            ticket_id = fallback_ticket_id
+
+        self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
+        retro_dict: dict[str, Any] | None = None
+        if self.curator_agent is not None:
+            report = self.curator_agent.sync_merged_pr(
+                ticket_id=ticket_id,
+                repo_path=self.repo_path,
+                merge_commit_sha=merge_sha,
+                persist=True,
+            )
+            retro_dict = report.model_dump()
+
+        resp: dict[str, Any] = {
+            "handled": True,
+            "event": event_name,
+            "ticket_id": ticket_id,
+            "merge_commit_sha": merge_sha,
+            "retrospective_report": retro_dict,
+        }
+        if provider:
+            resp["provider"] = provider
+        return resp
+
     def handle_webhook_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "")
 
         if event_type == "issues" and action in ("opened", "labeled", "reopened"):
             issue = payload.get("issue") or {}
             issue_num = int(issue.get("number", 0))
-            title = str(issue.get("title") or "")
-            body = str(issue.get("body") or "")
             labels = [str(lbl.get("name", "")) for lbl in (issue.get("labels") or [])]
-            labels_lower = {lbl.lower() for lbl in labels}
-
-            is_feature = "type:feature" in labels_lower
-            is_queued_bug = "type:bug" in labels_lower and "agent:queued" in labels_lower
-            if not is_feature and not is_queued_bug:
-                return {"handled": False, "reason": "Issue labels not tracked by Batuta"}
-
-            ticket_id = f"GH-{issue_num}"
-            existing = self.scheduler.backlog_store.get_ticket(ticket_id)
-            if existing is not None and existing.status in (
-                "IN_PROGRESS",
-                "PAUSED_PREEMPTED",
-                "ESCALATED_HITL",
-                "PR_READY",
-                "MERGED",
-            ):
-                return {
-                    "handled": True,
-                    "event": "issues",
-                    "ticket_id": existing.ticket_id,
-                    "track": existing.track,
-                    "status": existing.status,
-                    "priority_score": existing.priority_score,
-                    "preempt_triggered": False,
-                    "already_tracked": True,
-                }
-            target_files = extract_target_files_from_body(body)
-            item = IncomingWorkItem(
-                ticket_id=ticket_id,
-                source="GITHUB_ISSUE",
-                title=title,
-                description=body or title,
-                repo_url=str(self.repo_path),
-                target_files=target_files,
+            return self._ingest_webhook_issue(
+                ticket_id=f"GH-{issue_num}",
+                issue_num=issue_num,
+                title=str(issue.get("title") or ""),
+                body=str(issue.get("body") or ""),
                 labels=labels,
-                github_issue_number=issue_num,
             )
-            ticket, decision = self.scheduler.submit_work_item(item)
-            return {
-                "handled": True,
-                "event": "issues",
-                "ticket_id": ticket.ticket_id,
-                "track": ticket.track,
-                "status": ticket.status,
-                "priority_score": ticket.priority_score,
-                "preempt_triggered": decision.preempt_active_track_b and not decision.is_duplicate,
-            }
 
         if event_type == "pull_request" and action == "closed":
             pr = payload.get("pull_request") or {}
             if pr.get("merged") is not True:
                 return {"handled": False, "reason": "PR closed without merge"}
-
-            pr_title = str(pr.get("title") or "")
-            head_ref = str((pr.get("head") or {}).get("ref") or "")
-            merge_sha = str(pr.get("merge_commit_sha") or "HEAD")
-
-            ticket_id = ""
-            m = _TICKET_TITLE_RE.search(pr_title)
-            if m:
-                ticket_id = m.group(1)
-            elif head_ref.startswith("batuta/"):
-                ticket_id = head_ref.split("batuta/", 1)[1]
-            else:
-                ticket_id = f"PR-{pr.get('number', '0')}"
-
-            self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
-            retro_dict: dict[str, Any] | None = None
-            if self.curator_agent is not None:
-                report = self.curator_agent.sync_merged_pr(
-                    ticket_id=ticket_id,
-                    repo_path=self.repo_path,
-                    merge_commit_sha=merge_sha,
-                    persist=True,
-                )
-                retro_dict = report.model_dump()
-
-            return {
-                "handled": True,
-                "event": "pull_request_merged",
-                "ticket_id": ticket_id,
-                "merge_commit_sha": merge_sha,
-                "retrospective_report": retro_dict,
-            }
+            return self._handle_merged_change(
+                title=str(pr.get("title") or ""),
+                head_ref=str((pr.get("head") or {}).get("ref") or ""),
+                merge_sha=str(pr.get("merge_commit_sha") or "HEAD"),
+                fallback_ticket_id=f"PR-{pr.get('number', '0')}",
+                event_name="pull_request_merged",
+            )
 
         return {"handled": False, "reason": f"Ignored {event_type}/{action}"}
 
@@ -184,96 +218,32 @@ class GitHubIssueSync:
             if action not in ("open", "reopen", "update"):
                 return {"handled": False, "reason": f"Ignored GitLab issue action {action}"}
             issue_iid = int(attrs.get("iid", 0))
-            title = str(attrs.get("title") or "")
-            body = str(attrs.get("description") or "")
             raw_labels = payload.get("labels") or attrs.get("labels") or []
             labels = [
                 str(lbl.get("title", "")) if isinstance(lbl, dict) else str(lbl)
                 for lbl in raw_labels
             ]
-            labels_lower = {lbl.lower() for lbl in labels}
-            is_feature = "type:feature" in labels_lower
-            is_queued_bug = "type:bug" in labels_lower and "agent:queued" in labels_lower
-            if not is_feature and not is_queued_bug:
-                return {"handled": False, "reason": "GitLab issue labels not tracked by Batuta"}
-
-            ticket_id = f"GL-{issue_iid}"
-            existing = self.scheduler.backlog_store.get_ticket(ticket_id)
-            if existing is not None and existing.status in (
-                "IN_PROGRESS",
-                "PAUSED_PREEMPTED",
-                "ESCALATED_HITL",
-                "PR_READY",
-                "MERGED",
-            ):
-                return {
-                    "handled": True,
-                    "provider": "gitlab",
-                    "event": "issues",
-                    "ticket_id": existing.ticket_id,
-                    "track": existing.track,
-                    "status": existing.status,
-                    "priority_score": existing.priority_score,
-                    "preempt_triggered": False,
-                    "already_tracked": True,
-                }
-            item = IncomingWorkItem(
-                ticket_id=ticket_id,
-                source="GITHUB_ISSUE",
-                title=title,
-                description=body or title,
-                repo_url=str(self.repo_path),
-                target_files=extract_target_files_from_body(body),
+            return self._ingest_webhook_issue(
+                ticket_id=f"GL-{issue_iid}",
+                issue_num=issue_iid,
+                title=str(attrs.get("title") or ""),
+                body=str(attrs.get("description") or ""),
                 labels=labels,
-                github_issue_number=issue_iid,
+                provider="gitlab",
             )
-            ticket, decision = self.scheduler.submit_work_item(item)
-            return {
-                "handled": True,
-                "provider": "gitlab",
-                "event": "issues",
-                "ticket_id": ticket.ticket_id,
-                "track": ticket.track,
-                "status": ticket.status,
-                "priority_score": ticket.priority_score,
-                "preempt_triggered": decision.preempt_active_track_b and not decision.is_duplicate,
-            }
 
         if kind == "merge_request" or event_type.lower() == "merge request hook":
             state = str(attrs.get("state") or "").lower()
-            is_merge_event = action == "merge" or (not action and state == "merged")
-            if not is_merge_event:
+            if not (action == "merge" or (not action and state == "merged")):
                 return {"handled": False, "reason": "GitLab MR not merged"}
-            mr_title = str(attrs.get("title") or "")
-            source_branch = str(attrs.get("source_branch") or "")
-            merge_sha = str(attrs.get("merge_commit_sha") or "HEAD")
-
-            m = _TICKET_TITLE_RE.search(mr_title)
-            if m:
-                ticket_id = m.group(1)
-            elif source_branch.startswith("batuta/"):
-                ticket_id = source_branch.split("batuta/", 1)[1]
-            else:
-                ticket_id = f"MR-{attrs.get('iid', '0')}"
-
-            self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
-            retro_dict: dict[str, Any] | None = None
-            if self.curator_agent is not None:
-                report = self.curator_agent.sync_merged_pr(
-                    ticket_id=ticket_id,
-                    repo_path=self.repo_path,
-                    merge_commit_sha=merge_sha,
-                    persist=True,
-                )
-                retro_dict = report.model_dump()
-            return {
-                "handled": True,
-                "provider": "gitlab",
-                "event": "merge_request_merged",
-                "ticket_id": ticket_id,
-                "merge_commit_sha": merge_sha,
-                "retrospective_report": retro_dict,
-            }
+            return self._handle_merged_change(
+                title=str(attrs.get("title") or ""),
+                head_ref=str(attrs.get("source_branch") or ""),
+                merge_sha=str(attrs.get("merge_commit_sha") or "HEAD"),
+                fallback_ticket_id=f"MR-{attrs.get('iid', '0')}",
+                event_name="merge_request_merged",
+                provider="gitlab",
+            )
 
         return {"handled": False, "reason": f"Ignored GitLab event {event_type}/{kind}"}
 

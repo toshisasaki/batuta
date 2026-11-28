@@ -85,45 +85,14 @@ class BenchmarkSuiteRunner:
     ) -> RoutingOptimizationReport:
         cases, profiles = self.load_suite(benchmarks_path)
         results = [self.evaluate_profile(p, cases) for p in profiles]
-        if not results:
-            raise ValueError("No routing profiles configured in benchmarks file.")
-
-        best = max(
-            results,
-            key=lambda r: (r.resolution_rate, -r.cost_per_resolved_case_usd, -r.total_tokens),
-        )
-        best_profile = next(p for p in profiles if p.profile_name == best.profile_name)
-
-        recommended_overrides = {
-            "implementer_coder": {
-                "min_rank": best_profile.initial_implementer_rank,
-                "max_rank": self.model_registry.max_rank,
-            },
-            "security_auditor": {
-                "min_rank": min(3, self.model_registry.max_rank),
-                "max_rank": self.model_registry.max_rank,
-            },
-            "triage_router": {"min_rank": 1, "max_rank": self.model_registry.max_rank},
-        }
-        rationale = (
-            f"Profile '{best.profile_name}' achieved {best.resolution_rate * 100:.1f}% resolution "
-            f"({best.cases_resolved}/{best.cases_total}) at "
-            f"${best.cost_per_resolved_case_usd:.5f}/resolved case with "
-            f"{best.step_up_escalations} step-up escalation(s)."
-        )
-        return RoutingOptimizationReport(
-            evaluated_profiles=results,
-            recommended_profile=best.profile_name,
-            recommended_agent_overrides=recommended_overrides,
-            rationale=rationale,
-        )
+        return self._build_report_from_results(profiles, results, mode_label=None)
 
     def _build_report_from_results(
         self,
         profiles: list[RoutingProfileConfig],
         results: list[ProfileEvaluationResult],
         *,
-        mode_label: str = "live replay",
+        mode_label: str | None = "live replay",
     ) -> RoutingOptimizationReport:
         if not results:
             raise ValueError("No routing profiles configured in benchmarks file.")
@@ -143,8 +112,9 @@ class BenchmarkSuiteRunner:
             },
             "triage_router": {"min_rank": 1, "max_rank": self.model_registry.max_rank},
         }
+        mode_suffix = f" ({mode_label})" if mode_label else ""
         rationale = (
-            f"Profile '{best.profile_name}' ({mode_label}) achieved "
+            f"Profile '{best.profile_name}'{mode_suffix} achieved "
             f"{best.resolution_rate * 100:.1f}% resolution "
             f"({best.cases_resolved}/{best.cases_total}) at "
             f"${best.cost_per_resolved_case_usd:.5f}/resolved case with "

@@ -74,6 +74,34 @@ def parse_git_remote(remote_url: str) -> ParsedGitRemote:
     )
 
 
+def _resolve_provider_headers(provider: VcsProvider) -> dict[str, str] | None:
+    if provider == "github":
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if not token:
+            return None
+        return {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        }
+    if provider == "gitlab":
+        token = os.environ.get("GITLAB_TOKEN")
+        return {"PRIVATE-TOKEN": token} if token else None
+    token = os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN")
+    return {"Authorization": f"token {token}"} if token else None
+
+
+def _post_vcs_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, object],
+    timeout_seconds: float,
+) -> dict[str, object]:
+    with httpx.Client(timeout=timeout_seconds) as client:
+        resp = client.post(url, headers=headers, json=payload)
+        resp.raise_for_status()
+        return dict(resp.json())
+
+
 def create_pull_request_via_rest(
     remote_url: str,
     *,
@@ -89,35 +117,24 @@ def create_pull_request_via_rest(
     Returns the created PR/MR web URL, or None if no matching provider token is configured.
     """
     remote = parse_git_remote(remote_url)
+    headers = _resolve_provider_headers(remote.provider)
+    if headers is None:
+        return None
 
     if remote.provider == "github":
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        if not token:
-            return None
         url = f"{remote.api_base_url}/repos/{remote.repo_slug}/pulls"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        }
-        payload = {
+        payload: dict[str, object] = {
             "title": title,
             "head": head_branch,
             "base": base_branch,
             "body": body,
             "draft": draft,
         }
-        with httpx.Client(timeout=timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            return str(resp.json()["html_url"])
+        return str(_post_vcs_json(url, headers, payload, timeout_seconds)["html_url"])
 
     if remote.provider == "gitlab":
-        token = os.environ.get("GITLAB_TOKEN")
-        if not token:
-            return None
         encoded_slug = quote(remote.repo_slug, safe="")
         url = f"{remote.api_base_url}/projects/{encoded_slug}/merge_requests"
-        headers = {"PRIVATE-TOKEN": token}
         mr_title = f"Draft: {title}" if draft and not title.startswith("Draft:") else title
         payload = {
             "source_branch": head_branch,
@@ -125,17 +142,9 @@ def create_pull_request_via_rest(
             "title": mr_title,
             "description": body,
         }
-        with httpx.Client(timeout=timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            return str(resp.json()["web_url"])
+        return str(_post_vcs_json(url, headers, payload, timeout_seconds)["web_url"])
 
-    # Forgejo / Gitea
-    token = os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN")
-    if not token:
-        return None
     url = f"{remote.api_base_url}/repos/{remote.repo_slug}/pulls"
-    headers = {"Authorization": f"token {token}"}
     pr_title = f"WIP: {title}" if draft and not title.startswith("WIP:") else title
     payload = {
         "title": pr_title,
@@ -143,10 +152,7 @@ def create_pull_request_via_rest(
         "base": base_branch,
         "body": body,
     }
-    with httpx.Client(timeout=timeout_seconds) as client:
-        resp = client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        return str(resp.json()["html_url"])
+    return str(_post_vcs_json(url, headers, payload, timeout_seconds)["html_url"])
 
 
 def create_issue_via_rest(
@@ -168,47 +174,20 @@ def create_issue_via_rest(
             api_base_url=os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
         )
 
-    if remote.provider == "github":
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        if not token:
-            return None
-        url = f"{remote.api_base_url}/repos/{remote.repo_slug}/issues"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        }
-        payload: dict[str, object] = {"title": title, "body": body}
-        if labels:
-            payload["labels"] = labels
-        with httpx.Client(timeout=timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            return int(resp.json()["number"])
+    headers = _resolve_provider_headers(remote.provider)
+    if headers is None:
+        return None
 
     if remote.provider == "gitlab":
-        token = os.environ.get("GITLAB_TOKEN")
-        if not token:
-            return None
         encoded_slug = quote(remote.repo_slug, safe="")
         url = f"{remote.api_base_url}/projects/{encoded_slug}/issues"
-        headers = {"PRIVATE-TOKEN": token}
-        payload = {"title": title, "description": body}
+        payload: dict[str, object] = {"title": title, "description": body}
         if labels:
             payload["labels"] = ",".join(labels)
-        with httpx.Client(timeout=timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            return int(resp.json()["iid"])
+        return int(str(_post_vcs_json(url, headers, payload, timeout_seconds)["iid"]))
 
-    token = os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN")
-    if not token:
-        return None
     url = f"{remote.api_base_url}/repos/{remote.repo_slug}/issues"
-    headers = {"Authorization": f"token {token}"}
     payload = {"title": title, "body": body}
     if labels:
         payload["labels"] = labels
-    with httpx.Client(timeout=timeout_seconds) as client:
-        resp = client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        return int(resp.json()["number"])
+    return int(str(_post_vcs_json(url, headers, payload, timeout_seconds)["number"]))

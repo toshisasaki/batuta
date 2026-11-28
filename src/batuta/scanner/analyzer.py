@@ -4,9 +4,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
-
-from batuta.deliberation.personas import extract_json_object
 from batuta.deliberation.repo_context import RepoContextExtractor
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
@@ -14,6 +11,7 @@ from batuta.gateway.model_registry import (
     active_telemetry_context,
     get_active_telemetry_context,
 )
+from batuta.gateway.structured_json import invoke_structured_json
 from batuta.governance.circuit_breaker import CircuitBreakerTrippedError
 from batuta.knowledge.store import KnowledgeStore
 from batuta.scanner.prompts import SCANNER_SYSTEM_PROMPT, build_scanner_slice_prompt
@@ -90,7 +88,6 @@ class ScannerAnalyzerAgent:
             {"role": "system", "content": SCANNER_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
-        last_err: Exception | None = None
         tel_ctx = (
             nullcontext()
             if get_active_telemetry_context() is not None
@@ -101,51 +98,28 @@ class ScannerAnalyzerAgent:
             )
         )
         with tel_ctx:
-            for attempt in range(2):
-                resp, metadata = self.model_registry.chat_completion(
-                    requested_rank=rank,
-                    messages=convo,
-                    agent_name=self.agent_name,
-                    escalated_from_rank=escalated_from_rank,
-                    temperature=0.0,
-                )
-                choices = resp.get("choices") or []
-                raw_text = (
-                    str((choices[0].get("message") or {}).get("content", "")) if choices else ""
-                )
-                try:
-                    parsed = extract_json_object(raw_text)
-                    parsed.setdefault("finding_id", finding_id)
-                    parsed.setdefault("category", raw.category)
-                    parsed.setdefault("severity", raw.severity)
-                    parsed.setdefault(
-                        "affected_locations",
-                        [
-                            {
-                                "file_path": raw.file_path,
-                                "start_line": raw.start_line,
-                                "end_line": raw.end_line,
-                            }
-                        ],
-                    )
-                    parsed["model_routing"] = metadata.model_dump()
-                    return FindingReport(**parsed)
-                except (ValueError, ValidationError) as exc:
-                    last_err = exc
-                    if attempt == 0:
-                        convo.append({"role": "assistant", "content": raw_text})
-                        convo.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"Schema error: {exc}. Return ONLY valid FindingReport JSON."
-                                ),
-                            }
-                        )
-                        continue
-                    raise
-        assert last_err is not None
-        raise last_err
+            return invoke_structured_json(
+                self.model_registry,
+                requested_rank=rank,
+                agent_name=self.agent_name,
+                escalated_from_rank=escalated_from_rank,
+                messages=convo,
+                schema_cls=FindingReport,
+                default_fields={
+                    "finding_id": finding_id,
+                    "category": raw.category,
+                    "severity": raw.severity,
+                    "affected_locations": [
+                        {
+                            "file_path": raw.file_path,
+                            "start_line": raw.start_line,
+                            "end_line": raw.end_line,
+                        }
+                    ],
+                },
+                temperature=0.0,
+                repair_hint="Schema error: {exc}. Return ONLY valid FindingReport JSON.",
+            )
 
     def scan_repository(
         self,

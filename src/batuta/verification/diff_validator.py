@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from batuta.deliberation.schemas import ImplementationSpec, TestPlan
-from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.vcs.git_safe import parse_porcelain_changes, safe_host_git_cmd
 
 _FORBIDDEN_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n")
 _ALLOWED_SINGLE_BINARIES = {
@@ -33,27 +33,8 @@ class DiffSpecValidator:
     @staticmethod
     def list_workspace_changed_files(workspace_path: str) -> list[str]:
         """Returns all tracked and untracked modified file paths directly from workspace git."""
-        ws = Path(workspace_path)
-        if not (ws / ".git").exists():
-            return []
-        proc = subprocess.run(
-            safe_host_git_cmd(ws, "status", "--porcelain", "-uall"),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        changed: list[str] = []
-        for line in proc.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip().strip('"').replace("\\", "/")
-            if rel:
-                changed.append(rel)
-        return list(dict.fromkeys(changed))
+        tracked, untracked = parse_porcelain_changes(workspace_path)
+        return list(dict.fromkeys([*tracked, *untracked]))
 
     @staticmethod
     def extract_workspace_diff(workspace_path: str, max_chars: int | None = 24000) -> str:

@@ -3,13 +3,13 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from batuta.deliberation.personas import extract_json_object
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelRegistry,
     active_telemetry_context,
     get_active_telemetry_context,
 )
+from batuta.gateway.structured_json import extract_json_object, extract_message_content
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.triage.deduplicator import DeduplicationMatch
 from batuta.triage.prompts import TRIAGE_ROUTER_SYSTEM_PROMPT, build_triage_prompt
@@ -176,8 +176,7 @@ class TriageRouterAgent:
                 escalated_from_rank=escalated_from,
                 temperature=0.0,
             )
-        choices = resp.get("choices") or []
-        raw_text = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+        raw_text = extract_message_content(resp)
 
         try:
             parsed = extract_json_object(raw_text)

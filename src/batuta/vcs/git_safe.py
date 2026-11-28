@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 from pathlib import Path
 
 SAFE_GIT_CONFIG_FLAGS: tuple[str, ...] = (
@@ -74,3 +75,43 @@ def verify_git_metadata_unchanged(
                 (git_dir / rel_key).unlink(missing_ok=True)
 
     return tampered
+
+
+def parse_porcelain_changes(workspace_path: str | Path) -> tuple[list[str], list[str]]:
+    """Returns (tracked_changed_paths, untracked_or_rename_dest_paths) from `git status --porcelain`."""
+    ws = Path(workspace_path)
+    if not (ws / ".git").exists():
+        return [], []
+    proc = subprocess.run(
+        safe_host_git_cmd(ws, "status", "--porcelain", "-uall"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [], []
+
+    tracked: list[str] = []
+    untracked: list[str] = []
+    for line in proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        status = line[:2]
+        raw_path = line[3:].strip()
+        if " -> " in raw_path:
+            old_raw, new_raw = raw_path.split(" -> ", 1)
+            old_path = old_raw.strip().strip('"').replace("\\", "/")
+            new_path = new_raw.strip().strip('"').replace("\\", "/")
+            if old_path:
+                tracked.append(old_path)
+            if new_path:
+                untracked.append(new_path)
+            continue
+        rel_path = raw_path.strip('"').replace("\\", "/")
+        if not rel_path:
+            continue
+        if status == "??":
+            untracked.append(rel_path)
+        else:
+            tracked.append(rel_path)
+    return list(dict.fromkeys(tracked)), list(dict.fromkeys(untracked))

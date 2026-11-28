@@ -18,6 +18,7 @@ from batuta.knowledge.schemas import (
     RetrospectiveAction,
     SessionAnnotation,
 )
+from batuta.polyglot_utils import strip_c_style_comments
 from batuta.vcs.git_safe import safe_host_git_cmd
 
 
@@ -179,9 +180,7 @@ class KnowledgeStore:
 
     @staticmethod
     def _extract_polyglot_signatures(source: str, suffix: str) -> list[str]:
-        # Strip C-style /* ... */ and // ... comments before extracting structural signatures
-        no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
-        cleaned = re.sub(r"//[^\n]*", "", no_block)
+        cleaned = strip_c_style_comments(source)
         sigs: list[str] = []
         if suffix in (".ts", ".tsx", ".js", ".jsx"):
             for m in re.finditer(

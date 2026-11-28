@@ -6,6 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from batuta.polyglot_utils import strip_c_style_comments
 from batuta.vcs.git_safe import safe_host_git_cmd
 
 _IGNORED_PARTS = {".venv", "venv", "__pycache__", ".git", "node_modules", ".pytest_cache"}
@@ -57,8 +58,7 @@ class RepoContextExtractor:
     @staticmethod
     def summarize_polyglot_symbols(source: str, rel_path: str) -> str:
         """Summarizes exported functions/classes/structs/traits for TS/JS/Rust/Go files."""
-        no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
-        cleaned = re.sub(r"//[^\n]*", "", no_block)
+        cleaned = strip_c_style_comments(source)
         lines: list[str] = [f"### {rel_path}"]
         pattern = re.compile(
             r"^\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)"

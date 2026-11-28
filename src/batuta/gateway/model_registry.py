@@ -392,6 +392,67 @@ class ModelRegistry:
             params["api_base"] = endpoint.base_url
         return params
 
+    def _build_binding_metadata(
+        self,
+        *,
+        reported_req_rank: int,
+        resolved_rank: int,
+        endpoint: ModelEndpointConfig,
+        fallback_index: int,
+        escalated_from_rank: int | None,
+    ) -> ModelBindingMetadata:
+        return ModelBindingMetadata(
+            requested_rank=reported_req_rank,
+            resolved_rank=resolved_rank,
+            max_configured_rank=self.max_rank,
+            resolved_provider=endpoint.provider,
+            resolved_model=endpoint.model,
+            fallback_index=fallback_index,
+            escalated_from_rank=escalated_from_rank,
+        )
+
+    def _on_failover_exception(
+        self,
+        *,
+        endpoint: ModelEndpointConfig,
+        reported_req_rank: int,
+        resolved_rank: int,
+        fallback_index: int,
+        agent_name: str | None,
+        exc: Exception,
+    ) -> None:
+        logger.warning(
+            "Model candidate %s/%s failed (%s), failing over: %s",
+            endpoint.provider,
+            endpoint.model,
+            classify_gateway_error(exc),
+            exc,
+        )
+        self._record_failover_error_span(
+            endpoint=endpoint,
+            requested_rank=reported_req_rank,
+            resolved_rank=resolved_rank,
+            fallback_index=fallback_index,
+            agent_name=agent_name,
+            error_message=str(exc),
+        )
+
+    def _build_completion_kwargs(
+        self,
+        endpoint: ModelEndpointConfig,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        response_format: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            **self.format_litellm_params(endpoint),
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        return kwargs
+
     def invoke_with_failover(
         self,
         requested_rank: int,
@@ -411,34 +472,24 @@ class ModelRegistry:
         for idx, endpoint in enumerate(candidates):
             try:
                 response = caller(endpoint)
-                metadata = ModelBindingMetadata(
-                    requested_rank=reported_req_rank,
+                return response, self._build_binding_metadata(
+                    reported_req_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
-                    max_configured_rank=self.max_rank,
-                    resolved_provider=endpoint.provider,
-                    resolved_model=endpoint.model,
+                    endpoint=endpoint,
                     fallback_index=idx,
                     escalated_from_rank=escalated_from_rank,
                 )
-                return response, metadata
             except (TypeError, ValueError):
                 raise
             except Exception as exc:
                 last_error = exc
-                logger.warning(
-                    "Model candidate %s/%s failed (%s), failing over: %s",
-                    endpoint.provider,
-                    endpoint.model,
-                    classify_gateway_error(exc),
-                    exc,
-                )
-                self._record_failover_error_span(
+                self._on_failover_exception(
                     endpoint=endpoint,
-                    requested_rank=reported_req_rank,
+                    reported_req_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
                     fallback_index=idx,
                     agent_name=agent_name,
-                    error_message=str(exc),
+                    exc=exc,
                 )
                 continue
 
@@ -465,38 +516,29 @@ class ModelRegistry:
         for idx, endpoint in enumerate(candidates):
             try:
                 maybe_awaitable = caller(endpoint)
-                if inspect.isawaitable(maybe_awaitable):
-                    response = await maybe_awaitable
-                else:
-                    response = maybe_awaitable
-                metadata = ModelBindingMetadata(
-                    requested_rank=reported_req_rank,
+                response = (
+                    await maybe_awaitable
+                    if inspect.isawaitable(maybe_awaitable)
+                    else maybe_awaitable
+                )
+                return response, self._build_binding_metadata(
+                    reported_req_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
-                    max_configured_rank=self.max_rank,
-                    resolved_provider=endpoint.provider,
-                    resolved_model=endpoint.model,
+                    endpoint=endpoint,
                     fallback_index=idx,
                     escalated_from_rank=escalated_from_rank,
                 )
-                return response, metadata
             except (TypeError, ValueError):
                 raise
             except Exception as exc:
                 last_error = exc
-                logger.warning(
-                    "Model candidate %s/%s failed (%s), failing over: %s",
-                    endpoint.provider,
-                    endpoint.model,
-                    classify_gateway_error(exc),
-                    exc,
-                )
-                self._record_failover_error_span(
+                self._on_failover_exception(
                     endpoint=endpoint,
-                    requested_rank=reported_req_rank,
+                    reported_req_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
                     fallback_index=idx,
                     agent_name=agent_name,
-                    error_message=str(exc),
+                    exc=exc,
                 )
                 continue
 
@@ -519,15 +561,9 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
-            params = self.format_litellm_params(endpoint)
-            kwargs: dict[str, Any] = {
-                **params,
-                "messages": messages,
-                "temperature": temperature,
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-            raw = litellm.completion(**kwargs)
+            raw = litellm.completion(
+                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
+            )
             return _normalize_litellm_response(raw)
 
         resp, meta = self.invoke_with_failover(
@@ -566,15 +602,9 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
-            params = self.format_litellm_params(endpoint)
-            kwargs: dict[str, Any] = {
-                **params,
-                "messages": messages,
-                "temperature": temperature,
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-            raw = await litellm.acompletion(**kwargs)
+            raw = await litellm.acompletion(
+                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
+            )
             return _normalize_litellm_response(raw)
 
         resp, meta = await self.invoke_with_failover_async(

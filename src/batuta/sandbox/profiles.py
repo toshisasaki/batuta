@@ -16,6 +16,34 @@ def default_image_tag_for_profile(profile: SandboxProfile) -> str:
     return "batuta-sandbox:latest" if profile == "python" else f"batuta-sandbox:{profile}"
 
 
+def _run_docker_build(
+    ctx_dir: Path,
+    profile: SandboxProfile,
+    tag: str,
+    dry_run: bool,
+) -> CommandResult:
+    cmd = [
+        "docker",
+        "build",
+        "--build-arg",
+        f"PROFILE={profile}",
+        "-f",
+        str(ctx_dir / "Dockerfile.sandbox"),
+        "-t",
+        tag,
+        str(ctx_dir),
+    ]
+    if dry_run:
+        return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return CommandResult(
+        command=cmd,
+        exit_code=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+    )
+
+
 def build_sandbox_image(
     profile: SandboxProfile = "python",
     tag: str | None = None,
@@ -32,52 +60,13 @@ def build_sandbox_image(
     ddir = Path(docker_dir)
 
     if (ddir / "Dockerfile.sandbox").exists():
-        cmd = [
-            "docker",
-            "build",
-            "--build-arg",
-            f"PROFILE={profile}",
-            "-f",
-            str(ddir / "Dockerfile.sandbox"),
-            "-t",
-            effective_tag,
-            str(ddir),
-        ]
-        if dry_run:
-            return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        return CommandResult(
-            command=cmd,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+        return _run_docker_build(ddir, profile, effective_tag, dry_run)
 
     with tempfile.TemporaryDirectory(prefix="batuta-docker-ctx-") as tmpdir:
         ctx = Path(tmpdir)
         for asset in ("Dockerfile.sandbox", "entrypoint.sh", "semgrep-rules.yaml"):
-            src = get_bundled_default_path(asset)
-            shutil.copyfile(src, ctx / asset)
-        cmd = [
-            "docker",
-            "build",
-            "--build-arg",
-            f"PROFILE={profile}",
-            "-f",
-            str(ctx / "Dockerfile.sandbox"),
-            "-t",
-            effective_tag,
-            str(ctx),
-        ]
-        if dry_run:
-            return CommandResult(command=cmd, exit_code=0, stdout="DRY_RUN_BUILD_OK", stderr="")
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        return CommandResult(
-            command=cmd,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+            shutil.copyfile(get_bundled_default_path(asset), ctx / asset)
+        return _run_docker_build(ctx, profile, effective_tag, dry_run)
 
 
 def inspect_sandbox_config(sandbox_config: str | Path = "config/sandbox.yaml") -> dict[str, Any]:

@@ -1,11 +1,11 @@
 import ast
-import json
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from batuta.deliberation.repo_context import RepoContextExtractor
 from batuta.gateway.model_registry import ModelRegistry
+from batuta.gateway.structured_json import invoke_structured_json
 from batuta.knowledge.retrospective import RetrospectiveCurator
 from batuta.knowledge.schemas import (
     CandidateInsight,
@@ -64,7 +64,8 @@ class RetrospectiveCuratorAgent:
         joined = "; ".join(failure_diagnostics)[:600]
         if self.model_registry is not None and not self.dry_run:
             try:
-                resp, _ = self.model_registry.chat_completion(
+                return invoke_structured_json(
+                    self.model_registry,
                     requested_rank=1,
                     agent_name=self.agent_name,
                     messages=[
@@ -78,15 +79,13 @@ class RetrospectiveCuratorAgent:
                             ),
                         },
                     ],
+                    schema_cls=CandidateInsight,
+                    extra_fields={"category": "FAILURE_LESSON"},
+                    default_fields={"target_files": target_files},
                     temperature=0.0,
+                    inject_model_routing=False,
+                    max_attempts=1,
                 )
-                choices = resp.get("choices") or []
-                raw = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
-                start, end = raw.find("{"), raw.rfind("}")
-                parsed = json.loads(raw[start : end + 1]) if start != -1 and end > start else {}
-                parsed["category"] = "FAILURE_LESSON"
-                parsed.setdefault("target_files", target_files)
-                return CandidateInsight(**parsed)
             except Exception:
                 pass
 

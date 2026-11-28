@@ -1,8 +1,6 @@
-import json
-import re
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from batuta.deliberation.prompts import (
     LEAD_ARCHITECT_SYSTEM_PROMPT,
@@ -22,67 +20,22 @@ from batuta.deliberation.schemas import (
     TestPlan,
 )
 from batuta.gateway.model_registry import ModelRegistry
+from batuta.gateway.structured_json import (
+    extract_json_object,
+    extract_message_content,
+    invoke_structured_json,
+)
+
+__all__ = [
+    "LeadArchitectAgent",
+    "QATestStrategistAgent",
+    "SecurityStandardsAuditorAgent",
+    "extract_json_object",
+    "extract_message_content",
+    "invoke_structured_json",
+]
 
 _TModel = TypeVar("_TModel", bound=BaseModel)
-
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
-_OUTER_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
-
-
-def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extracts and parses the outermost JSON object from raw model output."""
-    text = raw_text.strip()
-    if not text:
-        raise ValueError("Model output did not contain valid JSON object")
-
-    # 1. Try direct parse first so embedded markdown fences inside JSON strings are never hijacked
-    try:
-        direct = json.loads(text)
-        if isinstance(direct, dict):
-            return direct
-    except json.JSONDecodeError:
-        pass
-
-    # 2. If the entire response is wrapped in an outer markdown fence, unwrap it first
-    outer_match = _OUTER_FENCE_RE.match(text)
-    if outer_match:
-        inner = outer_match.group(1).strip()
-        try:
-            parsed_outer = json.loads(inner)
-            if isinstance(parsed_outer, dict):
-                return parsed_outer
-        except json.JSONDecodeError:
-            text = inner
-
-    # 3. Try outermost {...} slice (handles leading/trailing prose around a JSON object containing fences)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end >= start:
-        try:
-            parsed_slice = json.loads(text[start : end + 1])
-            if isinstance(parsed_slice, dict):
-                return parsed_slice
-        except json.JSONDecodeError:
-            pass
-
-    # 4. Fall back to non-greedy fenced JSON blocks
-    for fence_match in _CODE_FENCE_RE.finditer(text):
-        try:
-            parsed_fence = json.loads(fence_match.group(1).strip())
-            if isinstance(parsed_fence, dict):
-                return parsed_fence
-        except json.JSONDecodeError:
-            continue
-
-    raise ValueError("Model output did not contain valid JSON object")
-
-
-def _extract_content(response: dict[str, Any]) -> str:
-    choices = response.get("choices") or []
-    if not choices:
-        return ""
-    msg = choices[0].get("message") or {}
-    return str(msg.get("content") or "")
 
 
 def _invoke_structured(
@@ -95,46 +48,16 @@ def _invoke_structured(
     default_fields: dict[str, Any] | None = None,
     temperature: float = 0.1,
 ) -> _TModel:
-    """Invokes ModelRegistry and parses structured Pydantic output with 1 inline self-repair retry."""
-    convo = list(messages)
-    last_err: Exception | None = None
-
-    for attempt in range(2):
-        response, metadata = registry.chat_completion(
-            requested_rank=requested_rank,
-            messages=convo,
-            agent_name=agent_name,
-            temperature=temperature,
-        )
-        raw_content = _extract_content(response)
-        try:
-            parsed = extract_json_object(raw_content)
-            if default_fields:
-                for key, val in default_fields.items():
-                    parsed.setdefault(key, val)
-            if extra_fields:
-                parsed.update(extra_fields)
-            parsed["model_routing"] = metadata.model_dump()
-            return schema_cls(**parsed)
-        except (ValueError, ValidationError) as exc:
-            last_err = exc
-            if attempt == 0:
-                convo.append({"role": "assistant", "content": raw_content})
-                convo.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous response failed JSON/schema validation with error:\n"
-                            f"{exc}\n\n"
-                            "Return ONLY a single valid JSON object fixing every schema error."
-                        ),
-                    }
-                )
-                continue
-            raise
-
-    assert last_err is not None
-    raise last_err
+    return invoke_structured_json(
+        registry,
+        requested_rank=requested_rank,
+        agent_name=agent_name,
+        messages=messages,
+        schema_cls=schema_cls,
+        extra_fields=extra_fields,
+        default_fields=default_fields,
+        temperature=temperature,
+    )
 
 
 class LeadArchitectAgent:
