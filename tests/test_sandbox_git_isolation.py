@@ -172,3 +172,18 @@ def test_zero_unsanitized_host_git_c_invocations_in_source() -> None:
         if '["git", "-C"' in text or '["git", "remote"' in text:
             offenders.append(py_file.relative_to(src_root).as_posix())
     assert offenders == [], f"Unsanitized host git calls found in: {offenders}"
+
+
+def test_sandbox_sanitizes_container_names_and_forwards_arapuca_vm_env(tmp_path: Path) -> None:
+    mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+    session = mgr.provision(
+        "feat/bad:name with spaces!", str(tmp_path), "batuta/x", driver="docker"
+    )
+    assert ":" not in session.sandbox_id
+    assert " " not in session.sandbox_id
+    assert "/" not in session.sandbox_id
+
+    vm_sess = mgr.provision("VM-1", str(tmp_path), "batuta/vm", driver="arapuca_vm")
+    vm_cmd = mgr.build_command(vm_sess, ["pytest"], env={"OPENAI_API_KEY": "tok-123"})
+    assert "--env" in vm_cmd
+    assert "OPENAI_API_KEY=tok-123" in vm_cmd

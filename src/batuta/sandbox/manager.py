@@ -2,6 +2,7 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -156,17 +157,22 @@ class SandboxManager:
                 check=False,
             )
             if fallback_proc.returncode != 0:
+                shutil.rmtree(ws_path, ignore_errors=True)
                 raise RuntimeError(
                     f"Failed to clone repository {repo_url}: {fallback_proc.stderr.strip()}"
                 )
 
-        subprocess.run(
-            safe_host_git_cmd(ws_path, "checkout", "-B", branch_name),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self._align_workspace_permissions(ws_path)
+        try:
+            subprocess.run(
+                safe_host_git_cmd(ws_path, "checkout", "-B", branch_name),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self._align_workspace_permissions(ws_path)
+        except Exception:
+            shutil.rmtree(ws_path, ignore_errors=True)
+            raise
         return ws_path
 
     @staticmethod
@@ -217,7 +223,8 @@ class SandboxManager:
         ephemeral_workspace: bool = False,
     ) -> SandboxSession:
         active_driver: DriverKind = driver or self.default_driver
-        sandbox_id = f"batuta-{active_driver}-{ticket_id}-{uuid.uuid4().hex[:8]}"
+        safe_ticket = re.sub(r"[^a-zA-Z0-9_.-]+", "-", ticket_id).strip(".-") or "ticket"
+        sandbox_id = f"batuta-{active_driver}-{safe_ticket[:40]}-{uuid.uuid4().hex[:8]}"
         session = SandboxSession(
             sandbox_id=sandbox_id,
             driver=active_driver,
@@ -308,6 +315,9 @@ class SandboxManager:
                 vm_cmd.append("--vsock-auth")
             if driver_cfg.get("fail_closed", True):
                 vm_cmd.append("--fail-closed")
+            if env:
+                for k, v in env.items():
+                    vm_cmd.extend(["--env", f"{k}={v}"])
             vm_cmd.append("--")
             vm_cmd.extend(cmd)
             return vm_cmd
@@ -416,6 +426,13 @@ class SandboxManager:
                 stderr=proc.stderr,
             )
         except subprocess.TimeoutExpired:
+            if session.driver == "docker" and not session.container_running:
+                subprocess.run(
+                    ["docker", "rm", "-f", session.sandbox_id],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             return CommandResult(
                 command=wrapped_cmd,
                 exit_code=124,

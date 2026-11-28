@@ -251,3 +251,102 @@ def test_native_patch_fuzzy_matching_ambiguity_rejection_and_self_repair(
     assert outcome.exit_code == 0
     assert call_count == 2
     assert "return a + b" in (ws / "calc.py").read_text(encoding="utf-8")
+
+
+def test_native_patch_nested_indent_deletion_crlf_on_disk_and_empty_ops(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. Unindented search matching indented nested block preserves relative inner indentation
+    src = "class Svc:\n    def run(self, ok):\n        if ok:\n            return 1\n"
+    patched = NativePatchWorkerAdapter._apply_patch_operation(
+        src,
+        "if ok:\n    return 1",
+        "if ok:\n    return 2\nreturn 0",
+        "svc.py",
+    )
+    assert "        if ok:\n            return 2\n        return 0\n" in patched
+
+    # 2. Empty replace on fuzzy line-block match deletes matched lines without stray blank line
+    deleted = NativePatchWorkerAdapter._apply_patch_operation(
+        "def f():\n    dead_a = 1\n    dead_b = 2\n    return 2\n",
+        "dead_a = 1\ndead_b = 2",
+        "",
+        "f.py",
+    )
+    assert deleted == "def f():\n    return 2\n"
+
+    # 3. Disk read with newline="" preserves CRLF end-to-end through NativePatchWorkerAdapter.run
+    ws = tmp_path / "crlf_ws"
+    ws.mkdir()
+    target_file = ws / "win.py"
+    with target_file.open("w", encoding="utf-8", newline="") as handle:
+        handle.write("a = 1\r\nb = 2\r\n")
+
+    registry = ModelRegistry("config/models.yaml")
+    mgr = SandboxManager("config/sandbox.yaml", dry_run=False)
+    routing = ModelBindingMetadata(
+        requested_rank=1,
+        resolved_rank=1,
+        max_configured_rank=4,
+        resolved_provider="google",
+        resolved_model="gemini-2.5-flash",
+    )
+
+    monkeypatch.setattr(
+        registry,
+        "chat_completion",
+        lambda **kw: (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "operations": [
+                                        {
+                                            "action": "PATCH",
+                                            "file_path": "win.py",
+                                            "search": "a = 1\nb = 2",
+                                            "replace": "a = 10\nb = 2",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+            routing,
+        ),
+    )
+    adapter = NativePatchWorkerAdapter()
+    ctx = WorkerExecutionContext(
+        ticket_id="CRLF-1",
+        session_id="sess-crlf",
+        workspace_path=str(ws),
+        driver="arapuca_process",
+        target_files=["win.py"],
+        prompt="Update a",
+        current_rank=1,
+        escalated_from_rank=None,
+        primary_model=registry.get_candidates(1)[0],
+        model_registry=registry,
+        sandbox_manager=mgr,
+    )
+    out = adapter.run(ctx)
+    assert out.exit_code == 0
+    assert target_file.read_bytes() == b"a = 10\r\nb = 2\r\n"
+
+    # 4. Empty operations list is rejected instead of returning exit_code=0
+    monkeypatch.setattr(
+        registry,
+        "chat_completion",
+        lambda **kw: ({"choices": [{"message": {"content": '{"operations": []}'}}]}, routing),
+    )
+    empty_out = adapter.run(ctx)
+    assert empty_out.exit_code == 1
+
+    # 5. validate_diff_scope does not misclassify src/contest_manager.py as a test file
+    assert HeadlessCodingHarness.validate_diff_scope(
+        ["src/contest_manager.py", "tests/test_app.py"], ["src/app.py"]
+    ) == ["src/contest_manager.py"]

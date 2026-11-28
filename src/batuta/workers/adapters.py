@@ -190,14 +190,22 @@ class NativePatchWorkerAdapter:
                 for rln in rep_lines:
                     if not rln.strip():
                         adjusted.append(rln)
-                    elif search_indent and rln.startswith(search_indent):
+                    elif not search_indent:
+                        # Preserve relative nested indentation inside replacement block
+                        adjusted.append(orig_indent + rln)
+                    elif rln.startswith(search_indent):
                         adjusted.append(orig_indent + rln[len(search_indent) :])
+                    elif orig_indent and rln.startswith(orig_indent):
+                        adjusted.append(rln)
                     else:
                         adjusted.append(orig_indent + rln.lstrip(" \t"))
                 rep_lines = adjusted
 
             had_trailing_nl = cur_lines[start + n - 1].endswith("\n")
-            replacement_block = "\n".join(rep_lines) + ("\n" if had_trailing_nl else "")
+            if not rep_lines:
+                replacement_block = ""
+            else:
+                replacement_block = "\n".join(rep_lines) + ("\n" if had_trailing_nl else "")
             updated = (
                 "".join(cur_lines[:start]) + replacement_block + "".join(cur_lines[start + n :])
             )
@@ -250,9 +258,9 @@ class NativePatchWorkerAdapter:
                     str((choices[0].get("message") or {}).get("content", "")) if choices else ""
                 )
                 payload = extract_json_object(raw_text)
-                operations = payload.get("operations") or []
-                if not isinstance(operations, list):
-                    raise TypeError("Missing operations list in native_patch response")
+                operations = payload.get("operations")
+                if not isinstance(operations, list) or not operations:
+                    raise ValueError("Missing or empty operations list in native_patch response")
 
                 # Stage all edits in memory before flushing so failed attempts leave workspace clean
                 staged: dict[Path, str | None] = {}
@@ -278,7 +286,10 @@ class NativePatchWorkerAdapter:
                         else:
                             if not target.is_file():
                                 raise FileNotFoundError(f"PATCH target not found: {rel_path}")
-                            current = target.read_text(encoding="utf-8", errors="replace")
+                            with target.open(
+                                "r", encoding="utf-8", errors="replace", newline=""
+                            ) as handle:
+                                current = handle.read()
                         search = str(op.get("search") or "")
                         replace = str(op.get("replace") or "")
                         staged[target] = self._apply_patch_operation(
@@ -287,6 +298,8 @@ class NativePatchWorkerAdapter:
                         applied.append(f"PATCH {rel_path}")
                     else:
                         raise ValueError(f"Unsupported native_patch action: {action}")
+                if not applied:
+                    raise ValueError("No valid patch operations in native_patch response")
 
                 for target_path, new_content in staged.items():
                     if new_content is None:

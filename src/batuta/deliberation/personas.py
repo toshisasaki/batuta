@@ -25,30 +25,56 @@ from batuta.gateway.model_registry import ModelRegistry
 
 _TModel = TypeVar("_TModel", bound=BaseModel)
 
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_OUTER_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Extracts and parses the outermost JSON object from raw model output."""
     text = raw_text.strip()
-    fence_match = _CODE_FENCE_RE.search(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end < start:
+    if not text:
         raise ValueError("Model output did not contain valid JSON object")
 
-    candidate = text[start : end + 1]
+    # 1. Try direct parse first so embedded markdown fences inside JSON strings are never hijacked
     try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Model output did not contain valid JSON object: {exc}") from exc
+        direct = json.loads(text)
+        if isinstance(direct, dict):
+            return direct
+    except json.JSONDecodeError:
+        pass
 
-    if not isinstance(parsed, dict):
-        raise ValueError("Model output did not contain valid JSON object")  # noqa: TRY004
-    return parsed
+    # 2. If the entire response is wrapped in an outer markdown fence, unwrap it first
+    outer_match = _OUTER_FENCE_RE.match(text)
+    if outer_match:
+        inner = outer_match.group(1).strip()
+        try:
+            parsed_outer = json.loads(inner)
+            if isinstance(parsed_outer, dict):
+                return parsed_outer
+        except json.JSONDecodeError:
+            text = inner
+
+    # 3. Try outermost {...} slice (handles leading/trailing prose around a JSON object containing fences)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end >= start:
+        try:
+            parsed_slice = json.loads(text[start : end + 1])
+            if isinstance(parsed_slice, dict):
+                return parsed_slice
+        except json.JSONDecodeError:
+            pass
+
+    # 4. Fall back to non-greedy fenced JSON blocks
+    for fence_match in _CODE_FENCE_RE.finditer(text):
+        try:
+            parsed_fence = json.loads(fence_match.group(1).strip())
+            if isinstance(parsed_fence, dict):
+                return parsed_fence
+        except json.JSONDecodeError:
+            continue
+
+    raise ValueError("Model output did not contain valid JSON object")
 
 
 def _extract_content(response: dict[str, Any]) -> str:

@@ -373,3 +373,24 @@ def test_prioritized_context_budgeting_protects_target_slices_and_fast_file_find
     )
     assert reads <= 10
     assert "zzz/billing_retry.py" in found
+
+
+def test_extract_json_object_does_not_get_hijacked_by_inner_markdown_fence() -> None:
+    from batuta.deliberation.personas import extract_json_object
+
+    raw_payload = {
+        "operations": [
+            {
+                "action": "CREATE",
+                "file_path": "README.md",
+                "content": 'Example:\n```json\n{"nested": true}\n```\n',
+            }
+        ]
+    }
+    raw = json.dumps(raw_payload)
+    extracted = extract_json_object(raw)
+    assert extracted == raw_payload
+
+    # Also works when wrapped in an outer ```json fence
+    wrapped = f"Here is the patch:\n```json\n{raw}\n```"
+    assert extract_json_object(wrapped) == raw_payload

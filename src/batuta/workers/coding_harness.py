@@ -26,7 +26,7 @@ class PatchExecutionResult(BaseModel):
     model_routing: ModelBindingMetadata
     ticket_id: str
     current_rank: int = Field(ge=1)
-    attempt_number: int = Field(ge=1, le=3)
+    attempt_number: int = Field(ge=1)
     worker_adapter: str = "aider"
     modified_files: list[str]
     added_test_files: list[str]
@@ -162,14 +162,40 @@ class HeadlessCodingHarness:
         )
 
     @staticmethod
+    def _is_test_path(path: str) -> bool:
+        norm = path.replace("\\", "/")
+        parts = Path(norm).parts
+        name = Path(norm).name
+        return (
+            "tests" in parts
+            or "__tests__" in parts
+            or name.startswith("test_")
+            or name.endswith(
+                (
+                    "_test.py",
+                    "_test.go",
+                    "_test.rs",
+                    ".test.ts",
+                    ".test.tsx",
+                    ".test.js",
+                    ".test.jsx",
+                    ".spec.ts",
+                    ".spec.tsx",
+                    ".spec.js",
+                    ".spec.jsx",
+                )
+            )
+        )
+
+    @classmethod
     def validate_diff_scope(
-        modified_files: list[str], allowed_target_files: list[str]
+        cls, modified_files: list[str], allowed_target_files: list[str]
     ) -> list[str]:
         """Returns any unauthorized modified files outside target_files (excluding test files)."""
         allowed = set(allowed_target_files)
         unauthorized = []
         for path in modified_files:
-            if path in allowed or path.startswith("tests/") or "test_" in path:
+            if path in allowed or cls._is_test_path(path):
                 continue
             unauthorized.append(path)
         return unauthorized
@@ -196,14 +222,22 @@ class HeadlessCodingHarness:
             if len(line) < 4:
                 continue
             status = line[:2]
-            rel_path = line[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in rel_path:
-                rel_path = rel_path.split(" -> ", 1)[1].strip().strip('"').replace("\\", "/")
+            raw_path = line[3:].strip()
+            if " -> " in raw_path:
+                old_raw, new_raw = raw_path.split(" -> ", 1)
+                old_path = old_raw.strip().strip('"').replace("\\", "/")
+                new_path = new_raw.strip().strip('"').replace("\\", "/")
+                if old_path:
+                    tracked.append(old_path)
+                if new_path:
+                    untracked.append(new_path)
+                continue
+            rel_path = raw_path.strip('"').replace("\\", "/")
             if status == "??":
                 untracked.append(rel_path)
             else:
                 tracked.append(rel_path)
-        return tracked, untracked
+        return list(dict.fromkeys(tracked)), list(dict.fromkeys(untracked))
 
     def execute_patch(
         self,
@@ -241,6 +275,13 @@ class HeadlessCodingHarness:
         effective_target_files = list(dict.fromkeys([*target_files, *planned_non_delete]))
         allowed_scope_files = list(dict.fromkeys([*effective_target_files, *planned_all]))
 
+        active_adapter = self.adapter or resolve_coding_worker_adapter(
+            mode=self.worker_mode or str(sandbox_manager.config.get("coding_worker", "auto")),
+            driver=session.driver,
+            dry_run=sandbox_manager.dry_run,
+            custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
+        )
+
         extra_env: dict[str, str] = {}
         if proxy is not None:
             token = proxy.set_session_routing(
@@ -256,11 +297,19 @@ class HeadlessCodingHarness:
             container_url, host_url = parse_proxy_url(
                 socket_path=proxy.socket_path, tcp_port=proxy.bound_tcp_port
             )
-            use_host_url = (
-                session.driver == "arapuca_process"
-                or proxy.socket_path is None
-                or not proxy.socket_path.exists()
-            )
+            has_unix_socket = proxy.socket_path is not None and proxy.socket_path.exists()
+            if (
+                not sandbox_manager.dry_run
+                and session.driver == "docker"
+                and active_adapter.name != "native_patch"
+                and not has_unix_socket
+            ):
+                raise RuntimeError(
+                    "Docker sandbox runs with --network=none and requires the host Unix "
+                    "proxy socket (AF_UNIX), which is unavailable on this platform. "
+                    "Use coding_worker='native_patch', WSL2/Linux, or --driver arapuca_process."
+                )
+            use_host_url = session.driver == "arapuca_process" or not has_unix_socket
             proxy_url = host_url if use_host_url else container_url
             extra_env["OPENAI_API_BASE"] = proxy_url
             extra_env["OPENAI_API_KEY"] = token
@@ -273,13 +322,6 @@ class HeadlessCodingHarness:
             failure_diagnostics=failure_diagnostics,
             implementation_spec=implementation_spec,
             test_plan=test_plan,
-        )
-
-        active_adapter = self.adapter or resolve_coding_worker_adapter(
-            mode=self.worker_mode or str(sandbox_manager.config.get("coding_worker", "auto")),
-            driver=session.driver,
-            dry_run=sandbox_manager.dry_run,
-            custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
         )
         worker_ctx = WorkerExecutionContext(
             ticket_id=ticket_id,
@@ -308,6 +350,12 @@ class HeadlessCodingHarness:
         tracked_set = set(tracked)
         untracked_set = set(untracked)
         for bad_path in unauthorized:
+            subprocess.run(
+                safe_host_git_cmd(session.workspace_path, "reset", "HEAD", "--", bad_path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             if bad_path in tracked_set:
                 subprocess.run(
                     safe_host_git_cmd(session.workspace_path, "checkout", "--", bad_path),
@@ -315,7 +363,7 @@ class HeadlessCodingHarness:
                     text=True,
                     check=False,
                 )
-            elif bad_path in untracked_set:
+            if bad_path in untracked_set:
                 target = Path(session.workspace_path) / bad_path
                 if target.is_dir():
                     shutil.rmtree(target, ignore_errors=True)
@@ -324,7 +372,7 @@ class HeadlessCodingHarness:
             checklist.append(f"Reverted unauthorized edit outside target_files: {bad_path}")
 
         authorized_changes = [p for p in all_changed if p not in set(unauthorized)]
-        added_test_files = [p for p in authorized_changes if p.startswith("tests/") or "test_" in p]
+        added_test_files = [p for p in authorized_changes if self._is_test_path(p)]
         modified_files = [p for p in authorized_changes if p not in set(added_test_files)]
 
         routing = run_outcome.model_routing or (
