@@ -29,10 +29,12 @@ from batuta.cli_diagnostics import (
     format_status_text,
     run_doctor,
     run_init,
+    run_interactive_init,
     run_status,
 )
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
+from batuta.env_loader import load_dotenv_files
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
 from batuta.governance.auth import ReviewerTokenManager
@@ -738,7 +740,12 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    report = run_init(args.repo, force=args.force)
+    interactive = bool(getattr(args, "interactive", False))
+    report = (
+        run_interactive_init(args.repo, force=args.force)
+        if interactive
+        else run_init(args.repo, force=args.force)
+    )
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
@@ -747,10 +754,17 @@ def _cmd_init(args: argparse.Namespace) -> int:
             print(f"  Created: {', '.join(report['created'])}")
         if report["skipped"]:
             print(f"  Skipped (existing): {', '.join(report['skipped'])}")
+        if report.get("dotenv_path"):
+            print(f"  Secrets saved: {report['dotenv_path']}")
         print("Next steps:")
         for step in report["next_steps"]:
             print(f"  $ {step}")
     return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    args.interactive = True
+    return _cmd_init(args)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -1188,7 +1202,18 @@ def build_parser() -> argparse.ArgumentParser:
     init_p = _add_cmd("init", "Initialize .batuta/ config and knowledge store in a repo", _cmd_init)
     init_p.add_argument("--repo", default=".")
     init_p.add_argument("--force", action="store_true")
+    init_p.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Run guided interactive setup wizard for provider preset, sandbox profile, and .env",
+    )
     init_p.add_argument("--format", choices=["text", "json"], default="text")
+
+    setup_p = _add_cmd("setup", "Guided interactive setup wizard (alias for `init -i`)", _cmd_setup)
+    setup_p.add_argument("--repo", default=".")
+    setup_p.add_argument("--force", action="store_true")
+    setup_p.add_argument("--format", choices=["text", "json"], default="text")
 
     doc_p = _add_cmd("doctor", "Run pre-flight environment diagnostics", _cmd_doctor)
     doc_p.add_argument("--repo", default=".")
@@ -1262,6 +1287,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    load_dotenv_files(getattr(args, "repo", "."))
     configure_logging(
         verbose=bool(getattr(args, "verbose", False)),
         quiet=bool(getattr(args, "quiet", False)),

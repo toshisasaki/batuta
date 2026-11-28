@@ -1,9 +1,11 @@
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -12,16 +14,19 @@ from urllib.parse import urlparse
 import yaml
 
 from batuta.defaults import get_bundled_default_path, resolve_config_path
+from batuta.env_loader import write_dotenv_file
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
 from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
 from batuta.graph.workflow import create_checkpointer
+from batuta.sandbox.profiles import SandboxProfile, default_image_tag_for_profile
 from batuta.storage import (
     create_backlog_store,
     create_knowledge_store,
     create_telemetry_store,
 )
 from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.verification.project_detector import detect_project_toolchain
 
 
 def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
@@ -62,16 +67,14 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
             created.append(dest.relative_to(repo).as_posix())
 
     gitignore = repo / ".gitignore"
-    gitignore_entry = ".batuta/*.db*"
+    gitignore_entries = (".batuta/*.db*", ".batuta/.env")
     gitignore_updated = False
-    if gitignore.exists():
-        existing = gitignore.read_text(encoding="utf-8")
-        if gitignore_entry not in existing:
-            sep = "" if existing.endswith("\n") or not existing else "\n"
-            gitignore.write_text(f"{existing}{sep}{gitignore_entry}\n", encoding="utf-8")
-            gitignore_updated = True
-    else:
-        gitignore.write_text(f"{gitignore_entry}\n", encoding="utf-8")
+    existing_lines = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+    missing_entries = [entry for entry in gitignore_entries if entry not in existing_lines]
+    if missing_entries:
+        sep = "" if (not existing_lines or existing_lines.endswith("\n")) else "\n"
+        addition = "\n".join(missing_entries) + "\n"
+        gitignore.write_text(f"{existing_lines}{sep}{addition}", encoding="utf-8")
         gitignore_updated = True
 
     return {
@@ -83,9 +86,336 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
         "next_steps": [
             "batuta doctor",
             'batuta fix "Describe your task" --dry-run',
-            "batuta status",
+            "batuta serve --with-worker --open",
         ],
     }
+
+
+def _build_models_preset(preset: str) -> dict[str, Any]:
+    """Builds a valid models.yaml structure tailored to a single provider or hybrid preset."""
+    presets: dict[str, list[dict[str, Any]]] = {
+        "local-ollama": [
+            {
+                "rank": 1,
+                "primary": {
+                    "provider": "openai_compatible",
+                    "model": "qwen2.5-coder:7b",
+                    "base_url": "http://localhost:11434/v1",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 2,
+                "primary": {
+                    "provider": "openai_compatible",
+                    "model": "qwen2.5-coder:14b",
+                    "base_url": "http://localhost:11434/v1",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "openai_compatible",
+                        "model": "qwen2.5-coder:7b",
+                        "base_url": "http://localhost:11434/v1",
+                    }
+                ],
+            },
+            {
+                "rank": 3,
+                "primary": {
+                    "provider": "openai_compatible",
+                    "model": "qwen2.5-coder:32b",
+                    "base_url": "http://localhost:11434/v1",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "openai_compatible",
+                        "model": "qwen2.5-coder:14b",
+                        "base_url": "http://localhost:11434/v1",
+                    }
+                ],
+            },
+        ],
+        "gemini": [
+            {
+                "rank": 1,
+                "primary": {
+                    "provider": "google",
+                    "model": "gemini-2.5-flash-lite",
+                    "api_key_env": "GEMINI_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 2,
+                "primary": {
+                    "provider": "google",
+                    "model": "gemini-2.5-flash",
+                    "api_key_env": "GEMINI_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 3,
+                "primary": {
+                    "provider": "google",
+                    "model": "gemini-2.5-pro",
+                    "api_key_env": "GEMINI_API_KEY",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "google",
+                        "model": "gemini-2.5-flash",
+                        "api_key_env": "GEMINI_API_KEY",
+                    }
+                ],
+            },
+        ],
+        "openai": [
+            {
+                "rank": 1,
+                "primary": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "api_key_env": "OPENAI_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 2,
+                "primary": {
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "api_key_env": "OPENAI_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 3,
+                "primary": {
+                    "provider": "openai",
+                    "model": "o3-mini",
+                    "api_key_env": "OPENAI_API_KEY",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "api_key_env": "OPENAI_API_KEY",
+                    }
+                ],
+            },
+        ],
+        "anthropic": [
+            {
+                "rank": 1,
+                "primary": {
+                    "provider": "anthropic",
+                    "model": "claude-3-5-haiku-20241022",
+                    "api_key_env": "ANTHROPIC_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 2,
+                "primary": {
+                    "provider": "anthropic",
+                    "model": "claude-3-5-sonnet-20241022",
+                    "api_key_env": "ANTHROPIC_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 3,
+                "primary": {
+                    "provider": "anthropic",
+                    "model": "claude-3-7-sonnet-20250219",
+                    "api_key_env": "ANTHROPIC_API_KEY",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "anthropic",
+                        "model": "claude-3-5-sonnet-20241022",
+                        "api_key_env": "ANTHROPIC_API_KEY",
+                    }
+                ],
+            },
+        ],
+    }
+    tiers = presets[preset]
+    max_rank = len(tiers)
+    return {
+        "escalation_policy": {
+            "max_rank": max_rank,
+            "step_up_on_failure": True,
+            "request_timeout_seconds": 90,
+        },
+        "tiers": tiers,
+        "agent_overrides": {
+            "security_auditor": {"min_rank": max_rank, "max_rank": max_rank},
+            "implementer_coder": {"min_rank": min(2, max_rank), "max_rank": max_rank},
+            "lead_architect": {"min_rank": max_rank, "max_rank": max_rank},
+            "qa_strategist": {"min_rank": max_rank, "max_rank": max_rank},
+            "triage_router": {"min_rank": 1, "max_rank": max_rank},
+            "scanner_analyzer": {"min_rank": 1, "max_rank": max_rank},
+            "knowledge_curator": {"min_rank": 1, "max_rank": max_rank},
+        },
+        "embeddings": {
+            "provider": "hash",
+            "model": "text-embedding-3-small",
+            "dimensions": 256,
+        },
+    }
+
+
+def _detect_default_profile(repo: Path) -> SandboxProfile:
+    detected = detect_project_toolchain(repo)
+    lang = str(detected.get("language") or "python").lower()
+    mapping: dict[str, SandboxProfile] = {
+        "python": "python",
+        "node": "node",
+        "typescript": "node",
+        "javascript": "node",
+        "rust": "rust",
+        "go": "go",
+    }
+    return mapping.get(lang, "python")
+
+
+def _detect_recommended_preset() -> str:
+    if os.environ.get("GEMINI_API_KEY") and not (
+        os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    ):
+        return "gemini"
+    if os.environ.get("OPENAI_API_KEY") and not (
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    ):
+        return "openai"
+    if os.environ.get("ANTHROPIC_API_KEY") and not (
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    ):
+        return "anthropic"
+    if _tcp_probe("127.0.0.1", 11434, timeout=0.25) and not (
+        os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+    ):
+        return "local-ollama"
+    return "hybrid"
+
+
+def run_interactive_init(
+    repo_path: str | Path = ".",
+    *,
+    force: bool = False,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Guided interactive setup wizard tailoring .batuta/config/ and .batuta/.env."""
+    repo = Path(repo_path).resolve()
+    base = run_init(repo, force=force)
+    config_dir = repo / ".batuta" / "config"
+
+    recommended_preset = _detect_recommended_preset()
+    recommended_profile = _detect_default_profile(repo)
+    container_engine = (
+        "docker"
+        if shutil.which("docker")
+        else ("podman" if shutil.which("podman") else "none (native_patch fallback)")
+    )
+
+    output_fn(f"\nBatuta Interactive Setup ({repo})")
+    output_fn(f"  Detected container runtime : {container_engine}")
+    output_fn(f"  Detected project profile   : {recommended_profile}")
+    output_fn(f"  Recommended model preset   : {recommended_preset}\n")
+
+    preset_choices = ("hybrid", "gemini", "openai", "anthropic", "local-ollama")
+    raw_preset = (
+        input_fn(
+            f"1) Model provider preset [{'/'.join(preset_choices)}] (default: {recommended_preset}): "
+        )
+        .strip()
+        .lower()
+    )
+    preset = raw_preset if raw_preset in preset_choices else recommended_preset
+    if preset != "hybrid":
+        models_dest = config_dir / "models.yaml"
+        models_dest.write_text(
+            yaml.safe_dump(_build_models_preset(preset), sort_keys=False),
+            encoding="utf-8",
+        )
+
+    profile_choices: tuple[SandboxProfile, ...] = ("python", "node", "rust", "go", "polyglot")
+    raw_profile = (
+        input_fn(
+            f"2) Sandbox toolchain profile [{'/'.join(profile_choices)}] (default: {recommended_profile}): "
+        )
+        .strip()
+        .lower()
+    )
+    selected_profile: SandboxProfile = (
+        raw_profile  # type: ignore[assignment]
+        if raw_profile in profile_choices
+        else recommended_profile
+    )
+    sb_dest = config_dir / "sandbox.yaml"
+    if sb_dest.is_file():
+        sb_cfg = yaml.safe_load(sb_dest.read_text(encoding="utf-8")) or {}
+        drivers = sb_cfg.setdefault("drivers", {})
+        docker_cfg = drivers.setdefault("docker", {})
+        docker_cfg["profile"] = selected_profile
+        docker_cfg["image"] = default_image_tag_for_profile(selected_profile)
+        sb_dest.write_text(yaml.safe_dump(sb_cfg, sort_keys=False), encoding="utf-8")
+
+    env_updates: dict[str, str] = {}
+    key_env_by_preset = {
+        "gemini": "GEMINI_API_KEY",
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+    }
+    needed_key = key_env_by_preset.get(preset)
+    if needed_key and not os.environ.get(needed_key):
+        supplied_key = input_fn(
+            f"3) Paste {needed_key} to save in .batuta/.env (leave blank to skip): "
+        ).strip()
+        if supplied_key:
+            env_updates[needed_key] = supplied_key
+            os.environ[needed_key] = supplied_key
+
+    raw_gen_tok = (
+        input_fn("4) Generate a local BATUTA_CONTROL_TOKEN in .batuta/.env? [Y/n]: ")
+        .strip()
+        .lower()
+    )
+    if raw_gen_tok not in ("n", "no") and not os.environ.get("BATUTA_CONTROL_TOKEN"):
+        gen_tok = secrets.token_urlsafe(24)
+        env_updates["BATUTA_CONTROL_TOKEN"] = gen_tok
+        os.environ["BATUTA_CONTROL_TOKEN"] = gen_tok
+
+    dotenv_path: str | None = None
+    if env_updates:
+        written = write_dotenv_file(repo / ".batuta" / ".env", env_updates)
+        dotenv_path = str(written)
+
+    raw_doc = input_fn("5) Run `batuta doctor` pre-flight check now? [Y/n]: ").strip().lower()
+    doctor_report: dict[str, Any] | None = None
+    if raw_doc not in ("n", "no"):
+        doctor_report = run_doctor(
+            repo,
+            models_config=str(config_dir / "models.yaml"),
+            sandbox_config=str(config_dir / "sandbox.yaml"),
+        )
+        output_fn("\n" + format_doctor_text(doctor_report))
+
+    base.update(
+        {
+            "interactive": True,
+            "preset": preset,
+            "sandbox_profile": selected_profile,
+            "dotenv_path": dotenv_path,
+            "doctor_overall_status": doctor_report["overall_status"] if doctor_report else None,
+        }
+    )
+    return base
 
 
 def _tcp_probe(host: str, port: int, timeout: float = 0.5) -> bool:
