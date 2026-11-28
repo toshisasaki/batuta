@@ -858,10 +858,15 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
     ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
     title = (args.title or prompt_text[:72]).strip()
     repo_path = str(Path(args.repo).resolve())
+    registry = ModelRegistry(args.models_config)
     target_files = (
         list(args.files)
         if args.files
-        else discover_relevant_files(repo_path, f"{title}\n{prompt_text}")
+        else discover_relevant_files(
+            repo_path,
+            f"{title}\n{prompt_text}",
+            embedder=registry.build_embedder(),
+        )
     )
     task = TaskInput(
         ticket_id=ticket_id,
@@ -878,7 +883,6 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
         Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
     )
     socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-    registry = ModelRegistry(args.models_config)
 
     try:
         async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:

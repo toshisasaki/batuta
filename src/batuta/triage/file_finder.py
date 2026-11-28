@@ -2,6 +2,7 @@ import ast
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
 from batuta.vcs.git_safe import safe_host_git_cmd
@@ -80,12 +81,38 @@ def _extract_symbol_summary(file_path: Path) -> str:
     return " ".join(matches[:40])
 
 
+def _prerank_candidates_by_path(
+    source_files: list[str],
+    prompt_text: str,
+    max_candidates: int,
+) -> list[str]:
+    """Pre-ranks candidate paths without opening files so large repos stay O(max_candidates) I/O."""
+    if len(source_files) <= max_candidates:
+        return source_files
+    query_tokens = set(re.findall(r"[a-z0-9]{2,}", prompt_text.lower()))
+    fast_embedder = DeterministicHashEmbedder()
+    q_vec = fast_embedder.embed(prompt_text)
+
+    ranked: list[tuple[int, float, str]] = []
+    for rel in source_files:
+        path_tokens = set(re.findall(r"[a-z0-9]{2,}", rel.lower()))
+        overlap = len(query_tokens & path_tokens)
+        p_vec = fast_embedder.embed(rel, file_paths=[rel])
+        sim = cosine_similarity(q_vec, p_vec)
+        ranked.append((overlap, sim, rel))
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [rel for _, _, rel in ranked[:max_candidates]]
+
+
 def discover_relevant_files(
     repo_path: str | Path,
     prompt_text: str,
     max_files: int = 5,
+    *,
+    embedder: Any | None = None,
+    max_symbol_reads: int = 120,
 ) -> list[str]:
-    """Discovers candidate target files from explicit mentions or deterministic semantic similarity."""
+    """Discovers candidate target files from explicit mentions or bounded semantic similarity."""
     repo = Path(repo_path)
     if not repo.exists():
         return []
@@ -109,14 +136,19 @@ def discover_relevant_files(
     if explicit_hits:
         return explicit_hits[:max_files]
 
-    # 2. Semantic scoring using DeterministicHashEmbedder over (rel_path + symbols)
-    embedder = DeterministicHashEmbedder()
-    query_vec = embedder.embed(prompt_text)
+    # 2. Pre-filter large repos by path tokens before reading symbol summaries from disk
+    candidates = _prerank_candidates_by_path(
+        source_files, prompt_text, max_candidates=max(1, int(max_symbol_reads))
+    )
+
+    # 3. Semantic scoring using configured embedder (or DeterministicHashEmbedder fallback)
+    active_embedder = embedder or DeterministicHashEmbedder()
+    query_vec = active_embedder.embed(prompt_text)
 
     scored: list[tuple[float, str]] = []
-    for rel in source_files:
+    for rel in candidates:
         symbols = _extract_symbol_summary(repo / rel)
-        doc_vec = embedder.embed(f"{rel} {symbols}", file_paths=[rel])
+        doc_vec = active_embedder.embed(f"{rel} {symbols}", file_paths=[rel])
         sim = cosine_similarity(query_vec, doc_vec)
         scored.append((sim, rel))
 
@@ -125,5 +157,5 @@ def discover_relevant_files(
     if top:
         return top
 
-    # 3. Fallback to top-level source entrypoints
-    return source_files[:max_files]
+    # 4. Fallback to top-level source entrypoints
+    return candidates[:max_files]

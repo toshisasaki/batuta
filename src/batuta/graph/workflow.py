@@ -340,7 +340,9 @@ def build_workflow_graph(
         task_obj = TaskInput(**state["task"])
         if not task_obj.target_files and Path(task_obj.repo_url).exists():
             task_obj.target_files = discover_relevant_files(
-                task_obj.repo_url, f"{task_obj.title}\n{task_obj.description}"
+                task_obj.repo_url,
+                f"{task_obj.title}\n{task_obj.description}",
+                embedder=deps.model_registry.build_embedder(),
             )
         if circuit_breaker is not None:
             circuit_breaker.start_ticket_timer(task_obj.ticket_id)

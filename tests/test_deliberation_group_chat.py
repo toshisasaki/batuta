@@ -312,3 +312,64 @@ def test_repo_context_ast_compression_and_suspect_hydration(tmp_path):
     assert "[SUSPECT - RE-VERIFY AGAINST CODE] [OLD-2]" in ctx
     assert "[ACTIVE] [INV-1]" in ctx
     assert len(ctx) <= 4000
+
+
+def test_prioritized_context_budgeting_protects_target_slices_and_fast_file_finder(
+    tmp_path, monkeypatch
+):
+    from batuta.triage import file_finder
+
+    repo = tmp_path / "big_repo"
+    (repo / "aaa").mkdir(parents=True)
+    for idx in range(95):
+        (repo / "aaa" / f"filler_{idx:03d}.py").write_text(
+            f"def filler_{idx}():\n    return {idx}\n", encoding="utf-8"
+        )
+    (repo / "zzz").mkdir(parents=True)
+    target = repo / "zzz" / "billing_retry.py"
+    target.write_text(
+        "def retry_charge(order_id: str) -> bool:\n    return bool(order_id)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Under a tight total budget, Target File Slices & Memory survive while file map trims first
+    extractor = RepoContextExtractor(max_file_chars=2000, max_total_chars=1200)
+    ctx = extractor.build_deliberation_context(
+        repo_path=repo,
+        target_files=["zzz/billing_retry.py"],
+        hydrated_context={
+            "active": [
+                {
+                    "entry_id": "INV-PAY",
+                    "category": "INVARIANT",
+                    "content": "Idempotency key is mandatory on retry_charge",
+                }
+            ],
+            "suspect": [],
+            "quirks_markdown": "",
+        },
+    )
+    assert len(ctx) <= 1200
+    assert "## Target File Slices" in ctx
+    assert "def retry_charge(order_id: str) -> bool:" in ctx
+    assert "Idempotency key is mandatory on retry_charge" in ctx
+    assert "## Codebase Symbol Summaries" in ctx
+
+    # 2. Large-repo file_finder bounds disk symbol reads to max_symbol_reads
+    reads = 0
+    orig_extract = file_finder._extract_symbol_summary
+
+    def spy_extract(p):
+        nonlocal reads
+        reads += 1
+        return orig_extract(p)
+
+    monkeypatch.setattr(file_finder, "_extract_symbol_summary", spy_extract)
+    found = file_finder.discover_relevant_files(
+        repo,
+        "Fix billing retry charge idempotency",
+        max_files=3,
+        max_symbol_reads=10,
+    )
+    assert reads <= 10
+    assert "zzz/billing_retry.py" in found

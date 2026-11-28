@@ -1,6 +1,7 @@
 import ast
 import re
 import subprocess
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,59 @@ class RepoContextExtractor:
         return "\n".join(lines[:35])
 
     @staticmethod
-    def _list_repo_files(root: Path, limit: int = 80) -> list[str]:
+    def _stratified_sample_files(
+        files: list[str],
+        limit: int,
+        target_files: list[str] | None = None,
+    ) -> list[str]:
+        if len(files) <= limit:
+            return files
+
+        target_set = {tf.replace("\\", "/") for tf in (target_files or [])}
+        sibling_dirs = {Path(tf).parent for tf in target_set}
+
+        prioritized: list[str] = []
+        seen: set[str] = set()
+        for rel in files:
+            norm = rel.replace("\\", "/")
+            if norm in target_set or Path(norm).parent in sibling_dirs:
+                prioritized.append(norm)
+                seen.add(norm)
+                if len(prioritized) >= limit:
+                    return prioritized
+
+        # Round-robin across parent directories so late alphabetical dirs are never starved
+        by_dir: dict[str, list[str]] = defaultdict(list)
+        for rel in files:
+            norm = rel.replace("\\", "/")
+            if norm in seen:
+                continue
+            by_dir[Path(norm).parent.as_posix()].append(norm)
+
+        dir_keys = sorted(by_dir.keys())
+        idx = 0
+        while len(prioritized) < limit and dir_keys:
+            next_keys: list[str] = []
+            for d in dir_keys:
+                bucket = by_dir[d]
+                if idx < len(bucket):
+                    prioritized.append(bucket[idx])
+                    if len(prioritized) >= limit:
+                        break
+                if idx + 1 < len(bucket):
+                    next_keys.append(d)
+            dir_keys = next_keys
+            idx += 1
+        return prioritized
+
+    @classmethod
+    def _list_repo_files(
+        cls,
+        root: Path,
+        limit: int = 80,
+        target_files: list[str] | None = None,
+    ) -> list[str]:
+        all_files: list[str] = []
         if (root / ".git").exists():
             proc = subprocess.run(
                 safe_host_git_cmd(root, "ls-files"),
@@ -78,24 +131,33 @@ class RepoContextExtractor:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                files = [
-                    line.strip()
+                all_files = [
+                    line.strip().replace("\\", "/")
                     for line in proc.stdout.splitlines()
                     if line.strip() and not _IGNORED_PARTS.intersection(Path(line.strip()).parts)
                 ]
-                return files[:limit]
 
-        collected: list[str] = []
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root)
-            if _IGNORED_PARTS.intersection(rel.parts):
-                continue
-            collected.append(rel.as_posix())
-            if len(collected) >= limit:
-                break
-        return collected
+        if not all_files:
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if _IGNORED_PARTS.intersection(rel.parts):
+                    continue
+                all_files.append(rel.as_posix())
+
+        return cls._stratified_sample_files(all_files, limit=limit, target_files=target_files)
+
+    @staticmethod
+    def _truncate_section(text: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        if len(text) <= budget:
+            return text
+        marker = "\n... [SECTION TRUNCATED]"
+        if budget <= len(marker) + 16:
+            return ""
+        return text[: budget - len(marker)] + marker
 
     def build_deliberation_context(
         self,
@@ -103,7 +165,10 @@ class RepoContextExtractor:
         target_files: list[str],
         hydrated_context: dict[str, Any] | None = None,
     ) -> str:
-        sections: list[str] = []
+        memory_section = ""
+        file_map_section = ""
+        symbol_section = ""
+        slices_section = ""
 
         if hydrated_context:
             mem_lines: list[str] = ["## Pre-Hydrated Codebase Memory"]
@@ -135,20 +200,20 @@ class RepoContextExtractor:
                     )
             if quirks:
                 mem_lines.append(f"### Repository Quirks & Gotchas\n{quirks}")
-            sections.append("\n".join(mem_lines))
+            memory_section = "\n".join(mem_lines)
 
         if repo_path is not None:
             root = Path(repo_path)
             if root.exists() and root.is_dir():
-                tracked = self._list_repo_files(root)
+                tracked = self._list_repo_files(root, target_files=target_files)
                 if tracked:
-                    sections.append(
-                        "## Repository File Map\n" + "\n".join(f"- {f}" for f in tracked)
+                    file_map_section = "## Repository File Map\n" + "\n".join(
+                        f"- {f}" for f in tracked
                     )
 
-                target_set = set(target_files)
-                sibling_dirs = {Path(tf).parent for tf in target_files}
-                ast_summaries: list[str] = []
+                target_set = {tf.replace("\\", "/") for tf in target_files}
+                sibling_dirs = {Path(tf).parent for tf in target_set}
+                symbol_summaries: list[str] = []
                 for rel_str in tracked:
                     rel_p = Path(rel_str)
                     ext = rel_p.suffix.lower()
@@ -159,13 +224,17 @@ class RepoContextExtractor:
                         if full.is_file():
                             src = full.read_text(encoding="utf-8", errors="replace")
                             if ext == ".py":
-                                ast_summaries.append(self.summarize_python_ast(src, rel_str))
+                                symbol_summaries.append(self.summarize_python_ast(src, rel_str))
                             else:
-                                ast_summaries.append(self.summarize_polyglot_symbols(src, rel_str))
-                    if len(ast_summaries) >= 12:
+                                symbol_summaries.append(
+                                    self.summarize_polyglot_symbols(src, rel_str)
+                                )
+                    if len(symbol_summaries) >= 12:
                         break
-                if ast_summaries:
-                    sections.append("## Python AST Symbol Summaries\n" + "\n\n".join(ast_summaries))
+                if symbol_summaries:
+                    symbol_section = "## Codebase Symbol Summaries\n" + "\n\n".join(
+                        symbol_summaries
+                    )
 
                 slices: list[str] = []
                 for tf in target_files:
@@ -176,9 +245,58 @@ class RepoContextExtractor:
                             content = content[: self.max_file_chars] + "\n... [FILE TRUNCATED]"
                         slices.append(f"### {tf}\n```\n{content}\n```")
                 if slices:
-                    sections.append("## Target File Slices\n" + "\n\n".join(slices))
+                    slices_section = "## Target File Slices\n" + "\n\n".join(slices)
 
-        combined = "\n\n".join(sections) if sections else "(no local repository context available)"
+        named_sections = {
+            "memory": memory_section,
+            "slices": slices_section,
+            "symbols": symbol_section,
+            "file_map": file_map_section,
+        }
+        present = [k for k, v in named_sections.items() if v]
+        if not present:
+            return "(no local repository context available)"
+
+        # Priority-based budgeting: Target File Slices and Memory are protected first;
+        # Repository File Map is truncated/trimmed before higher-value code sections.
+        separator_overhead = max(0, (len(present) - 1) * 2)
+        remaining = max(0, self.max_total_chars - separator_overhead)
+
+        allocated: dict[str, str] = {}
+        priority_caps: list[tuple[str, float]] = [
+            ("slices", 0.50),
+            ("memory", 0.35),
+            ("symbols", 1.0),
+            ("file_map", 1.0),
+        ]
+        # Pass 1: reserve priority sections up to their cap (or full length if smaller)
+        for key, frac in priority_caps:
+            text = named_sections[key]
+            if not text or remaining <= 0:
+                continue
+            cap = min(remaining, int(self.max_total_chars * frac)) if frac < 1.0 else remaining
+            if len(text) <= cap:
+                allocated[key] = text
+                remaining -= len(text)
+            else:
+                allocated[key] = self._truncate_section(text, cap)
+                remaining -= len(allocated[key])
+
+        # Pass 2: if budget remains and slices/memory were capped, expand them with leftover budget
+        for key in ("slices", "memory"):
+            text = named_sections[key]
+            if key in allocated and len(allocated[key]) < len(text) and remaining > 0:
+                new_cap = len(allocated[key]) + remaining
+                expanded = self._truncate_section(text, new_cap)
+                delta = len(expanded) - len(allocated[key])
+                if delta > 0:
+                    allocated[key] = expanded
+                    remaining -= delta
+
+        ordered_out = [
+            allocated[k] for k in ("memory", "slices", "symbols", "file_map") if allocated.get(k)
+        ]
+        combined = "\n\n".join(ordered_out)
         if len(combined) > self.max_total_chars:
             marker = "\n... [CONTEXT TRUNCATED]"
             combined = combined[: self.max_total_chars - len(marker)] + marker
