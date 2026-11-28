@@ -84,3 +84,60 @@ def test_auto_detect_rust_go_and_typescript_toolchains(tmp_path: Path) -> None:
     # RepoContextExtractor summarizes polyglot symbols cleanly
     summary = RepoContextExtractor.summarize_polyglot_symbols(ts_file.read_text(), "api.ts")
     assert "export function greet" in summary
+
+
+def test_monorepo_target_aware_detection_and_pnpm_yarn_bun_package_managers(
+    tmp_path: Path,
+) -> None:
+    from batuta.verification.gate_runner import VerificationGateRunner
+
+    mono = tmp_path / "monorepo"
+    mono.mkdir()
+    (mono / "pyproject.toml").write_text('[project]\nname = "root"\n', encoding="utf-8")
+
+    # Nested pnpm TypeScript web package
+    web = mono / "services" / "web"
+    (web / "src").mkdir(parents=True)
+    (web / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (web / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    (web / "pnpm-lock.yaml").write_text("lockfileVersion: 9.0\n", encoding="utf-8")
+    (web / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+
+    # Nested Rust crate
+    crate = mono / "crates" / "core"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "core"\n', encoding="utf-8")
+    (crate / "src" / "lib.rs").write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
+
+    # Targeting services/web selects pnpm sub-package commands (not root Python)
+    web_tc = detect_project_toolchain(mono, target_files=["services/web/src/app.ts"])
+    assert web_tc["build_commands"] == ["pnpm --dir services/web exec tsc --noEmit"]
+    assert web_tc["lint_commands"] == ["pnpm --dir services/web run --if-present lint"]
+    assert web_tc["test_commands"] == ["pnpm --dir services/web run --if-present test"]
+
+    # Targeting both web + rust crate merges both sub-packages cleanly
+    multi_tc = detect_project_toolchain(
+        mono, target_files=["services/web/src/app.ts", "crates/core/src/lib.rs"]
+    )
+    assert "pnpm --dir services/web run --if-present test" in multi_tc["test_commands"]
+    assert "cargo test --quiet --manifest-path crates/core/Cargo.toml" in multi_tc["test_commands"]
+
+    # VerificationGateRunner forwards task target_files to detect_project_toolchain
+    unit_cmds = VerificationGateRunner.resolve_gate_commands(
+        "UNIT_TESTS",
+        {"repo_url": str(mono), "target_files": ["services/web/src/app.ts"]},
+    )
+    assert unit_cmds == [["pnpm", "--dir", "services/web", "run", "--if-present", "test"]]
+
+    # Yarn and Bun root detection
+    yarn_dir = tmp_path / "yarn_repo"
+    yarn_dir.mkdir()
+    (yarn_dir / "package.json").write_text('{"name":"y"}\n', encoding="utf-8")
+    (yarn_dir / "yarn.lock").write_text("# yarn lockfile\n", encoding="utf-8")
+    assert detect_project_toolchain(yarn_dir)["test_commands"] == ["yarn test"]
+
+    bun_dir = tmp_path / "bun_repo"
+    bun_dir.mkdir()
+    (bun_dir / "package.json").write_text('{"name":"b"}\n', encoding="utf-8")
+    (bun_dir / "bun.lock").write_text("{}\n", encoding="utf-8")
+    assert detect_project_toolchain(bun_dir)["test_commands"] == ["bun test"]

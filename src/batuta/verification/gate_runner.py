@@ -126,7 +126,11 @@ class VerificationGateRunner:
             detect_root = workspace_path
         elif isinstance(task.get("repo_url"), str) and Path(task["repo_url"]).is_dir():
             detect_root = task["repo_url"]
-        detected = detect_project_toolchain(detect_root) if detect_root is not None else None
+        detected = (
+            detect_project_toolchain(detect_root, target_files=task.get("target_files"))
+            if detect_root is not None
+            else None
+        )
 
         if gate == "BUILD":
             build_cmds = task.get("build_commands") or []
