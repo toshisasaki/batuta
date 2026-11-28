@@ -14,7 +14,7 @@
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
     header { padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
-    header h1 { margin: 0; font-size: 1.1rem; }
+    header h1 { margin: 0; font-size: 1.1rem; display: flex; align-items: center; gap: 8px; }
     .auth-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     input, textarea, select { background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
     button { border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
@@ -30,6 +30,9 @@
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
     .card-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+    .sse-connected { background: var(--ok); color: #052e16; }
+    .sse-reconnecting { background: var(--warn); color: #451a03; }
+    .sse-disconnected { background: #475569; color: #f8fafc; }
     .risk-CRITICAL { background: var(--danger); color: #fff; }
     .risk-HIGH { background: var(--warn); color: #451a03; }
     .risk-MEDIUM { background: var(--accent); color: #082f49; }
@@ -49,15 +52,23 @@
     .diff-del { color: #f87171; display: block; }
     .diff-hunk { color: #38bdf8; display: block; }
     .diff-ctx { color: #cbd5e1; display: block; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.86rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Batuta HITL Control</h1>
+    <h1>
+      Batuta HITL Control
+      <span id="sseStatus" class="badge sse-disconnected">Disconnected</span>
+    </h1>
     <div class="auth-bar">
-      <input id="tokenInput" type="password" placeholder="Control Bearer Token" />
+      <input id="tokenInput" type="password" placeholder="Control Bearer Token" autocomplete="off" />
       <input id="reviewerInput" type="text" placeholder="Reviewer ID (e.g. dev@org)" />
       <button class="btn-primary" onclick="saveSession()">Connect</button>
+      <button class="btn-secondary" onclick="logoutSession()">Disconnect</button>
+      <span id="authStatus" class="muted"></span>
     </div>
   </header>
 
@@ -95,8 +106,23 @@
     }
     const tokenEl = document.getElementById("tokenInput");
     const reviewerEl = document.getElementById("reviewerInput");
-    tokenEl.value = sessionStorage.getItem("batuta_token") || "";
+    const authStatusEl = document.getElementById("authStatus");
+    const sseStatusEl = document.getElementById("sseStatus");
     reviewerEl.value = sessionStorage.getItem("batuta_reviewer") || "";
+
+    let sessionConnected = false;
+    let sseController = null;
+    let sseRetryDelayMs = 2000;
+    let sseRetryTimer = null;
+    let activeTab = "approvals";
+
+    function setSseBadge(state) {
+      if (!sseStatusEl) return;
+      sseStatusEl.className = `badge sse-${state}`;
+      if (state === "connected") sseStatusEl.textContent = "Connected";
+      else if (state === "reconnecting") sseStatusEl.textContent = "Reconnecting";
+      else sseStatusEl.textContent = "Disconnected";
+    }
 
     function esc(v) {
       const d = document.createElement("div");
@@ -118,20 +144,67 @@
       return `<pre class="diff-pre">${lines}</pre>`;
     }
 
-    function saveSession() {
-      sessionStorage.setItem("batuta_token", tokenEl.value.trim());
-      sessionStorage.setItem("batuta_reviewer", reviewerEl.value.trim());
-      refreshAll();
-      connectLiveSse();
+    async function saveSession() {
+      const tok = tokenEl.value.trim();
+      const reviewer = reviewerEl.value.trim();
+      sessionStorage.setItem("batuta_reviewer", reviewer);
+      if (!tok) {
+        authStatusEl.textContent = "Enter a control token to connect.";
+        return;
+      }
+      try {
+        const res = await fetch("/api/v1/auth/session", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: tok })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        tokenEl.value = "";
+        sessionConnected = true;
+        authStatusEl.textContent = `Signed in (${data.role || "admin"})`;
+        refreshAll();
+        connectLiveSse();
+      } catch (err) {
+        sessionConnected = false;
+        setSseBadge("disconnected");
+        authStatusEl.textContent = `Auth failed: ${err.message}`;
+      }
+    }
+
+    async function logoutSession() {
+      sessionConnected = false;
+      if (sseRetryTimer) {
+        clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
+      }
+      if (sseController) {
+        try { sseController.abort(); } catch (_) {}
+        sseController = null;
+      }
+      try {
+        await fetch("/api/v1/auth/logout", {
+          method: "POST",
+          credentials: "same-origin"
+        });
+      } catch (_) {}
+      tokenEl.value = "";
+      setSseBadge("disconnected");
+      authStatusEl.textContent = "Disconnected";
+      document.getElementById("panel-approvals").innerHTML =
+        '<div class="card muted">Signed out. Enter a token and click Connect.</div>';
     }
 
     async function api(path, opts = {}) {
-      const tok = sessionStorage.getItem("batuta_token") || "";
       const headers = Object.assign(
-        { "Authorization": `Bearer ${tok}`, "Content-Type": "application/json" },
+        { "Content-Type": "application/json" },
         opts.headers || {}
       );
-      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const res = await fetch(
+        path,
+        Object.assign({ credentials: "same-origin" }, opts, { headers })
+      );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
@@ -294,13 +367,38 @@
       const el = document.getElementById("panel-telemetry");
       try {
         const m = await api("/api/v1/telemetry/summary");
+        const byRole = m.by_agent_role || {};
+        const roleKeys = Object.keys(byRole).sort();
+        const roleTable = roleKeys.length ? `
+          <div class="card" style="margin-top:14px;">
+            <strong>Per-Agent Role Breakdown</strong>
+            <table>
+              <thead>
+                <tr><th>Agent Role</th><th>Spans</th><th>Tokens</th><th>Cost (USD)</th><th>OK</th><th>Errors</th></tr>
+              </thead>
+              <tbody>
+                ${roleKeys.map(role => {
+                  const r = byRole[role] || {};
+                  return `<tr>
+                    <td><code>${esc(role)}</code></td>
+                    <td>${esc(r.spans ?? 0)}</td>
+                    <td>${esc(r.tokens ?? 0)}</td>
+                    <td>$${esc(Number(r.cost_usd ?? 0).toFixed(4))}</td>
+                    <td>${esc(r.ok_count ?? 0)}</td>
+                    <td>${esc(r.err_count ?? 0)}</td>
+                  </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : "";
         el.innerHTML = `<div class="grid">
           <div class="metric"><div class="label">Total Tokens</div><div class="val">${esc(m.total_tokens)}</div></div>
           <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${esc(Number(m.daily_cost_usd).toFixed(4))}</div></div>
           <div class="metric"><div class="label">Tokens Saved (Hydration)</div><div class="val">${esc(m.estimated_tokens_saved_by_hydration)}</div></div>
           <div class="metric"><div class="label">Verification Pass Rate</div><div class="val">${esc((m.verification_pass_rate * 100).toFixed(1))}%</div></div>
           <div class="metric"><div class="label">Avg Debate Turns</div><div class="val">${esc(m.debate_average_turns)}</div></div>
-        </div>`;
+        </div>${roleTable}`;
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
       }
@@ -357,22 +455,31 @@
       document.getElementById("featOut").textContent = JSON.stringify(out, null, 2);
     }
 
-    let sseController = null;
-    let activeTab = "approvals";
-
     async function connectLiveSse() {
-      const tok = sessionStorage.getItem("batuta_token") || "";
-      if (!tok) return;
+      if (!sessionConnected) return;
+      if (sseRetryTimer) {
+        clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
+      }
       if (sseController) {
         try { sseController.abort(); } catch (_) {}
       }
       sseController = new AbortController();
       try {
         const res = await fetch("/sse", {
-          headers: { "Authorization": `Bearer ${tok}` },
+          credentials: "same-origin",
           signal: sseController.signal
         });
-        if (!res.ok || !res.body) return;
+        if (res.status === 401) {
+          sessionConnected = false;
+          setSseBadge("disconnected");
+          return;
+        }
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        sseRetryDelayMs = 2000;
+        setSseBadge("connected");
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
@@ -387,7 +494,8 @@
               frame.includes("event: hitl_interrupt") ||
               frame.includes("event: decision_submitted") ||
               frame.includes("event: feature_injected") ||
-              frame.includes("event: worker_preempted")
+              frame.includes("event: worker_preempted") ||
+              frame.includes("event: worker_cycle_complete")
             ) {
               if (activeTab === "approvals") loadApprovals();
               else if (activeTab === "backlog") loadBacklog();
@@ -398,17 +506,33 @@
       } catch (err) {
         if (err && err.name === "AbortError") return;
       }
-      setTimeout(() => {
-        if (sessionStorage.getItem("batuta_token")) connectLiveSse();
-      }, 4000);
+      if (sessionConnected) {
+        setSseBadge("reconnecting");
+        const delay = sseRetryDelayMs;
+        sseRetryDelayMs = Math.min(30000, sseRetryDelayMs * 2);
+        sseRetryTimer = setTimeout(() => {
+          if (sessionConnected) connectLiveSse();
+        }, delay);
+      } else {
+        setSseBadge("disconnected");
+      }
     }
 
     function refreshAll() { loadApprovals(); }
 
-    if (sessionStorage.getItem("batuta_token")) {
-      loadApprovals();
-      connectLiveSse();
-    }
+    // Resume an active HttpOnly cookie session transparently on reload
+    (async function bootstrapSession() {
+      try {
+        await api("/api/v1/approvals");
+        sessionConnected = true;
+        authStatusEl.textContent = "Session active";
+        loadApprovals();
+        connectLiveSse();
+      } catch (_) {
+        sessionConnected = false;
+        setSseBadge("disconnected");
+      }
+    })();
   </script>
 </body>
 </html>

@@ -144,3 +144,77 @@ async def test_pwa_html_escapes_untrusted_fields_and_exposes_audit_diff_bundle(
                 assert evt["data"]["ticket"]["title"] == "SSE live feature"
     finally:
         svc.unsubscribe_events(sub_q)
+
+
+@pytest.mark.asyncio
+async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_table(
+    tmp_path: Path,
+) -> None:
+    html_bytes, _ = load_static_asset("index.html")
+    html_text = html_bytes.decode("utf-8")
+    assert "/api/v1/auth/session" in html_text
+    assert "/api/v1/auth/logout" in html_text
+    assert 'credentials: "same-origin"' in html_text
+    assert "event: worker_cycle_complete" in html_text
+    assert "by_agent_role" in html_text
+    assert "sseStatus" in html_text
+    assert "batuta_token" not in html_text
+
+    sw_bytes, _ = load_static_asset("sw.js")
+    sw_text = sw_bytes.decode("utf-8")
+    assert "batuta-pwa-v2" in sw_text
+    assert '"/sse"' in sw_text
+    assert '"/mcp"' in sw_text
+    assert '"/webhooks/"' in sw_text
+    assert "caches.delete" in sw_text
+
+    registry = ModelRegistry("config/models.yaml")
+    backlog = BacklogStore(tmp_path / "b.db")
+    tel = TelemetryStore(tmp_path / "t.db")
+    audit = GovernanceAuditLog(tmp_path / "a.db")
+    kstore = KnowledgeStore(tmp_path / "k")
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=kstore,
+        sandbox_manager=SandboxManager("config/sandbox.yaml", dry_run=True),
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        telemetry_store=tel,
+        audit_log=audit,
+    )
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
+    svc = BatutaControlService(
+        graph=graph,
+        backlog_store=backlog,
+        scheduler=DualTrackScheduler(backlog, TriageRouterAgent(registry, dry_run=True)),
+        knowledge_store=kstore,
+        telemetry_store=tel,
+        audit_log=audit,
+    )
+
+    async with BatutaControlHttpServer(svc, port=0, auth_token="cookie-secret") as srv:
+        assert srv.bound_port is not None
+        base = f"http://127.0.0.1:{srv.bound_port}"
+        async with httpx.AsyncClient(base_url=base) as client:
+            r_login = await client.post(
+                "/api/v1/auth/session",
+                headers={"X-Forwarded-Proto": "https"},
+                json={"token": "cookie-secret"},
+            )
+            assert r_login.status_code == 200
+            sc = r_login.headers.get("set-cookie", "")
+            assert "HttpOnly" in sc
+            assert "SameSite=Strict" in sc
+            assert "; Secure" in sc
+
+            r_logout = await client.post(
+                "/api/v1/auth/logout",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            assert r_logout.status_code == 200
+            sc_out = r_logout.headers.get("set-cookie", "")
+            assert "Max-Age=0" in sc_out
+            assert "; Secure" in sc_out

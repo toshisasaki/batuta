@@ -263,6 +263,10 @@ class BatutaControlHttpServer:
                     await self._send_json(writer, 401, {"error": "Invalid credentials"})
                     return
                 self._auth_rate_limiter.reset(client_ip)
+                is_https = (
+                    headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+                )
+                secure_attr = "; Secure" if is_https else ""
                 await self._send_json(
                     writer,
                     200,
@@ -273,19 +277,25 @@ class BatutaControlHttpServer:
                     },
                     extra_headers={
                         "Set-Cookie": (
-                            f"batuta_session={supplied_tok}; HttpOnly; SameSite=Strict; Path=/"
+                            f"batuta_session={supplied_tok}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
                         )
                     },
                 )
                 return
 
             if method == "POST" and path == "/api/v1/auth/logout":
+                is_https = (
+                    headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+                )
+                secure_attr = "; Secure" if is_https else ""
                 await self._send_json(
                     writer,
                     200,
                     {"authenticated": False},
                     extra_headers={
-                        "Set-Cookie": "batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
+                        "Set-Cookie": (
+                            f"batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
+                        )
                     },
                 )
                 return
