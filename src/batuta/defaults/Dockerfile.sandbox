@@ -1,17 +1,43 @@
 FROM python:3.12-slim-bookworm
 
+ARG TARGETARCH=amd64
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git curl ca-certificates build-essential ripgrep socat \
     && rm -rf /var/lib/apt/lists/*
 
-# Install deterministic verification & coding tools at build time
+# Install pinned deterministic verification & coding tools at build time
+ARG AIDER_VERSION=0.82.2
+ARG RUFF_VERSION=0.9.9
+ARG MYPY_VERSION=1.15.0
+ARG PYTEST_VERSION=8.3.5
+ARG SEMGREP_VERSION=1.115.0
 RUN pip install --no-cache-dir \
-    aider-chat ruff mypy pytest semgrep
+    "aider-chat==${AIDER_VERSION}" \
+    "ruff==${RUFF_VERSION}" \
+    "mypy==${MYPY_VERSION}" \
+    "pytest==${PYTEST_VERSION}" \
+    "semgrep==${SEMGREP_VERSION}"
 
-# Install gitleaks binary for offline secret scanning
+# Install gitleaks binary for offline secret scanning (multi-arch + SHA-256 verified)
 ARG GITLEAKS_VERSION=8.21.2
-RUN curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-    | tar -xz -C /usr/local/bin gitleaks
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) GL_ARCH="x64" ;; \
+        arm64) GL_ARCH="arm64" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz"; \
+    CHECKSUMS="gitleaks_${GITLEAKS_VERSION}_checksums.txt"; \
+    BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"; \
+    mkdir -p /tmp/gitleaks; \
+    cd /tmp/gitleaks; \
+    curl -sSfLO "${BASE_URL}/${ARCHIVE}"; \
+    curl -sSfLO "${BASE_URL}/${CHECKSUMS}"; \
+    grep -E "[[:space:]]${ARCHIVE}$" "${CHECKSUMS}" | sha256sum -c -; \
+    tar -xzf "${ARCHIVE}" -C /usr/local/bin gitleaks; \
+    chmod 0755 /usr/local/bin/gitleaks; \
+    rm -rf /tmp/gitleaks
 
 RUN mkdir -p /etc/batuta
 COPY semgrep-rules.yaml /etc/batuta/semgrep-rules.yaml
@@ -21,10 +47,12 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
 ARG PROFILE=python
+ARG TYPESCRIPT_VERSION=5.8.2
+ARG ESLINT_VERSION=9.22.0
 RUN set -eux; \
     if [ "$PROFILE" = "node" ] || [ "$PROFILE" = "polyglot" ]; then \
         apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*; \
-        npm install -g typescript eslint; \
+        npm install -g "typescript@${TYPESCRIPT_VERSION}" "eslint@${ESLINT_VERSION}"; \
     fi; \
     if [ "$PROFILE" = "go" ] || [ "$PROFILE" = "polyglot" ]; then \
         apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*; \

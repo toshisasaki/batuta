@@ -36,6 +36,33 @@ def test_sandbox_profiles_build_commands_and_cli_dry_run(capsys) -> None:
     assert "PROFILE=node" in out["command"]
 
 
+def test_dockerfile_sandbox_multiarch_checksummed_and_pinned(tmp_path: Path) -> None:
+    repo_df = Path("docker/Dockerfile.sandbox").read_text(encoding="utf-8")
+    bundled_df = Path("src/batuta/defaults/Dockerfile.sandbox").read_text(encoding="utf-8")
+    assert repo_df == bundled_df
+
+    for marker in (
+        "ARG TARGETARCH",
+        "arm64)",
+        "amd64)",
+        "checksums.txt",
+        "sha256sum -c",
+        "aider-chat==",
+        "ruff==",
+        "mypy==",
+        "pytest==",
+        "semgrep==",
+        "typescript@",
+        "eslint@",
+    ):
+        assert marker in repo_df
+
+    # Bundled fallback build context also succeeds in dry-run mode
+    fallback_res = build_sandbox_image(profile="python", docker_dir=tmp_path, dry_run=True)
+    assert fallback_res.exit_code == 0
+    assert "PROFILE=python" in fallback_res.command
+
+
 def test_dynamic_litellm_model_cost_lookup_and_local_zero(monkeypatch) -> None:
     monkeypatch.setattr(
         litellm,
