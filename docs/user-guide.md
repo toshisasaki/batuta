@@ -1,4 +1,4 @@
-# Batuta Complete User Guide (`v2.3.0`)
+# Batuta Complete User Guide (`v2.4.0`)
 
 This guide walks you step by step from a fresh machine to running zero-config fixes, governed multi-agent workflows, continuous autonomous workers, the MCP Control Server, and the live Mobile PWA dashboard.
 

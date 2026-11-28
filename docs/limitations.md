@@ -1,6 +1,6 @@
-# Current Limitations & Known Constraints (`v2.3.0`)
+# Current Limitations & Known Constraints (`v2.4.0`)
 
-Batuta `v2.3.0` hardens security, concurrency, and performance across every plane—fixing HTML attribute XSS, strict CSRF `Origin` validation, `X-Forwarded-For` opt-in rate limiting (`trust_proxy_headers`), HTTP header/body framing limits, idempotent HITL resumes, thread-safe WAL SQLite lifecycle + pooled `AsyncPostgresSaver`, worker-fenced backlog retries, pre-call circuit breakers, zero-spin async telemetry exporters, pruned directory walks & batched git blob hashing, concurrent `batuta doctor` checks, modular `WorkflowNodes` & `_managed_workflow_runtime` CLI architecture, and bundled-defaults parity tests.
+Batuta `v2.4.0` streamlines installation, deployment, CLI ergonomics, and the Mobile PWA—adding lightweight core packaging (`batuta[postgres]` / `batuta[all]`), Podman fallback, zero-dependency `.env` auto-loading, guided `batuta setup`, production Docker Compose + PostgreSQL 16 + optional Caddy HTTPS, localhost auto-token & `--open`, an installable SVG-badged Mobile PWA with diff file-jump/search/themes/toasts/two-step confirmations, interactive `batuta approve`, `batuta config show`, ANSI styling (`NO_COLOR`) + friendly errors + `--format text` parity, and dynamic shell completions (`bash`, `zsh`, `fish`, `powershell`).
 
 Teams adopting Batuta in production should still keep the following remaining constraints in mind:
 
