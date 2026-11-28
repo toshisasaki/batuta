@@ -42,3 +42,14 @@ control_server:
   port: 8765
   auth_token_env: "BATUTA_CONTROL_TOKEN"
   require_signed_reviewer_tokens: false
+
+telemetry:
+  jsonl_path: null
+  otlp_endpoint: null
+  otlp_headers_env: "OTEL_EXPORTER_OTLP_HEADERS"
+  langfuse_host: null
+  langfuse_public_key_env: "LANGFUSE_PUBLIC_KEY"
+  langfuse_secret_key_env: "LANGFUSE_SECRET_KEY"
+  batch_size: 32
+  flush_interval_seconds: 2.0
+  timeout_seconds: 3.0

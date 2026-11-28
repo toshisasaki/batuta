@@ -159,3 +159,79 @@ def test_token_and_wall_time_circuit_breakers_halt_runaway_workflow(tmp_path):
         raise AssertionError("Expected MAX_WALL_TIME CircuitBreakerTrippedError")
     except CircuitBreakerTrippedError as exc:
         assert exc.reason == "MAX_WALL_TIME"
+
+
+def test_batched_async_exporters_and_env_config_wiring(tmp_path, monkeypatch):
+    from batuta import __version__
+    from batuta.governance.config import TelemetryExportConfig
+    from batuta.telemetry.exporters import (
+        BatchedAsyncSpanExporter,
+        JsonlFileExporter,
+        LangfuseHttpExporter,
+        OtlpHttpSpanExporter,
+        build_exporters_from_config,
+        span_to_otlp_payload,
+    )
+
+    sample_span = SpanRecord(
+        trace_id="tr-async-1",
+        span_id="sp-async-1",
+        ticket_id="T-EXP-1",
+        thread_id="batuta-T-EXP-1",
+        agent_role="implementer_coder",
+        phase="IMPLEMENT",
+        total_tokens=42,
+        started_at="2026-11-28T00:00:00+00:00",
+        ended_at="2026-11-28T00:00:01+00:00",
+    )
+
+    # 1. OTLP payload scope version stays synchronized with batuta.__version__
+    otlp_payload = span_to_otlp_payload(sample_span)
+    scope = otlp_payload["resourceSpans"][0]["scopeSpans"][0]["scope"]
+    assert scope["version"] == __version__
+
+    # 2. BatchedAsyncSpanExporter delivers batches off-thread and flushes cleanly
+    delivered: list[list[str]] = []
+
+    class _FakeBatchExporter:
+        def export_span(self, span: SpanRecord) -> None:
+            delivered.append([span.span_id])
+
+        def export_batch(self, spans: list[SpanRecord]) -> None:
+            delivered.append([s.span_id for s in spans])
+
+    async_exp = BatchedAsyncSpanExporter(
+        _FakeBatchExporter(), batch_size=2, flush_interval_seconds=5.0
+    )
+    try:
+        async_exp.export_span(sample_span)
+        async_exp.export_span(sample_span.model_copy(update={"span_id": "sp-async-2"}))
+        async_exp.export_span(sample_span.model_copy(update={"span_id": "sp-async-3"}))
+        async_exp.flush(timeout=3.0)
+    finally:
+        async_exp.close()
+
+    flat_ids = [sid for batch in delivered for sid in batch]
+    assert flat_ids == ["sp-async-1", "sp-async-2", "sp-async-3"]
+
+    # 3. build_exporters_from_config auto-wires JSONL, OTLP, and Langfuse from env/config
+    jsonl_out = tmp_path / "auto_traces.jsonl"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret123,x-env=ci")
+    monkeypatch.setenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+
+    exporters = build_exporters_from_config(TelemetryExportConfig(jsonl_path=str(jsonl_out)))
+    try:
+        assert len(exporters) == 3
+        assert isinstance(exporters[0], JsonlFileExporter)
+        assert isinstance(exporters[1], BatchedAsyncSpanExporter)
+        assert isinstance(exporters[1].inner, OtlpHttpSpanExporter)
+        assert exporters[1].inner.headers == {"x-api-key": "secret123", "x-env": "ci"}
+        assert isinstance(exporters[2], BatchedAsyncSpanExporter)
+        assert isinstance(exporters[2].inner, LangfuseHttpExporter)
+    finally:
+        for exp in exporters:
+            if isinstance(exp, BatchedAsyncSpanExporter):
+                exp.close()

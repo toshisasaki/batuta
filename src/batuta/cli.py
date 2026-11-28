@@ -51,6 +51,7 @@ from batuta.storage import (
     create_knowledge_store,
     create_telemetry_store,
 )
+from batuta.telemetry.exporters import build_exporters_from_config
 from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
@@ -75,7 +76,9 @@ def _build_deps(
     knowledge_store = create_knowledge_store(knowledge_dir, postgres_dsn=postgres_dsn)
     gov_cfg = load_governance_config(governance_config_path)
     telemetry_store = create_telemetry_store(
-        telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
+        telemetry_db or ".batuta/telemetry.db",
+        postgres_dsn=postgres_dsn,
+        exporters=build_exporters_from_config(gov_cfg.telemetry),
     )
     circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
     registry.attach_telemetry(telemetry_store, circuit_breaker)
@@ -313,6 +316,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     telemetry_store = create_telemetry_store(
         getattr(args, "telemetry_db", ".batuta/telemetry.db"),
         postgres_dsn=getattr(args, "postgres_dsn", None),
+        exporters=build_exporters_from_config(gov_cfg.telemetry),
     )
     circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
     registry.attach_telemetry(telemetry_store, circuit_breaker)
@@ -399,6 +403,7 @@ def _cmd_inject_feature(args: argparse.Namespace) -> int:
     telemetry_store = create_telemetry_store(
         getattr(args, "telemetry_db", ".batuta/telemetry.db"),
         postgres_dsn=getattr(args, "postgres_dsn", None),
+        exporters=build_exporters_from_config(gov_cfg.telemetry),
     )
     circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
     registry.attach_telemetry(telemetry_store, circuit_breaker)

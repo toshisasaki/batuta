@@ -60,11 +60,24 @@ class ControlServerConfig(BaseModel):
     require_signed_reviewer_tokens: bool = False
 
 
+class TelemetryExportConfig(BaseModel):
+    jsonl_path: str | None = None
+    otlp_endpoint: str | None = None
+    otlp_headers_env: str | None = "OTEL_EXPORTER_OTLP_HEADERS"
+    langfuse_host: str | None = None
+    langfuse_public_key_env: str = "LANGFUSE_PUBLIC_KEY"
+    langfuse_secret_key_env: str = "LANGFUSE_SECRET_KEY"
+    batch_size: int = Field(default=32, ge=1)
+    flush_interval_seconds: float = Field(default=2.0, gt=0.0)
+    timeout_seconds: float = Field(default=3.0, gt=0.0)
+
+
 class GovernanceConfig(BaseModel):
     circuit_breakers: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     hitl_policies: HitlPoliciesConfig = Field(default_factory=HitlPoliciesConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     control_server: ControlServerConfig = Field(default_factory=ControlServerConfig)
+    telemetry: TelemetryExportConfig = Field(default_factory=TelemetryExportConfig)
 
 
 def load_governance_config(config_path: str | Path = "config/governance.yaml") -> GovernanceConfig:
