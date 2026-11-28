@@ -127,30 +127,54 @@ class KnowledgeStore:
     def compute_git_blob_shas(repo_path: str | Path, target_files: list[str]) -> dict[str, str]:
         root = Path(repo_path)
         shas: dict[str, str] = {}
-        if not (root / ".git").exists():
+        if not target_files or not (root / ".git").exists():
             return shas
 
+        norm_to_orig: dict[str, list[str]] = {}
         for rel_path in target_files:
-            proc = subprocess.run(
-                safe_host_git_cmd(root, "rev-parse", f"HEAD:{rel_path}"),
+            norm = rel_path.replace("\\", "/").lstrip("./")
+            norm_to_orig.setdefault(norm, []).append(rel_path)
+
+        norm_paths = list(norm_to_orig.keys())
+        proc = subprocess.run(
+            safe_host_git_cmd(root, "ls-tree", "-z", "HEAD", "--", *norm_paths),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for entry in proc.stdout.split("\0"):
+                if not entry or "\t" not in entry:
+                    continue
+                meta, path_str = entry.split("\t", 1)
+                parts = meta.split()
+                if len(parts) >= 3 and parts[1] == "blob":
+                    blob_sha = parts[2]
+                    for orig in norm_to_orig.get(path_str, ()):
+                        shas[orig] = blob_sha
+
+        missing_files: list[tuple[str, str]] = []
+        for rel_path in target_files:
+            if rel_path in shas:
+                continue
+            full_file = root / rel_path
+            if full_file.is_file():
+                missing_files.append((rel_path, str(full_file)))
+
+        if missing_files:
+            stdin_payload = "\n".join(full for _, full in missing_files) + "\n"
+            hash_proc = subprocess.run(
+                safe_host_git_cmd(root, "hash-object", "--stdin-paths"),
+                input=stdin_payload,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                shas[rel_path] = proc.stdout.strip()
-                continue
-
-            full_file = root / rel_path
-            if full_file.is_file():
-                hash_proc = subprocess.run(
-                    safe_host_git_cmd(root, "hash-object", str(full_file)),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if hash_proc.returncode == 0 and hash_proc.stdout.strip():
-                    shas[rel_path] = hash_proc.stdout.strip()
+            if hash_proc.returncode == 0:
+                out_lines = [line.strip() for line in hash_proc.stdout.splitlines() if line.strip()]
+                if len(out_lines) == len(missing_files):
+                    for (rel_path, _), blob_sha in zip(missing_files, out_lines, strict=True):
+                        shas[rel_path] = blob_sha
         return shas
 
     @staticmethod
@@ -513,13 +537,19 @@ class KnowledgeStore:
 
     @staticmethod
     def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
+        rendered = json.dumps(payload, indent=2) + "\n"
+        if target_path.exists():
+            try:
+                if target_path.read_text(encoding="utf-8") == rendered:
+                    return
+            except OSError:
+                pass
         fd, tmp_name = tempfile.mkstemp(
             dir=str(target_path.parent), prefix=f".{target_path.name}.", suffix=".tmp"
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2)
-                handle.write("\n")
+                handle.write(rendered)
             os.replace(tmp_name, target_path)
         except Exception:
             if os.path.exists(tmp_name):

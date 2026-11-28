@@ -114,22 +114,31 @@ class VerificationGateRunner:
         return summary or f"{gate_name} failed."
 
     @staticmethod
+    def _detect_toolchain_for_task(
+        task: dict[str, Any], workspace_path: str | None = None
+    ) -> dict[str, Any] | None:
+        detect_root: str | None = None
+        if workspace_path and Path(workspace_path).is_dir():
+            detect_root = workspace_path
+        elif isinstance(task.get("repo_url"), str) and Path(task["repo_url"]).is_dir():
+            detect_root = task["repo_url"]
+        if detect_root is None:
+            return None
+        return detect_project_toolchain(detect_root, target_files=task.get("target_files"))
+
+    @staticmethod
     def resolve_gate_commands(
         gate: GateName,
         task: dict[str, Any],
         driver: DriverKind = "docker",
         test_plan: dict[str, Any] | None = None,
         workspace_path: str | None = None,
+        detected_toolchain: dict[str, Any] | None = None,
     ) -> list[list[str]]:
-        detect_root: str | None = None
-        if workspace_path and Path(workspace_path).is_dir():
-            detect_root = workspace_path
-        elif isinstance(task.get("repo_url"), str) and Path(task["repo_url"]).is_dir():
-            detect_root = task["repo_url"]
         detected = (
-            detect_project_toolchain(detect_root, target_files=task.get("target_files"))
-            if detect_root is not None
-            else None
+            detected_toolchain
+            if detected_toolchain is not None
+            else VerificationGateRunner._detect_toolchain_for_task(task, workspace_path)
         )
 
         if gate == "BUILD":
@@ -252,6 +261,8 @@ class VerificationGateRunner:
             escalated_from_rank=None,
         )
 
+        detected = self._detect_toolchain_for_task(task, session.workspace_path)
+
         def _execute_gate(gate: GateName) -> GateCheckResult:
             commands = self.resolve_gate_commands(
                 gate,
@@ -259,6 +270,7 @@ class VerificationGateRunner:
                 driver=session.driver,
                 test_plan=test_plan,
                 workspace_path=session.workspace_path,
+                detected_toolchain=detected,
             )
             if not commands:
                 return GateCheckResult(

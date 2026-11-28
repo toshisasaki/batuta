@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -50,22 +51,27 @@ def _list_candidate_files(repo: Path) -> list[str]:
         pass
 
     results: list[str] = []
-    for path in repo.rglob("*"):
-        if not path.is_file():
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        rel_dir = Path(dirpath).relative_to(repo)
+        if any(part in _SKIP_DIRS for part in rel_dir.parts):
+            dirnames[:] = []
             continue
-        rel_parts = path.relative_to(repo).parts
-        if any(part in _SKIP_DIRS for part in rel_parts):
-            continue
-        results.append(path.relative_to(repo).as_posix())
+        is_root = rel_dir == Path(".")
+        for fname in filenames:
+            results.append(fname if is_root else (rel_dir / fname).as_posix())
     return sorted(results)
 
 
 def _extract_symbol_summary(file_path: Path) -> str:
     try:
-        text = file_path.read_text(encoding="utf-8", errors="ignore")[:8192]
+        with file_path.open("r", encoding="utf-8", errors="ignore") as handle:
+            raw = handle.read(8193)
     except OSError:
         return ""
-    if file_path.suffix == ".py":
+    is_truncated = len(raw) > 8192
+    text = raw[:8192]
+    if file_path.suffix == ".py" and not is_truncated:
         try:
             tree = ast.parse(text)
             names = [

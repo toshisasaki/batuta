@@ -46,11 +46,21 @@ class ScannerAnalyzerAgent:
 
     @staticmethod
     def _numbered_slice(
-        file_path: Path, start_line: int, end_line: int, padding: int = 25, full_file: bool = False
+        file_path: Path,
+        start_line: int,
+        end_line: int,
+        padding: int = 25,
+        full_file: bool = False,
+        lines_cache: dict[Path, list[str]] | None = None,
     ) -> str:
-        if not file_path.is_file():
-            return ""
-        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines_cache is not None and file_path in lines_cache:
+            lines = lines_cache[file_path]
+        else:
+            if not file_path.is_file():
+                return ""
+            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines_cache is not None:
+                lines_cache[file_path] = lines
         if full_file:
             s, e = 1, len(lines)
         else:
@@ -166,6 +176,7 @@ class ScannerAnalyzerAgent:
 
         finding_counter = 0
         extractor = RepoContextExtractor()
+        lines_cache: dict[Path, list[str]] = {}
 
         for file_path, file_findings in grouped.items():
             hydrated_ctx: dict[str, Any] | None = None
@@ -175,6 +186,7 @@ class ScannerAnalyzerAgent:
                     "active": [e.model_dump() for e in hyd["active"]],
                     "suspect": [e.model_dump() for e in hyd["suspect"]],
                 }
+            expanded_ctx_for_file: str | None = None
 
             for raw in file_findings:
                 finding_counter += 1
@@ -213,7 +225,10 @@ class ScannerAnalyzerAgent:
                     rank = 1
                     escalated_from: int | None = None
                     code_slice = self._numbered_slice(
-                        root / file_path, raw.start_line, raw.end_line
+                        root / file_path,
+                        raw.start_line,
+                        raw.end_line,
+                        lines_cache=lines_cache,
                     )
                     report = self._invoke_finding_at_rank(
                         rank=rank,
@@ -238,13 +253,18 @@ class ScannerAnalyzerAgent:
                         escalated_from = rank
                         rank += 1
                         full_slice = self._numbered_slice(
-                            root / file_path, raw.start_line, raw.end_line, full_file=True
+                            root / file_path,
+                            raw.start_line,
+                            raw.end_line,
+                            full_file=True,
+                            lines_cache=lines_cache,
                         )
-                        expanded_ctx = extractor.build_deliberation_context(
-                            repo_path=root,
-                            target_files=[file_path],
-                            hydrated_context=hydrated_ctx,
-                        )
+                        if expanded_ctx_for_file is None:
+                            expanded_ctx_for_file = extractor.build_deliberation_context(
+                                repo_path=root,
+                                target_files=[file_path],
+                                hydrated_context=hydrated_ctx,
+                            )
                         report = self._invoke_finding_at_rank(
                             rank=rank,
                             escalated_from_rank=escalated_from,
@@ -252,7 +272,7 @@ class ScannerAnalyzerAgent:
                             raw=raw,
                             numbered_slice=full_slice,
                             hydrated_context=hydrated_ctx,
-                            expanded_call_graph=expanded_ctx,
+                            expanded_call_graph=expanded_ctx_for_file,
                         )
 
                     if report.confidence_score >= self.min_publish_confidence:

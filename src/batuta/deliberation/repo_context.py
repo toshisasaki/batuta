@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import subprocess
 from collections import defaultdict
@@ -138,13 +139,15 @@ class RepoContextExtractor:
                 ]
 
         if not all_files:
-            for path in sorted(root.rglob("*")):
-                if not path.is_file():
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_PARTS)
+                rel_dir = Path(dirpath).relative_to(root)
+                if _IGNORED_PARTS.intersection(rel_dir.parts):
+                    dirnames[:] = []
                     continue
-                rel = path.relative_to(root)
-                if _IGNORED_PARTS.intersection(rel.parts):
-                    continue
-                all_files.append(rel.as_posix())
+                is_root = rel_dir == Path(".")
+                for fname in sorted(filenames):
+                    all_files.append(fname if is_root else (rel_dir / fname).as_posix())
 
         return cls._stratified_sample_files(all_files, limit=limit, target_files=target_files)
 

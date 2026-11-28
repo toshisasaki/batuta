@@ -1,6 +1,7 @@
 import ast
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -106,13 +107,18 @@ class StaticAnalysisCollector:
             return []
 
         by_dir: dict[str, list[str]] = defaultdict(list)
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in _SUPPORTED_EXTENSIONS:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            rel_dir = Path(dirpath).relative_to(root)
+            if _SKIP_DIRS.intersection(rel_dir.parts):
+                dirnames[:] = []
                 continue
-            rel = path.relative_to(root)
-            if _SKIP_DIRS.intersection(rel.parts):
-                continue
-            by_dir[rel.parent.as_posix()].append(rel.as_posix())
+            dkey = rel_dir.as_posix()
+            for fname in sorted(filenames):
+                if Path(fname).suffix.lower() not in _SUPPORTED_EXTENSIONS:
+                    continue
+                rel_file = (rel_dir / fname).as_posix() if dkey != "." else fname
+                by_dir[dkey].append(rel_file)
 
         found: list[str] = []
         dir_keys = sorted(by_dir.keys())

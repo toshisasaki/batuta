@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -103,43 +104,45 @@ def run_doctor(
     checkpoints_db: str = ".batuta/checkpoints.db",
     postgres_dsn: str | None = None,
 ) -> dict[str, Any]:
-    """Runs non-destructive pre-flight environment checks."""
+    """Runs non-destructive pre-flight environment checks concurrently."""
     repo = Path(repo_path).resolve()
-    checks: list[dict[str, str]] = []
+    probe_cache: dict[tuple[str, int], bool] = {}
 
-    # 1. Git repository check
-    try:
-        git_proc = subprocess.run(
-            safe_host_git_cmd(repo, "rev-parse", "--is-inside-work-tree"),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        checks.append(
-            {
-                "name": "git_repository",
-                "status": "FAIL",
-                "detail": f"Git check failed ({exc})",
-                "fix": "Ensure git is installed and responsive",
-            }
-        )
-        git_proc = None
-    if git_proc is not None and git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
+    def _cached_tcp_probe(host: str, port: int) -> bool:
+        key = (host, port)
+        if key not in probe_cache:
+            probe_cache[key] = _tcp_probe(host, port)
+        return probe_cache[key]
+
+    def _check_git() -> dict[str, str]:
         try:
-            status_proc = subprocess.run(
-                safe_host_git_cmd(repo, "status", "--porcelain"),
+            git_proc = subprocess.run(
+                safe_host_git_cmd(repo, "rev-parse", "--is-inside-work-tree"),
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
             )
-            dirty = bool(status_proc.stdout.strip())
-        except (subprocess.TimeoutExpired, OSError):
-            dirty = False
-        checks.append(
-            {
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "name": "git_repository",
+                "status": "FAIL",
+                "detail": f"Git check failed ({exc})",
+                "fix": "Ensure git is installed and responsive",
+            }
+        if git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
+            try:
+                status_proc = subprocess.run(
+                    safe_host_git_cmd(repo, "status", "--porcelain"),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                dirty = bool(status_proc.stdout.strip())
+            except (subprocess.TimeoutExpired, OSError):
+                dirty = False
+            return {
                 "name": "git_repository",
                 "status": "WARN" if dirty else "PASS",
                 "detail": "Git worktree detected (uncommitted changes present)"
@@ -147,40 +150,35 @@ def run_doctor(
                 else "Clean git worktree detected",
                 "fix": "git status" if dirty else "",
             }
-        )
-    elif git_proc is not None:
-        checks.append(
-            {
-                "name": "git_repository",
-                "status": "FAIL",
-                "detail": f"{repo} is not a git repository",
-                "fix": f"git -C {repo} init -b main",
-            }
-        )
+        return {
+            "name": "git_repository",
+            "status": "FAIL",
+            "detail": f"{repo} is not a git repository",
+            "fix": f"git -C {repo} init -b main",
+        }
 
-    # 2. Model Gateway credentials & local endpoint probe
-    resolved_models = resolve_config_path(models_config, "models.yaml")
-    try:
-        registry = ModelRegistry(resolved_models)
-        live_ranks: list[int] = []
-        for tier in registry.config.tiers:
-            candidates = [tier.primary, *tier.fallbacks]
-            tier_ready = False
-            for ep in candidates:
-                if ep.provider == "openai_compatible" and ep.base_url:
-                    parsed = urlparse(ep.base_url)
-                    host = parsed.hostname or "127.0.0.1"
-                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                    if _tcp_probe(host, port):
+    def _check_models() -> dict[str, str]:
+        resolved_models = resolve_config_path(models_config, "models.yaml")
+        try:
+            registry = ModelRegistry(resolved_models)
+            live_ranks: list[int] = []
+            for tier in registry.config.tiers:
+                candidates = [tier.primary, *tier.fallbacks]
+                tier_ready = False
+                for ep in candidates:
+                    if ep.provider == "openai_compatible" and ep.base_url:
+                        parsed = urlparse(ep.base_url)
+                        host = parsed.hostname or "127.0.0.1"
+                        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                        if _cached_tcp_probe(host, port):
+                            tier_ready = True
+                            break
+                    elif ep.api_key_env and os.environ.get(ep.api_key_env):
                         tier_ready = True
                         break
-                elif ep.api_key_env and os.environ.get(ep.api_key_env):
-                    tier_ready = True
-                    break
-            if tier_ready:
-                live_ranks.append(tier.rank)
-        checks.append(
-            {
+                if tier_ready:
+                    live_ranks.append(tier.rank)
+            return {
                 "name": "model_gateway",
                 "status": "PASS" if live_ranks else "WARN",
                 "detail": f"Config: {resolved_models}; ready ranks: {live_ranks or 'none (dry-run only)'}",
@@ -188,219 +186,208 @@ def run_doctor(
                 if live_ranks
                 else "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY or start Ollama on localhost:11434",
             }
-        )
-    except Exception as exc:
-        checks.append(
-            {
+        except Exception as exc:
+            return {
                 "name": "model_gateway",
                 "status": "FAIL",
                 "detail": f"Failed to load models config ({resolved_models}): {exc}",
                 "fix": "batuta init",
             }
-        )
 
-    # 3. Sandbox driver, configured image & coding_worker readiness
-    resolved_sandbox = resolve_config_path(sandbox_config, "sandbox.yaml")
-    sandbox_cfg: dict[str, Any] = {}
-    try:
-        sandbox_cfg = yaml.safe_load(resolved_sandbox.read_text(encoding="utf-8")) or {}
-    except Exception:
-        sandbox_cfg = {}
-    docker_cfg = (sandbox_cfg.get("drivers") or {}).get("docker") or {}
-    configured_image = str(docker_cfg.get("image") or "batuta-sandbox:latest")
-    configured_profile = str(docker_cfg.get("profile") or "python")
-    coding_worker_mode = str(sandbox_cfg.get("coding_worker") or "auto").strip().lower()
-
-    docker_bin = shutil.which("docker")
-    arapuca_bin = shutil.which("arapuca")
-    docker_reachable = False
-    if docker_bin:
+    def _check_sandbox_and_worker() -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        resolved_sandbox = resolve_config_path(sandbox_config, "sandbox.yaml")
+        sandbox_cfg: dict[str, Any] = {}
         try:
-            info_proc = subprocess.run(
-                ["docker", "info", "--format", "{{.ServerVersion}}"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            info_proc = None
-        if info_proc is not None and info_proc.returncode == 0:
-            docker_reachable = True
+            sandbox_cfg = yaml.safe_load(resolved_sandbox.read_text(encoding="utf-8")) or {}
+        except Exception:
+            sandbox_cfg = {}
+        docker_cfg = (sandbox_cfg.get("drivers") or {}).get("docker") or {}
+        configured_image = str(docker_cfg.get("image") or "batuta-sandbox:latest")
+        configured_profile = str(docker_cfg.get("profile") or "python")
+        coding_worker_mode = str(sandbox_cfg.get("coding_worker") or "auto").strip().lower()
+
+        docker_bin = shutil.which("docker")
+        arapuca_bin = shutil.which("arapuca")
+        docker_reachable = False
+        if docker_bin:
             try:
-                img_proc = subprocess.run(
-                    ["docker", "image", "inspect", configured_image],
+                info_proc = subprocess.run(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
                     capture_output=True,
                     text=True,
                     timeout=5,
                     check=False,
                 )
-                has_img = img_proc.returncode == 0
             except (subprocess.TimeoutExpired, OSError):
-                has_img = False
-            checks.append(
+                info_proc = None
+            if info_proc is not None and info_proc.returncode == 0:
+                docker_reachable = True
+                try:
+                    img_proc = subprocess.run(
+                        ["docker", "image", "inspect", configured_image],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    has_img = img_proc.returncode == 0
+                except (subprocess.TimeoutExpired, OSError):
+                    has_img = False
+                out.append(
+                    {
+                        "name": "sandbox_runtime",
+                        "status": "PASS" if has_img else "WARN",
+                        "detail": f"Docker daemon reachable ({info_proc.stdout.strip()}); "
+                        f"{configured_image}={'present' if has_img else 'missing'}; config={resolved_sandbox}",
+                        "fix": ""
+                        if has_img
+                        else f"batuta sandbox build --profile {configured_profile}",
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "name": "sandbox_runtime",
+                        "status": "WARN",
+                        "detail": "Docker CLI found but daemon is not reachable (dry-run works)",
+                        "fix": "Start Docker/Podman daemon",
+                    }
+                )
+        elif arapuca_bin:
+            out.append(
                 {
                     "name": "sandbox_runtime",
-                    "status": "PASS" if has_img else "WARN",
-                    "detail": f"Docker daemon reachable ({info_proc.stdout.strip()}); "
-                    f"{configured_image}={'present' if has_img else 'missing'}; config={resolved_sandbox}",
-                    "fix": ""
-                    if has_img
-                    else f"batuta sandbox build --profile {configured_profile}",
+                    "status": "PASS",
+                    "detail": f"Arapuca binary found at {arapuca_bin}",
+                    "fix": "",
                 }
             )
         else:
-            checks.append(
+            out.append(
                 {
                     "name": "sandbox_runtime",
                     "status": "WARN",
-                    "detail": "Docker CLI found but daemon is not reachable (dry-run works)",
-                    "fix": "Start Docker/Podman daemon",
+                    "detail": "Neither docker nor arapuca found in PATH (dry-run mode available)",
+                    "fix": "Install Docker/Podman or Arapuca for live sandbox execution",
                 }
             )
-    elif arapuca_bin:
-        checks.append(
-            {
-                "name": "sandbox_runtime",
-                "status": "PASS",
-                "detail": f"Arapuca binary found at {arapuca_bin}",
-                "fix": "",
-            }
-        )
-    else:
-        checks.append(
-            {
-                "name": "sandbox_runtime",
-                "status": "WARN",
-                "detail": "Neither docker nor arapuca found in PATH (dry-run mode available)",
-                "fix": "Install Docker/Podman or Arapuca for live sandbox execution",
-            }
-        )
 
-    aider_bin = shutil.which("aider")
-    if coding_worker_mode == "auto":
-        active_desc = (
-            "aider (Docker/PATH)"
-            if (docker_reachable or aider_bin)
-            else "native_patch (zero-CLI fallback)"
-        )
-        checks.append(
-            {
-                "name": "coding_worker",
-                "status": "PASS",
-                "detail": f"Mode=auto; resolved adapter: {active_desc}",
-                "fix": "",
-            }
-        )
-    elif coding_worker_mode == "native_patch":
-        checks.append(
-            {
-                "name": "coding_worker",
-                "status": "PASS",
-                "detail": "Mode=native_patch (built-in structured patcher ready)",
-                "fix": "",
-            }
-        )
-    elif coding_worker_mode == "aider":
-        aider_ready = docker_reachable or bool(aider_bin)
-        checks.append(
-            {
-                "name": "coding_worker",
-                "status": "PASS" if aider_ready else "WARN",
-                "detail": "Mode=aider ready"
-                if aider_ready
-                else "Mode=aider configured but neither Docker daemon nor host aider CLI is available",
-                "fix": "" if aider_ready else "Install aider-chat or set coding_worker: auto",
-            }
-        )
-    else:
-        custom_cfg = sandbox_cfg.get("custom_worker_cli") or sandbox_cfg.get("custom_cli") or {}
-        cmd_tpl = list(custom_cfg.get("command_template") or [])
-        cli_bin = str(cmd_tpl[0]) if cmd_tpl else ""
-        cli_ready = docker_reachable or bool(cli_bin and shutil.which(cli_bin))
-        checks.append(
-            {
-                "name": "coding_worker",
-                "status": "PASS" if cli_ready else "WARN",
-                "detail": f"Mode={coding_worker_mode} ({cli_bin or 'plugin'})",
-                "fix": ""
-                if cli_ready
-                else f"Install {cli_bin or coding_worker_mode} or start Docker",
-            }
-        )
-
-    # 4. VCS readiness (GitHub, GitLab, Forgejo/Gitea)
-    ready_vcs: list[str] = []
-    has_gh_env_token = bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
-    gh_bin = shutil.which("gh")
-    if has_gh_env_token:
-        ready_vcs.append("github")
-    elif gh_bin:
-        try:
-            gh_auth = subprocess.run(
-                ["gh", "auth", "status"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
+        aider_bin = shutil.which("aider")
+        if coding_worker_mode == "auto":
+            active_desc = (
+                "aider (Docker/PATH)"
+                if (docker_reachable or aider_bin)
+                else "native_patch (zero-CLI fallback)"
             )
-            if gh_auth.returncode == 0:
-                ready_vcs.append("github")
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+            out.append(
+                {
+                    "name": "coding_worker",
+                    "status": "PASS",
+                    "detail": f"Mode=auto; resolved adapter: {active_desc}",
+                    "fix": "",
+                }
+            )
+        elif coding_worker_mode == "native_patch":
+            out.append(
+                {
+                    "name": "coding_worker",
+                    "status": "PASS",
+                    "detail": "Mode=native_patch (built-in structured patcher ready)",
+                    "fix": "",
+                }
+            )
+        elif coding_worker_mode == "aider":
+            aider_ready = docker_reachable or bool(aider_bin)
+            out.append(
+                {
+                    "name": "coding_worker",
+                    "status": "PASS" if aider_ready else "WARN",
+                    "detail": "Mode=aider ready"
+                    if aider_ready
+                    else "Mode=aider configured but neither Docker daemon nor host aider CLI is available",
+                    "fix": "" if aider_ready else "Install aider-chat or set coding_worker: auto",
+                }
+            )
+        else:
+            custom_cfg = sandbox_cfg.get("custom_worker_cli") or sandbox_cfg.get("custom_cli") or {}
+            cmd_tpl = list(custom_cfg.get("command_template") or [])
+            cli_bin = str(cmd_tpl[0]) if cmd_tpl else ""
+            cli_ready = docker_reachable or bool(cli_bin and shutil.which(cli_bin))
+            out.append(
+                {
+                    "name": "coding_worker",
+                    "status": "PASS" if cli_ready else "WARN",
+                    "detail": f"Mode={coding_worker_mode} ({cli_bin or 'plugin'})",
+                    "fix": ""
+                    if cli_ready
+                    else f"Install {cli_bin or coding_worker_mode} or start Docker",
+                }
+            )
+        return out
 
-    if os.environ.get("GITLAB_TOKEN"):
-        ready_vcs.append("gitlab")
-    if os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN"):
-        ready_vcs.append("forgejo")
+    def _check_vcs() -> dict[str, str]:
+        ready_vcs: list[str] = []
+        has_gh_env_token = bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
+        gh_bin = shutil.which("gh")
+        if has_gh_env_token:
+            ready_vcs.append("github")
+        elif gh_bin:
+            try:
+                gh_auth = subprocess.run(
+                    ["gh", "auth", "status"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if gh_auth.returncode == 0:
+                    ready_vcs.append("github")
+            except (subprocess.TimeoutExpired, OSError):
+                pass
 
-    if ready_vcs:
-        checks.append(
-            {
+        if os.environ.get("GITLAB_TOKEN"):
+            ready_vcs.append("gitlab")
+        if os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN"):
+            ready_vcs.append("forgejo")
+
+        if ready_vcs:
+            return {
                 "name": "vcs_provider",
                 "status": "PASS",
                 "detail": f"Ready VCS provider(s): {', '.join(ready_vcs)}",
                 "fix": "",
             }
-        )
-    else:
-        checks.append(
-            {
-                "name": "vcs_provider",
-                "status": "WARN",
-                "detail": "No authenticated VCS provider detected (dry-run PR publishing still works)",
-                "fix": "Run `gh auth login` or export GITHUB_TOKEN / GITLAB_TOKEN / FORGEJO_TOKEN",
-            }
-        )
+        return {
+            "name": "vcs_provider",
+            "status": "WARN",
+            "detail": "No authenticated VCS provider detected (dry-run PR publishing still works)",
+            "fix": "Run `gh auth login` or export GITHUB_TOKEN / GITLAB_TOKEN / FORGEJO_TOKEN",
+        }
 
-    # 5. Storage & checkpointer write / connectivity check
-    dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
-    if dsn:
-        try:
-            import psycopg
+    def _check_storage() -> dict[str, str]:
+        dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+        if dsn:
+            try:
+                import psycopg
 
-            with psycopg.connect(dsn, connect_timeout=3) as pg_conn:
-                row = pg_conn.execute("SELECT 1").fetchone()
-                if not row:
-                    raise RuntimeError("SELECT 1 returned no rows")
-            checks.append(
-                {
+                with psycopg.connect(dsn, connect_timeout=3) as pg_conn:
+                    row = pg_conn.execute("SELECT 1").fetchone()
+                    if not row:
+                        raise RuntimeError("SELECT 1 returned no rows")
+                return {
                     "name": "checkpointer_storage",
                     "status": "PASS",
                     "detail": "PostgreSQL checkpointer connectivity verified (SELECT 1 OK)",
                     "fix": "",
                 }
-            )
-        except Exception as exc:
-            checks.append(
-                {
+            except Exception as exc:
+                return {
                     "name": "checkpointer_storage",
                     "status": "FAIL",
                     "detail": f"PostgreSQL checkpointer connection failed: {exc}",
                     "fix": "Verify BATUTA_POSTGRES_DSN and PostgreSQL server reachability",
                 }
-            )
-    else:
         try:
             import sqlite3
             from contextlib import closing
@@ -417,23 +404,33 @@ def run_doctor(
                     probe_dir = probe_dir.parent
                 if not os.access(probe_dir, os.W_OK):
                     raise PermissionError(f"Directory is not writable: {probe_dir}")
-            checks.append(
-                {
-                    "name": "checkpointer_storage",
-                    "status": "PASS",
-                    "detail": f"Local SQLite checkpointer writable at {cp_path}",
-                    "fix": "",
-                }
-            )
+            return {
+                "name": "checkpointer_storage",
+                "status": "PASS",
+                "detail": f"Local SQLite checkpointer writable at {cp_path}",
+                "fix": "",
+            }
         except Exception as exc:
-            checks.append(
-                {
-                    "name": "checkpointer_storage",
-                    "status": "FAIL",
-                    "detail": f"Cannot initialize SQLite checkpointer: {exc}",
-                    "fix": "Check directory permissions for .batuta/",
-                }
-            )
+            return {
+                "name": "checkpointer_storage",
+                "status": "FAIL",
+                "detail": f"Cannot initialize SQLite checkpointer: {exc}",
+                "fix": "Check directory permissions for .batuta/",
+            }
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_git = pool.submit(_check_git)
+        f_models = pool.submit(_check_models)
+        f_sandbox = pool.submit(_check_sandbox_and_worker)
+        f_vcs = pool.submit(_check_vcs)
+        f_storage = pool.submit(_check_storage)
+        checks: list[dict[str, str]] = [
+            f_git.result(),
+            f_models.result(),
+            *f_sandbox.result(),
+            f_vcs.result(),
+            f_storage.result(),
+        ]
 
     overall = "PASS"
     if any(c["status"] == "FAIL" for c in checks):

@@ -238,6 +238,7 @@ def build_workflow_graph(
 
     notified_interrupts: set[tuple[str, str, int, int]] = set()
     snapshotted_diffs: dict[tuple[str, str, int, int], tuple[str, str]] = {}
+    cached_full_diffs: dict[tuple[str, int, int], tuple[str, str, str]] = {}
 
     def _is_resuming_interrupt() -> bool:
         """Returns True when LangGraph re-enters an interrupted node with resume values."""
@@ -264,18 +265,37 @@ def build_workflow_graph(
         marker = "\n... [DIFF TRUNCATED]"
         return diff_text[: max_chars - len(marker)] + marker
 
-    def _snapshot_workspace_diff(state: BatutaWorkflowState) -> tuple[str | None, str | None]:
+    def _extract_workspace_diff_cached(state: BatutaWorkflowState) -> tuple[str, str, str]:
         ws_path = state.get("workspace_path")
-        full_diff = (
-            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
-            if ws_path and Path(ws_path).exists()
-            else ""
-        )
-        if full_diff:
-            return (
-                hashlib.sha256(full_diff.encode("utf-8")).hexdigest(),
-                _truncate_diff_preview(full_diff),
+        if not ws_path or not Path(ws_path).exists():
+            fallback_diff = state.get("latest_git_diff") or ""
+            fallback_sha = state.get("pending_diff_sha256") or (
+                hashlib.sha256(fallback_diff.encode("utf-8")).hexdigest() if fallback_diff else ""
             )
+            return fallback_diff, fallback_sha, fallback_diff
+        cache_key = (
+            ws_path,
+            state.get("attempt_number", 1),
+            len(state.get("attestation_records") or []),
+        )
+        cached = cached_full_diffs.get(cache_key)
+        if cached is not None:
+            return cached
+        full_diff = DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
+        if full_diff:
+            diff_sha = hashlib.sha256(full_diff.encode("utf-8")).hexdigest()
+            preview = _truncate_diff_preview(full_diff)
+            result = (full_diff, diff_sha, preview)
+            cached_full_diffs[cache_key] = result
+            return result
+        fallback_diff = state.get("latest_git_diff") or ""
+        fallback_sha = state.get("pending_diff_sha256") or ""
+        return fallback_diff, fallback_sha, fallback_diff
+
+    def _snapshot_workspace_diff(state: BatutaWorkflowState) -> tuple[str | None, str | None]:
+        full_diff, diff_sha, preview = _extract_workspace_diff_cached(state)
+        if full_diff or diff_sha:
+            return diff_sha or None, preview or None
         return state.get("pending_diff_sha256"), state.get("latest_git_diff")
 
     def _cleanup_workspace_if_deferred(state: BatutaWorkflowState) -> None:
@@ -1000,18 +1020,9 @@ def build_workflow_graph(
                 ]
             )
         )
-        # Evaluate policy against the complete untruncated diff so large patches cannot hide DDL
-        full_git_diff = (
-            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None) if ws_path else "")
-            or state.get("latest_git_diff")
-            or ""
-        )
-        diff_sha = (
-            hashlib.sha256(full_git_diff.encode("utf-8")).hexdigest()
-            if full_git_diff
-            else state.get("pending_diff_sha256")
-        )
-        preview_diff = _truncate_diff_preview(full_git_diff)
+        # Evaluate policy against the complete untruncated diff (cached per workspace/attempt)
+        full_git_diff, computed_sha, preview_diff = _extract_workspace_diff_cached(state)
+        diff_sha = computed_sha or state.get("pending_diff_sha256")
         assert governance_policy is not None
         triggers = governance_policy.evaluate_post_patch_diff(all_changed_files, full_git_diff)
         if triggers:
