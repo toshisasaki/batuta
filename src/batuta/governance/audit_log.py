@@ -1,10 +1,13 @@
 import hashlib
 import sqlite3
 import uuid
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel
+
+from batuta.sqlite_utils import init_sqlite_wal, sqlite_connection
 
 
 class AuditAttestationRecord(BaseModel):
@@ -46,13 +49,11 @@ class GovernanceAuditLog:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+    def _connect(self, *, immediate: bool = False) -> AbstractContextManager[sqlite3.Connection]:
+        return sqlite_connection(self.db_path, row_factory=sqlite3.Row, immediate=immediate)
 
     def _init_db(self) -> None:
+        init_sqlite_wal(self.db_path)
         with self._connect() as conn:
             conn.execute(
                 """

@@ -367,3 +367,100 @@ def test_sqlite_checkpointer_lru_cache_eviction_and_batuta_gc_retention(
     assert [s.span_id for s in tel.list_spans()] == ["new-span"]
     assert aud.is_token_revoked("jti-old") is False
     assert aud.is_token_revoked("jti-new") is True
+
+
+def test_sqlite_checkpointer_thread_safety_put_writes_and_subgraph_interrupt_gc(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    cp_db = tmp_path / "concurrent_cp.db"
+    saver = SqliteCheckpointSaver(cp_db, max_cached_threads=4)
+
+    def _write_thread(idx: int) -> None:
+        tid = f"batuta-THR-{idx}"
+        cfg = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
+        cp = {
+            "v": 1,
+            "id": f"cp-{idx}",
+            "ts": datetime.now(UTC).isoformat(),
+            "channel_values": {"v": idx},
+            "channel_versions": {},
+            "versions_seen": {},
+        }
+        saver.put(cfg, cp, {"source": "input", "step": 0, "parents": {}}, {})
+        wcfg = {
+            "configurable": {"thread_id": tid, "checkpoint_ns": "", "checkpoint_id": f"cp-{idx}"}
+        }
+        # First positive-index write should be preserved on duplicate put_writes (INSERT OR IGNORE)
+        saver.put_writes(wcfg, [("out", f"first-{idx}")], task_id="task-1")
+        saver.put_writes(wcfg, [("out", f"second-{idx}")], task_id="task-1")
+        assert saver.get_tuple(cfg) is not None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_write_thread, i) for i in range(10)]
+        for f in futs:
+            f.result()
+
+    # list(None) reloads all threads, then trims in-memory cache back down to max_cached_threads
+    all_tuples = list(saver.list(None))
+    assert len(all_tuples) == 10
+    assert len(saver.storage) <= 4
+
+    # Verify INSERT OR IGNORE preserved the initial write_idx >= 0 value in SQLite
+    fresh = SqliteCheckpointSaver(cp_db)
+    tup0 = fresh.get_tuple({"configurable": {"thread_id": "batuta-THR-0"}})
+    assert tup0 is not None
+    assert tup0.pending_writes is not None
+    assert any(ch == "out" and val == "first-0" for _, ch, val in tup0.pending_writes)
+
+    # Verify subgraph (non-root checkpoint_ns) __interrupt__ protects thread from GC pruning
+    sub_tid = "batuta-SUBGRAPH-INT"
+    sub_cfg = {"configurable": {"thread_id": sub_tid, "checkpoint_ns": "sub:1"}}
+    fresh.put(
+        sub_cfg,
+        {
+            "v": 1,
+            "id": "cp-sub-1",
+            "ts": datetime.now(UTC).isoformat(),
+            "channel_values": {},
+            "channel_versions": {},
+            "versions_seen": {},
+        },
+        {"source": "input", "step": 0, "parents": {}},
+        {},
+    )
+    fresh.put_writes(
+        {
+            "configurable": {
+                "thread_id": sub_tid,
+                "checkpoint_ns": "sub:1",
+                "checkpoint_id": "cp-sub-1",
+            }
+        },
+        [("__interrupt__", ("paused_in_subgraph",))],
+        task_id="sub-task",
+    )
+    old_ts = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    with sqlite3.connect(str(cp_db)) as conn:
+        conn.execute(
+            "UPDATE lg_checkpoints SET created_at = ? WHERE thread_id IN (?, ?)",
+            (old_ts, sub_tid, "batuta-THR-0"),
+        )
+        conn.commit()
+
+    pruned = fresh.prune_older_than(7)
+    assert "batuta-THR-0" in pruned
+    assert sub_tid not in pruned
+
+    # Async interface works cleanly off-thread
+    async def _check_async() -> None:
+        t = await fresh.aget_tuple({"configurable": {"thread_id": "batuta-THR-1"}})
+        assert t is not None
+        listed = [item async for item in fresh.alist(None)]
+        assert len(listed) >= 9
+
+    asyncio.run(_check_async())

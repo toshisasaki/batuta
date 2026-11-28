@@ -1,11 +1,13 @@
 import json
 import sqlite3
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from batuta.sqlite_utils import init_sqlite_wal, sqlite_connection
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
 
 TicketQueueStatus = Literal[
@@ -55,13 +57,11 @@ class BacklogStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+    def _connect(self, *, immediate: bool = False) -> AbstractContextManager[sqlite3.Connection]:
+        return sqlite_connection(self.db_path, row_factory=sqlite3.Row, immediate=immediate)
 
     def _init_db(self) -> None:
+        init_sqlite_wal(self.db_path)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -263,9 +263,7 @@ class BacklogStore:
     ) -> tuple[BacklogTicket, TicketQueueStatus] | None:
         """Atomically claims highest-priority runnable ticket and returns (ticket, prior_status)."""
         now = datetime.now(UTC).isoformat()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._connect(immediate=True) as conn:
             row = conn.execute(
                 """
                 SELECT * FROM backlog_tickets
@@ -280,7 +278,6 @@ class BacklogStore:
                 (now,),
             ).fetchone()
             if row is None:
-                conn.rollback()
                 return None
 
             prior_status: TicketQueueStatus = row["status"]
@@ -301,14 +298,8 @@ class BacklogStore:
             updated_row = conn.execute(
                 "SELECT * FROM backlog_tickets WHERE ticket_id = ?", (row["ticket_id"],)
             ).fetchone()
-            conn.commit()
             assert updated_row is not None
             return self._row_to_ticket(updated_row), prior_status
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def heartbeat_ticket(self, ticket_id: str, worker_id: str) -> bool:
         """Refreshes the lease heartbeat for an actively executing IN_PROGRESS ticket."""
@@ -334,9 +325,7 @@ class BacklogStore:
         cutoff = (ref_time - timedelta(seconds=lease_ttl_seconds)).isoformat()
         now_iso = ref_time.isoformat()
         recovered: list[str] = []
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._connect(immediate=True) as conn:
             rows = conn.execute(
                 """
                 SELECT ticket_id, prior_status_before_claim
@@ -367,12 +356,6 @@ class BacklogStore:
                     (restore, now_iso, tid),
                 )
                 recovered.append(tid)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
         return recovered
 
     def schedule_retry(
@@ -386,9 +369,7 @@ class BacklogStore:
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         next_at = (now_dt + timedelta(seconds=max(0.0, float(delay_seconds)))).isoformat()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._connect(immediate=True) as conn:
             row = conn.execute(
                 "SELECT retry_count FROM backlog_tickets WHERE ticket_id = ?",
                 (ticket_id,),
@@ -413,7 +394,6 @@ class BacklogStore:
                     """,
                     (new_retries, next_at, now_iso, ticket_id),
                 )
-                conn.commit()
                 return True, new_retries
             conn.execute(
                 """
@@ -430,13 +410,7 @@ class BacklogStore:
                 """,
                 (new_retries, now_iso, ticket_id),
             )
-            conn.commit()
             return False, new_retries
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def mark_preempted(self, ticket_id: str) -> None:
         now = datetime.now(UTC).isoformat()
