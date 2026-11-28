@@ -267,3 +267,49 @@ async def test_inbound_gitlab_and_forgejo_webhooks(tmp_path: Path) -> None:
             assert ok_fj.status_code == 200
             assert ok_fj.json()["handled"] is True
             assert ok_fj.json()["provider"] == "forgejo"
+
+
+@pytest.mark.asyncio
+async def test_auth_rate_limiter_throttles_brute_force_with_429_and_retry_after(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    service = _build_control_service(tmp_path)
+    async with BatutaControlHttpServer(
+        service,
+        host="127.0.0.1",
+        port=0,
+        auth_token="valid-secret",
+        max_auth_failures=3,
+        auth_window_seconds=60.0,
+    ) as server:
+        assert server.bound_port is not None
+        base = f"http://127.0.0.1:{server.bound_port}"
+        async with httpx.AsyncClient(base_url=base) as client:
+            # 2 failures + 1 success resets the counter before lockout
+            assert (
+                await client.post("/api/v1/auth/session", json={"token": "bad1"})
+            ).status_code == 401
+            assert (
+                await client.post("/api/v1/auth/session", json={"token": "bad2"})
+            ).status_code == 401
+            assert (
+                await client.post("/api/v1/auth/session", json={"token": "valid-secret"})
+            ).status_code == 200
+
+            # 3 consecutive failures trigger 429 Too Many Requests with Retry-After
+            for idx in range(3):
+                r = await client.post("/api/v1/auth/session", json={"token": f"wrong-{idx}"})
+                assert r.status_code == 401
+
+            r_limited = await client.post("/api/v1/auth/session", json={"token": "valid-secret"})
+            assert r_limited.status_code == 429
+            assert int(r_limited.headers.get("retry-after", "0")) >= 1
+
+            # Bearer API endpoints are also throttled for the locked-out client IP
+            r_api_limited = await client.get(
+                "/api/v1/approvals", headers={"Authorization": "Bearer valid-secret"}
+            )
+            assert r_api_limited.status_code == 429
+            assert int(r_api_limited.headers.get("retry-after", "0")) >= 1

@@ -2,6 +2,8 @@ import asyncio
 import hmac
 import json
 import os
+import time
+from collections import deque
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, unquote
 
@@ -38,6 +40,47 @@ def _check_role_permission(
     return _ROLE_RANK.get(claims.role, 0) >= _ROLE_RANK[required]
 
 
+class _AuthRateLimiter:
+    """In-memory per-IP sliding-window rate limiter for failed authentication attempts."""
+
+    def __init__(self, max_failures: int = 20, window_seconds: float = 60.0) -> None:
+        self.max_failures = max(1, int(max_failures))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._failures: dict[str, deque[float]] = {}
+
+    def _prune(self, ip: str, now: float) -> deque[float]:
+        q = self._failures.get(ip)
+        if q is None:
+            return deque()
+        cutoff = now - self.window_seconds
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if not q:
+            self._failures.pop(ip, None)
+        return q
+
+    def retry_after_seconds(self, ip: str, now: float | None = None) -> int | None:
+        ts = time.monotonic() if now is None else now
+        q = self._prune(ip, ts)
+        if len(q) >= self.max_failures:
+            return max(1, int((q[0] + self.window_seconds) - ts) + 1)
+        return None
+
+    def record_failure(self, ip: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        q = self._failures.get(ip)
+        if q is None:
+            q = deque()
+            self._failures[ip] = q
+        cutoff = ts - self.window_seconds
+        while q and q[0] <= cutoff:
+            q.popleft()
+        q.append(ts)
+
+    def reset(self, ip: str) -> None:
+        self._failures.pop(ip, None)
+
+
 class BatutaControlHttpServer:
     """Authenticated async HTTP/1.1 + SSE server hosting MCP, REST APIs, webhooks & Mobile PWA."""
 
@@ -56,6 +99,8 @@ class BatutaControlHttpServer:
         previous_auth_tokens: list[str] | None = None,
         header_timeout_seconds: float = DEFAULT_HEADER_TIMEOUT_SECONDS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_auth_failures: int = 20,
+        auth_window_seconds: float = 60.0,
     ) -> None:
         self.service = service
         self.rpc_handler = McpJsonRpcHandler(service)
@@ -81,6 +126,10 @@ class BatutaControlHttpServer:
         self.require_signed_reviewer_tokens = require_signed_reviewer_tokens
         self.header_timeout_seconds = header_timeout_seconds
         self.max_body_bytes = max_body_bytes
+        self._auth_rate_limiter = _AuthRateLimiter(
+            max_failures=max_auth_failures,
+            window_seconds=auth_window_seconds,
+        )
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
 
@@ -176,6 +225,8 @@ class BatutaControlHttpServer:
             method, raw_target, headers, body_bytes = parsed_req
             path, _, query_str = raw_target.partition("?")
             query_params = parse_qs(query_str)
+            peer = writer.get_extra_info("peername")
+            client_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
 
             # Public PWA shell & health routes
             if method == "GET" and path == "/":
@@ -195,12 +246,23 @@ class BatutaControlHttpServer:
                 return
 
             if method == "POST" and path == "/api/v1/auth/session":
+                retry_after = self._auth_rate_limiter.retry_after_seconds(client_ip)
+                if retry_after is not None:
+                    await self._send_json(
+                        writer,
+                        429,
+                        {"error": "Too many failed authentication attempts"},
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return
                 body = json.loads(body_bytes.decode("utf-8") or "{}")
                 supplied_tok = str(body.get("token") or "").strip()
                 ok, session_claims = self._verify_supplied_token(supplied_tok)
                 if not ok:
+                    self._auth_rate_limiter.record_failure(client_ip)
                     await self._send_json(writer, 401, {"error": "Invalid credentials"})
                     return
+                self._auth_rate_limiter.reset(client_ip)
                 await self._send_json(
                     writer,
                     200,
@@ -282,8 +344,18 @@ class BatutaControlHttpServer:
                 return
 
             # All MCP, SSE, and /api/v1/* routes require Bearer token or HttpOnly session cookie
+            retry_after = self._auth_rate_limiter.retry_after_seconds(client_ip)
+            if retry_after is not None:
+                await self._send_json(
+                    writer,
+                    429,
+                    {"error": "Too many failed authentication attempts"},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
             authorized, claims = self._authenticate_request(headers, method=method)
             if not authorized:
+                self._auth_rate_limiter.record_failure(client_ip)
                 await self._send_json(writer, 401, {"error": "Unauthorized"})
                 return
 
@@ -522,6 +594,7 @@ class BatutaControlHttpServer:
             408: "Request Timeout",
             413: "Payload Too Large",
             414: "URI Too Long",
+            429: "Too Many Requests",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
             503: "Service Unavailable",
