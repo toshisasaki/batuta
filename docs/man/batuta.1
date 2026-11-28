@@ -1,8 +1,10 @@
-.TH BATUTA 1 "2026-11-28" "Batuta 2.1.0" "User Commands"
+.TH BATUTA 1 "2026-11-28" "Batuta 2.2.0" "User Commands"
 .SH NAME
 batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .SH SYNOPSIS
 .B batuta
+.RB [ \-v | \-\-verbose ]
+.RB [ \-q | \-\-quiet ]
 .I command
 .RI [ options ]
 .SH DESCRIPTION
@@ -144,13 +146,30 @@ workflow.
 .TP
 .B worker
 Run a continuous autonomous worker daemon draining queued Track A and
-Track B tickets. Accepts
+Track B tickets concurrently with exponential backoff retries. Accepts
 .BR "\-\-poll\-interval SECONDS"
 (default
 .IR 2.0 ),
+.BR "\-\-concurrency N"
+(default
+.IR "min(N/2, 4)"
+based on CPU count),
 .BR "\-\-max\-cycles N" ,
 and all
 .B worker\-once
+options.
+.TP
+.B gc
+Prune completed SQLite checkpoint threads, old telemetry spans, and expired
+revoked token tombstones older than
+.BR "\-\-older\-than\-days N"
+(default
+.IR 30 )
+while preserving active backlog and paused HITL threads. Accepts
+.BR \-\-dry\-run ,
+.BR "\-\-format {text,json}" ,
+and storage path /
+.B \-\-postgres\-dsn
 options.
 .TP
 .B post\-merge
@@ -220,6 +239,7 @@ Accepts
 .BR "\-\-port PORT" ,
 .BR "\-\-auth\-token TOKEN" ,
 .BR \-\-with\-worker ,
+.BR "\-\-concurrency N" ,
 .BR "\-\-poll\-interval SECONDS" ,
 and storage/config options.
 .SH ENVIRONMENT

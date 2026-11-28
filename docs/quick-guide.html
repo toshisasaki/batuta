@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Batuta v2.1.0 — Autonomous Multi-Agent Software Engineering Platform</title>
+  <title>Batuta v2.2.0 — Autonomous Multi-Agent Software Engineering Platform</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -274,7 +274,7 @@
     <div class="nav-wrap">
       <div class="brand">
         <span>Batuta</span>
-        <span class="badge">v2.1.0 Quick Guide</span>
+        <span class="badge">v2.2.0 Quick Guide</span>
       </div>
       <nav>
         <a href="#how-it-works">How It Works</a>
@@ -486,7 +486,8 @@ batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</
           <tr><td><code>batuta status</code></td><td>Inspect pending HITL interrupts (with copy-paste resume commands), queue, budget &amp; memory</td></tr>
           <tr><td><code>batuta run --task-file &lt;json&gt;</code></td><td>Execute a task through the LangGraph workflow (persisted in <code>.batuta/checkpoints.db</code>)</td></tr>
           <tr><td><code>batuta resume --thread-id &lt;id&gt; --decision ...</code></td><td>Submit <code>APPROVE</code>, <code>REVISE</code>, or <code>ABORT</code> to a paused HITL thread (records SHA-256 attestation)</td></tr>
-          <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets continuously or single-shot through the governed workflow</td></tr>
+          <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets in parallel (<code>--concurrency</code>, default <code>min(N/2, 4)</code>) with exponential retry backoff</td></tr>
+          <tr><td><code>batuta gc --older-than-days 30</code></td><td>Prune completed checkpoints, old telemetry spans, and expired revoked tokens while preserving paused HITL threads</td></tr>
           <tr><td><code>batuta serve --port 8765 --with-worker</code></td><td>Start authenticated HTTP/SSE MCP Server, live Mobile PWA, webhooks &amp; embedded worker</td></tr>
           <tr><td><code>batuta token issue --reviewer &lt;id&gt;</code></td><td>Issue an HMAC-SHA256 signed per-reviewer <code>btk.*</code> token preventing identity spoofing</td></tr>
           <tr><td><code>batuta sandbox build --profile polyglot</code></td><td>Build hardened offline container images (<code>python</code>, <code>node</code>, <code>rust</code>, <code>go</code>, <code>polyglot</code>)</td></tr>
@@ -513,14 +514,14 @@ batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</
         </div>
         <div class="card">
           <h3><a href="limitations.md">Current Limitations</a></h3>
-          <p>Transparent v2.1.0 constraints (Windows UDS fallback, bring-your-own TLS, offline vs CLI SAST) &amp; workarounds.</p>
+          <p>Transparent v2.2.0 constraints (Windows UDS fallback, bring-your-own TLS, offline vs CLI SAST) &amp; workarounds.</p>
         </div>
       </div>
     </section>
   </main>
 
   <footer>
-    Batuta v2.1.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
+    Batuta v2.2.0 — Autonomous Multi-Agent Software Engineering Platform &middot;
     View CLI manual via <code>man docs/man/batuta.1</code>
   </footer>
 

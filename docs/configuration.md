@@ -176,6 +176,20 @@ Validated by `GovernanceConfig` (`src/batuta/governance/config.py`). If the file
 | `auth_token_env` | `str` | `"BATUTA_CONTROL_TOKEN"` | Environment variable supplying the master Bearer token / HMAC signing secret |
 | `require_signed_reviewer_tokens` | `bool` | `false` | When `true`, rejects static master tokens and requires HMAC-SHA256 signed `btk.*` tokens (binding `reviewer_identity = claims.sub`) |
 
+### `telemetry`
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `jsonl_path` | `str \| null` | `null` | Optional local JSONL trace export path (overridable via `BATUTA_TELEMETRY_JSONL`) |
+| `otlp_endpoint` | `str \| null` | `null` | OTLP HTTP base URL for async batched `/v1/traces` export (or `OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| `otlp_headers_env` | `str \| null` | `"OTEL_EXPORTER_OTLP_HEADERS"` | Environment variable containing comma-separated `k=v` OTLP auth headers |
+| `langfuse_host` | `str \| null` | `null` | Langfuse host URL for async batched ingestion (or `LANGFUSE_HOST`) |
+| `langfuse_public_key_env` | `str` | `"LANGFUSE_PUBLIC_KEY"` | Env var name holding the Langfuse public key |
+| `langfuse_secret_key_env` | `str` | `"LANGFUSE_SECRET_KEY"` | Env var name holding the Langfuse secret key |
+| `batch_size` | `int` | `32` | Maximum spans per async background HTTP export batch |
+| `flush_interval_seconds` | `float` | `2.0` | Maximum delay before flushing partial async telemetry batches |
+| `timeout_seconds` | `float` | `3.0` | HTTP request timeout for OTLP and Langfuse export calls |
+
 ---
 
 ## 4. `config/benchmarks.yaml` — N-Tier Routing Benchmarks
@@ -226,6 +240,11 @@ Passed to `batuta run --task-file <path>`:
 | `GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_API_URL` | `rest_clients` | Native GitHub / GitHub Enterprise REST API authentication for PRs & issues |
 | `GITLAB_TOKEN` | `rest_clients` | Native GitLab REST API authentication for Merge Requests & issues |
 | `FORGEJO_TOKEN` / `GITEA_TOKEN` | `rest_clients` | Native Forgejo / Gitea REST API authentication for Pull Requests & issues |
+| `BATUTA_LOG_LEVEL` | `logging_config` | Default stderr log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) when neither `--verbose` nor `--quiet` is passed |
+| `BATUTA_TELEMETRY_JSONL` | `telemetry.exporters` | Optional path to append OTLP-shaped JSONL span records automatically |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_HEADERS` | `telemetry.exporters` | Auto-enables async batched OTLP `/v1/traces` HTTP export with custom headers |
+| `LANGFUSE_HOST` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | `telemetry.exporters` | Auto-enables async batched Langfuse generation ingestion |
+| `BATUTA_TEST_POSTGRES_DSN` | `tests/test_postgres_live_integration.py` | Enables live PostgreSQL integration tests (automatically run in CI against `postgres:16`) |
 
 ---
 
@@ -252,7 +271,7 @@ When running `batuta serve`:
 | :--- | :--- | :--- |
 | `GET /`, `/manifest.webmanifest`, `/sw.js` | Public | Mobile-first PWA shell & service worker |
 | `GET /healthz` | Public | Liveness probe (`{"status": "ok", "service": "batuta-control"}`) |
-| `POST /api/v1/auth/session` | Public (Token body) | Exchange a valid Bearer/`btk.*` token for an `HttpOnly; SameSite=Strict` session cookie |
+| `POST /api/v1/auth/session` | Public (Token body, rate-limited) | Exchange a valid Bearer/`btk.*` token for an `HttpOnly; SameSite=Strict` session cookie (adds `; Secure` behind `X-Forwarded-Proto: https`; returns `429` + `Retry-After` after repeated failures) |
 | `POST /api/v1/auth/logout` | Public | Clear `batuta_session` cookie |
 | `POST /webhooks/github` | `X-Hub-Signature-256` | Receives GitHub `issues` and merged `pull_request` webhooks |
 | `POST /webhooks/gitlab` | `X-Gitlab-Token` | Receives GitLab `Issue Hook` and merged `Merge Request Hook` webhooks |

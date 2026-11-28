@@ -1,6 +1,6 @@
-# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.1.0`)
+# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.2.0`)
 
-Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a pluggable coding worker layer (`auto`/`aider`/`native_patch`/`custom_cli`), living codebase memory with file-locked local merging + `PostgresKnowledgeStore` and configurable dense embeddings, dual-track autonomous backlog with heartbeat leases & cross-process preemption, zero-setup SQLite + pooled multi-host PostgreSQL (`psycopg_pool` + `AsyncPostgresSaver` + `LISTEN/NOTIFY`), enterprise governance & revocable HMAC reviewer tokens, GitHub/GitLab/Forgejo webhooks & REST publishing, a hardened MCP Control Server, and a CSP-protected Mobile PWA dashboard.
+Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a pluggable coding worker layer (`auto`/`aider`/fuzzy self-repairing `native_patch`/`custom_cli`), living codebase memory with polyglot post-merge indexing + `PostgresKnowledgeStore` and configurable dense embeddings, a parallel multi-ticket worker pool (`--concurrency`, default `min(N/2, 4)`) with exponential backoff retries & heartbeat leases, zero-setup LRU-bounded SQLite + `batuta gc` retention + pooled multi-host PostgreSQL (`psycopg_pool` + `AsyncPostgresSaver` + `LISTEN/NOTIFY` verified in live `postgres:16` CI), full-diff enterprise governance + async batched OTLP/Langfuse telemetry, GitHub/GitLab/Forgejo webhooks & REST publishing, per-IP rate-limited MCP Control Server, and an `HttpOnly` cookie-authenticated Mobile PWA dashboard.
 
 ## Documentation
 
@@ -9,12 +9,12 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 - **[Architecture, Execution Flow & Threat Model](docs/architecture.md)** — Vision, goals, 6-plane architecture, tech stack, Mermaid flow/sequence diagrams, and STRIDE threat model
 - **[Complete User Guide](docs/user-guide.md)** — Step-by-step installation, zero-config onboarding (`init`, `doctor`, `fix`, `status`), sandbox profiles, live & dry-run workflows, HITL resume, MCP & Mobile PWA setup
 - **[Configuration Reference](docs/configuration.md)** — Exhaustive schemas for `models.yaml`, `sandbox.yaml`, `governance.yaml`, `benchmarks.yaml`, task JSON, env vars, storage backends, and API/MCP endpoints
-- **[Current Limitations](docs/limitations.md)** — Known `v2.1.0` constraints and workarounds
+- **[Current Limitations](docs/limitations.md)** — Known `v2.2.0` constraints and workarounds
 - **[CLI Manpage (`batuta(1)`)](docs/man/batuta.1)** — View locally with `man docs/man/batuta.1`
 
 ---
 
-## Core Capabilities (`v2.1.0`)
+## Core Capabilities (`v2.2.0`)
 
 ### 1. Provider-Agnostic N-Tier Model Gateway & Metered Streaming Proxy
 - **N-Tier Model Registry** (`src/batuta/gateway/model_registry.py`, `config/models.yaml`):
@@ -34,24 +34,23 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
   - Supports `docker` (gVisor `runsc` with automatic fallback, read-only `/workspace/.git:ro` mount, host-UID alignment, `GOTMPDIR`/`CARGO_TARGET_DIR` inside `/home/batuta` tmpfs while keeping `/tmp:noexec`), `arapuca_vm`, and `arapuca_process` with `--network=none`, `--read-only`, `--cap-drop=ALL`, and persistent container reuse.
   - Pluggable `CodingWorkerAdapter` (`coding_worker: auto` defaults to `aider` with automatic `native_patch` fallback, plus `custom_cli` YAML templates for OpenCode/Claude/Codex and `batuta.coding_workers` entry-point plugins).
   - Multi-toolchain build profiles (`python`, `node`, `rust`, `go`, `polyglot`) managed via `batuta sandbox build` and `batuta sandbox inspect`.
-- **Auto-Detected Polyglot Verification, Polyglot SAST & Multi-Forge VCS** (`src/batuta/verification/`, `src/batuta/scanner/`, `src/batuta/vcs/`):
-  - Auto-detects `Cargo.toml`, `go.mod`, `package.json`/`tsconfig.json`, and `pyproject.toml` toolchains across `BUILD -> LINTER -> GITLEAKS_SECRETS -> SEMGREP_SAST -> UNIT_TESTS -> INTEGRATION_TESTS`.
-  - Polyglot SAST rules (Python, TypeScript/JavaScript, Go, Rust) with directory-stratified sampling, `--enable-cli-scanners`, and incremental `--since <git-ref>` scanning.
-  - Native REST PR/MR & issue publishing plus inbound signed webhooks (`/webhooks/github`, `/webhooks/gitlab`, `/webhooks/forgejo`) with neutralized host Git flags (`core.hooksPath=/dev/null`, `core.fsmonitor=false`).
+- **Auto-Detected Polyglot Monorepo Verification, Polyglot SAST & Multi-Forge VCS** (`src/batuta/verification/`, `src/batuta/scanner/`, `src/batuta/vcs/`):
+  - Target-aware monorepo detection (`Cargo.toml`, `go.mod`, `package.json`/`tsconfig.json` with `pnpm`/`yarn`/`bun`/`npm`, and `pyproject.toml`/`setup.py`/`requirements.txt`) across `BUILD -> LINTER -> GITLEAKS_SECRETS -> SEMGREP_SAST -> UNIT_TESTS -> INTEGRATION_TESTS`.
+  - Multi-arch (`amd64`/`arm64`) SHA-256 checksummed & pinned `Dockerfile.sandbox`, polyglot SAST rules with `--since <git-ref>` scanning, native GitHub/GitLab/Forgejo REST publishing + webhooks, and universal `safe_host_git_cmd` isolation.
 
 ### 4. Bounded Multi-Agent Deliberation, Autonomous Discovery & Continuous Worker
 - **Bounded 6-Turn Deliberation & Concurrent Peer Review** (`src/batuta/deliberation/`):
   - `LeadArchitectAgent`, `QATestStrategistAgent`, and `SecurityStandardsAuditorAgent` produce signed `ImplementationSpec`, `TestPlan`, and `AuditVerdict` artifacts before coding, followed by concurrent Security + QA post-implementation diff review with 2-strike veto escalation.
 - **Unified Async LangGraph Engine, Pooled PostgreSQL & Worker Leases** (`src/batuta/graph/`, `src/batuta/storage/`):
   - Single `build_workflow_graph(deps, checkpointer, options=WorkflowOptions(...))` engine backed by zero-setup WAL-mode `SqliteCheckpointSaver` (`.batuta/checkpoints.db`)—or pooled multi-host PostgreSQL (`psycopg_pool.ConnectionPool`, end-to-end `AsyncPostgresSaver`, `FOR UPDATE SKIP LOCKED` `PostgresBacklogStore` with heartbeat leases & stale zombie reaping, SQL-aggregated `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay).
-- **Continuous Worker & Zero-Config CLI UX** (`src/batuta/cli.py`, `src/batuta/cli_diagnostics.py`, `src/batuta/defaults/`):
-  - Bundled default YAML configs let you run `batuta init`, `batuta doctor`, `batuta fix "<prompt>"`, `batuta status`, `batuta worker`, and `batuta serve --with-worker` in any external repository without manual YAML copying.
+- **Continuous Parallel Worker, Storage Retention & Zero-Config CLI UX** (`src/batuta/cli.py`, `src/batuta/cli_diagnostics.py`, `src/batuta/logging_config.py`):
+  - Bundled default YAML configs let you run `batuta init`, `batuta doctor` (checking configured sandbox image, `coding_worker`, multi-VCS tokens & live PostgreSQL `SELECT 1`), `batuta fix "<prompt>"` (with live stderr step streaming & `--verbose`/`--quiet`), `batuta status`, `batuta gc --older-than-days 30`, `batuta worker --concurrency N` (default `min(N/2, 4)` with exponential backoff retries), and `batuta serve --with-worker` in any external repository.
 
-### 5. Enterprise Governance, Cryptographic Reviewer Tokens, MCP & Live Mobile PWA
-- **Circuit Breakers, Policies & Signed Reviewer Tokens** (`src/batuta/governance/`):
-  - Hard per-ticket token/USD/wall-time and daily spend circuit breakers, pre-flight & post-patch HITL policy gates, `webhook_secret_env` signed alerts + `ntfy` push notifications, immutable SHA-256 audit attestations, and HMAC-SHA256 signed reviewer tokens (`btk.*` via `batuta token issue`) preventing reviewer identity spoofing.
-- **MCP Control Server & XSS-Hardened Live Mobile PWA** (`src/batuta/mcp_server/`, `src/batuta/dashboard/`):
-  - JSON-RPC 2.0 MCP over `stdio` (`batuta mcp-stdio`) and authenticated HTTP/SSE (`batuta serve`) with non-blocking async HITL resumes (`asyncio.to_thread`), live pub/sub `/sse`, expandable unified Diff & Spec drawer (`/api/v1/tickets/{id}/audit-bundle`), `?thread=` push deep-link focus, and Backlog & Workers preemption controls.
+### 5. Enterprise Governance, Async OTLP/Langfuse Telemetry, MCP & Cookie-Auth Mobile PWA
+- **Full-Diff Policies, Circuit Breakers & Async Exporters** (`src/batuta/governance/`, `src/batuta/telemetry/`):
+  - Evaluates HITL policies and SHA-256 `diff_sha256` attestations over complete untruncated diffs + all workspace changed files (detecting `ALTER TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `DROP INDEX`, `op.drop_column`), enforces daily spend breakers across scanner & triage, and exports spans off-thread via batched `OtlpHttpSpanExporter`, `LangfuseHttpExporter`, and `JsonlFileExporter`.
+- **Rate-Limited MCP Control Server & Cookie-Auth Live Mobile PWA** (`src/batuta/mcp_server/`, `src/batuta/dashboard/`):
+  - JSON-RPC 2.0 MCP over `stdio` (`batuta mcp-stdio`) and per-IP rate-limited HTTP/SSE (`batuta serve`) with `HttpOnly; SameSite=Strict` cookie sessions (`; Secure` behind HTTPS proxies), live SSE status badge + `worker_cycle_complete` refresh, per-role telemetry breakdown, Service Worker `/sse` bypass, and expandable unified Diff & Spec drawer.
 - **Routing Benchmarks (`batuta benchmark --live`)** (`src/batuta/benchmark/`):
   - Evaluates N-tier routing profiles in simulated or live sandbox replay mode and exports recommended `agent_overrides` YAML (`--write-overrides`).
 

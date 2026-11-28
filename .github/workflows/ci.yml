@@ -57,3 +57,40 @@ jobs:
             --build-arg PROFILE=python \
             -t batuta-sandbox:ci \
             docker/
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: batuta
+          POSTGRES_PASSWORD: batuta_ci_password
+          POSTGRES_DB: batuta_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U batuta -d batuta_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Batuta with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run live PostgreSQL 16 integration suite
+        env:
+          BATUTA_TEST_POSTGRES_DSN: postgresql://batuta:batuta_ci_password@127.0.0.1:5432/batuta_test
+        run: |
+          pytest -v -W error::pytest.PytestCollectionWarning tests/test_postgres_live_integration.py
