@@ -420,3 +420,68 @@ async def test_default_worker_concurrency_parallel_pool_and_retry_backoff(
     assert r2 is not None and r2["queue_status"] == "FAILED"
     failed_t = backlog.get_ticket("PERMFAIL-1")
     assert failed_t is not None and failed_t.status == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_worker_cancellation_releases_ticket_worker_fencing_and_backoff_track_a(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    backlog = BacklogStore(tmp_path / "race_backlog.db")
+    registry = ModelRegistry("config/models.yaml")
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog,
+        triage_router=TriageRouterAgent(registry, dry_run=True),
+        worker_id="worker-A",
+        max_retries=2,
+        retry_base_delay_seconds=30.0,
+    )
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="CANCEL-1",
+            source="HUMAN_CLI",
+            title="Cancellable ticket",
+            description="Must return to QUEUED on worker shutdown",
+            repo_url=str(tmp_path),
+            target_files=["src/c.py"],
+            labels=["type:feature"],
+        )
+    )
+
+    started = asyncio.Event()
+
+    class _SlowGraph:
+        async def ainvoke(self, inp, config=None):
+            del inp, config
+            started.set()
+            await asyncio.sleep(10.0)
+            return {"pr_url": "never"}
+
+    worker_task = asyncio.create_task(
+        run_worker_loop(scheduler, _SlowGraph(), poll_interval=0.01, max_cycles=1, concurrency=1)
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    worker_task.cancel()
+    await worker_task
+
+    released = backlog.get_ticket("CANCEL-1")
+    assert released is not None
+    assert released.status == "QUEUED"
+    assert released.claimed_by is None
+
+    # Worker fencing prevents stale worker-A from clobbering worker-B's active lease
+    claimed = backlog.claim_next_runnable(worker_id="worker-B")
+    assert claimed is not None
+    backlog.update_status("CANCEL-1", "FAILED", expected_worker_id="worker-A")
+    still_owned = backlog.get_ticket("CANCEL-1")
+    assert still_owned is not None
+    assert still_owned.status == "IN_PROGRESS"
+    assert still_owned.claimed_by == "worker-B"
+
+    # Track-A ticket in future retry backoff does not falsely trigger Track-B preemption
+    requeued, _ = backlog.schedule_retry(
+        "CANCEL-1", delay_seconds=60.0, max_retries=2, expected_worker_id="worker-B"
+    )
+    assert requeued is True
+    assert backlog.has_queued_track_a() is False

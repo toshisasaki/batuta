@@ -263,3 +263,22 @@ def test_triage_records_telemetry_and_honors_custom_governance_policy_patterns(
     assert spans[0].phase == "TRIAGE"
     assert spans[0].agent_role == "triage_router"
     assert spans[0].total_tokens == 400
+
+
+def test_hash_embedder_sign_bit_is_independent_of_bucket_parity() -> None:
+    from batuta.backlog.embeddings import DeterministicHashEmbedder
+
+    emb = DeterministicHashEmbedder(dimensions=256)
+    # Sample many distinct tokens; even-indexed buckets must contain both positive and negative values
+    even_pos = 0
+    even_neg = 0
+    for i in range(200):
+        vec = [0.0] * 256
+        emb._add_feature(vec, f"tok:{i}", 1.0)
+        for idx, val in enumerate(vec):
+            if val != 0.0 and idx % 2 == 0:
+                if val > 0:
+                    even_pos += 1
+                else:
+                    even_neg += 1
+    assert even_pos > 10 and even_neg > 10

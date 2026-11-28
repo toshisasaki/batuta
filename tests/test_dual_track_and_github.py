@@ -113,3 +113,58 @@ def test_github_webhook_hmac_verification_and_label_routing(tmp_path):
     assert bug_res["handled"] is True
     assert bug_res["track"] == "TRACK_B_BUG"
     assert store.get_ticket("GH-102") is not None
+
+    # Re-labeling an already-queued issue updates it instead of self-duplicating
+    relabel_res = sync.handle_webhook_event(
+        "issues",
+        {
+            "action": "labeled",
+            "issue": {
+                "number": 102,
+                "title": "Fix timeout in HTTP helper",
+                "body": "Target files: src/http_client.py",
+                "labels": [
+                    {"name": "type:bug"},
+                    {"name": "agent:queued"},
+                    {"name": "priority:high"},
+                ],
+            },
+        },
+    )
+    assert relabel_res["handled"] is True
+    assert relabel_res["status"] == "QUEUED"
+    t102 = store.get_ticket("GH-102")
+    assert t102 is not None and t102.status == "QUEUED"
+
+    # Re-labeling an IN_PROGRESS ticket does not reset or clobber its active lease
+    store.update_status("GH-102", "IN_PROGRESS")
+    relabel_active = sync.handle_webhook_event(
+        "issues",
+        {
+            "action": "labeled",
+            "issue": {
+                "number": 102,
+                "title": "Fix timeout in HTTP helper",
+                "body": "Target files: src/http_client.py",
+                "labels": [{"name": "type:bug"}, {"name": "agent:queued"}],
+            },
+        },
+    )
+    assert relabel_active["already_tracked"] is True
+    assert relabel_active["status"] == "IN_PROGRESS"
+
+    # GitLab post-merge MR edit (action=update, state=merged) must NOT re-trigger merge sync
+    gl_edit = sync.handle_gitlab_webhook_event(
+        "Merge Request Hook",
+        {
+            "object_kind": "merge_request",
+            "object_attributes": {
+                "iid": 9,
+                "action": "update",
+                "state": "merged",
+                "title": "[GH-102] Fix timeout",
+                "source_branch": "batuta/GH-102",
+            },
+        },
+    )
+    assert gl_edit["handled"] is False

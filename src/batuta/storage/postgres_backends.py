@@ -259,13 +259,17 @@ class PostgresBacklogStore(BacklogStore):
         return ticket
 
     def has_queued_track_a(self) -> bool:
+        now = datetime.now(UTC).isoformat()
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
                 SELECT 1 FROM batuta_backlog_tickets
-                WHERE track = 'TRACK_A_FEATURE' AND status = 'QUEUED'
+                WHERE track = 'TRACK_A_FEATURE'
+                  AND status = 'QUEUED'
+                  AND (next_retry_at IS NULL OR next_retry_at <= %s)
                 LIMIT 1
-                """
+                """,
+                (now,),
             ).fetchone()
             return row is not None
 
@@ -378,20 +382,44 @@ class PostgresBacklogStore(BacklogStore):
         delay_seconds: float,
         *,
         max_retries: int = 3,
+        expected_worker_id: str | None = None,
+        restore_status: TicketQueueStatus = "QUEUED",
     ) -> tuple[bool, int]:
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         next_at = (now_dt + timedelta(seconds=max(0.0, float(delay_seconds)))).isoformat()
+        requeue_status: TicketQueueStatus = (
+            "PAUSED_PREEMPTED" if restore_status == "PAUSED_PREEMPTED" else "QUEUED"
+        )
         with self._pg_connect() as conn:
             row = conn.execute(
-                "SELECT retry_count FROM batuta_backlog_tickets WHERE ticket_id = %s FOR UPDATE",
+                "SELECT retry_count, claimed_by FROM batuta_backlog_tickets WHERE ticket_id = %s FOR UPDATE",
                 (ticket_id,),
             ).fetchone()
+            if (
+                expected_worker_id is not None
+                and row is not None
+                and row.get("claimed_by") is not None
+                and row.get("claimed_by") != expected_worker_id
+            ):
+                conn.commit()
+                return False, int(row.get("retry_count") or 0)
             current_retries = int(row["retry_count"] or 0) if row else 0
             new_retries = current_retries + 1
             requeued = new_retries <= max_retries
+            where_clause = "WHERE ticket_id = %s"
+            params: list[Any] = [
+                requeue_status if requeued else "FAILED",
+                new_retries,
+                next_at if requeued else None,
+                now_iso,
+                ticket_id,
+            ]
+            if expected_worker_id is not None:
+                where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+                params.append(expected_worker_id)
             conn.execute(
-                """
+                f"""
                 UPDATE batuta_backlog_tickets
                 SET status = %s,
                     retry_count = %s,
@@ -401,24 +429,23 @@ class PostgresBacklogStore(BacklogStore):
                     heartbeat_at = NULL,
                     prior_status_before_claim = NULL,
                     updated_at = %s
-                WHERE ticket_id = %s
+                {where_clause}
                 """,
-                (
-                    "QUEUED" if requeued else "FAILED",
-                    new_retries,
-                    next_at if requeued else None,
-                    now_iso,
-                    ticket_id,
-                ),
+                tuple(params),
             )
             conn.commit()
             return requeued, new_retries
 
-    def mark_preempted(self, ticket_id: str) -> None:
+    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> None:
         now = datetime.now(UTC).isoformat()
+        where_clause = "WHERE ticket_id = %s"
+        params: list[Any] = [now, ticket_id]
+        if expected_worker_id is not None:
+            where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+            params.append(expected_worker_id)
         with self._pg_connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE batuta_backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
                     preempted_count = preempted_count + 1,
@@ -427,9 +454,9 @@ class PostgresBacklogStore(BacklogStore):
                     heartbeat_at = NULL,
                     prior_status_before_claim = NULL,
                     updated_at = %s
-                WHERE ticket_id = %s
+                {where_clause}
                 """,
-                (now, ticket_id),
+                tuple(params),
             )
             conn.commit()
 
@@ -438,12 +465,19 @@ class PostgresBacklogStore(BacklogStore):
         ticket_id: str,
         status: TicketQueueStatus,
         pr_url: str | None = None,
+        *,
+        expected_worker_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        where_clause = "WHERE ticket_id = %s"
         with self._pg_connect() as conn:
             if pr_url is not None:
+                params: list[Any] = [status, pr_url, now, ticket_id]
+                if expected_worker_id is not None:
+                    where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+                    params.append(expected_worker_id)
                 conn.execute(
-                    """
+                    f"""
                     UPDATE batuta_backlog_tickets
                     SET status = %s,
                         pr_url = %s,
@@ -452,13 +486,17 @@ class PostgresBacklogStore(BacklogStore):
                         heartbeat_at = NULL,
                         prior_status_before_claim = NULL,
                         updated_at = %s
-                    WHERE ticket_id = %s
+                    {where_clause}
                     """,
-                    (status, pr_url, now, ticket_id),
+                    tuple(params),
                 )
             else:
+                params = [status, now, ticket_id]
+                if expected_worker_id is not None:
+                    where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+                    params.append(expected_worker_id)
                 conn.execute(
-                    """
+                    f"""
                     UPDATE batuta_backlog_tickets
                     SET status = %s,
                         claimed_by = NULL,
@@ -466,9 +504,9 @@ class PostgresBacklogStore(BacklogStore):
                         heartbeat_at = NULL,
                         prior_status_before_claim = NULL,
                         updated_at = %s
-                    WHERE ticket_id = %s
+                    {where_clause}
                     """,
-                    (status, now, ticket_id),
+                    tuple(params),
                 )
             conn.commit()
 

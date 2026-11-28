@@ -49,6 +49,8 @@ class BacklogDeduplicator:
         max_sim = 0.0
 
         for existing in existing_tickets:
+            if existing.ticket_id == item.ticket_id:
+                continue
             if existing.status in ("MERGED", "DUPLICATE", "FAILED"):
                 continue
 

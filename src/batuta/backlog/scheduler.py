@@ -153,18 +153,25 @@ class DualTrackScheduler:
         result_state: dict[str, Any],
     ) -> dict[str, Any]:
         if self._is_preemption_interrupt(result_state):
-            self.backlog_store.mark_preempted(ticket.ticket_id)
+            self.backlog_store.mark_preempted(ticket.ticket_id, expected_worker_id=self.worker_id)
             outcome_status = "PAUSED_PREEMPTED"
         elif "__interrupt__" in result_state:
-            self.backlog_store.update_status(ticket.ticket_id, "ESCALATED_HITL")
+            self.backlog_store.update_status(
+                ticket.ticket_id, "ESCALATED_HITL", expected_worker_id=self.worker_id
+            )
             outcome_status = "ESCALATED_HITL"
         elif result_state.get("pr_url"):
             self.backlog_store.update_status(
-                ticket.ticket_id, "PR_READY", pr_url=result_state["pr_url"]
+                ticket.ticket_id,
+                "PR_READY",
+                pr_url=result_state["pr_url"],
+                expected_worker_id=self.worker_id,
             )
             outcome_status = "PR_READY"
         else:
-            self.backlog_store.update_status(ticket.ticket_id, "FAILED")
+            self.backlog_store.update_status(
+                ticket.ticket_id, "FAILED", expected_worker_id=self.worker_id
+            )
             outcome_status = "FAILED"
 
         return {
@@ -223,9 +230,17 @@ class DualTrackScheduler:
             try:
                 while True:
                     await asyncio.sleep(hb_interval)
-                    await asyncio.to_thread(
-                        self.backlog_store.heartbeat_ticket, ticket.ticket_id, self.worker_id
-                    )
+                    try:
+                        await asyncio.to_thread(
+                            self.backlog_store.heartbeat_ticket, ticket.ticket_id, self.worker_id
+                        )
+                    except Exception as hb_exc:
+                        logger.warning(
+                            "Transient heartbeat error for %s (worker=%s): %s",
+                            ticket.ticket_id,
+                            self.worker_id,
+                            hb_exc,
+                        )
             except asyncio.CancelledError:
                 pass
 
@@ -235,14 +250,43 @@ class DualTrackScheduler:
                 result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
             else:
                 result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+        except asyncio.CancelledError:
+            restore: TicketQueueStatus = (
+                "PAUSED_PREEMPTED" if prior_status == "PAUSED_PREEMPTED" else "QUEUED"
+            )
+            try:
+                self.backlog_store.update_status(
+                    ticket.ticket_id, restore, expected_worker_id=self.worker_id
+                )
+            except Exception as rel_exc:
+                logger.warning(
+                    "Failed to release cancelled ticket %s back to %s: %s",
+                    ticket.ticket_id,
+                    restore,
+                    rel_exc,
+                )
+            raise
         except Exception as exc:
             delay = self.retry_base_delay_seconds * (2**ticket.retry_count)
-            requeued, attempts = await asyncio.to_thread(
-                self.backlog_store.schedule_retry,
-                ticket.ticket_id,
-                delay,
-                max_retries=self.max_retries,
-            )
+            requeued = False
+            attempts = ticket.retry_count + 1
+            try:
+                requeued, attempts = await asyncio.to_thread(
+                    self.backlog_store.schedule_retry,
+                    ticket.ticket_id,
+                    delay,
+                    max_retries=self.max_retries,
+                    expected_worker_id=self.worker_id,
+                    restore_status=(
+                        "PAUSED_PREEMPTED" if prior_status == "PAUSED_PREEMPTED" else "QUEUED"
+                    ),
+                )
+            except Exception as db_exc:
+                logger.warning(
+                    "Failed to record retry for %s after worker error: %s",
+                    ticket.ticket_id,
+                    db_exc,
+                )
             logger.warning(
                 "Worker execution failed for %s (attempt %d/%d, requeued=%s): %s",
                 ticket.ticket_id,
@@ -266,9 +310,24 @@ class DualTrackScheduler:
             hb_task.cancel()
             await asyncio.gather(hb_task, return_exceptions=True)
 
-        return await asyncio.to_thread(
-            self._finalize_ticket_outcome, ticket, prior_status, result_state
-        )
+        try:
+            return await asyncio.to_thread(
+                self._finalize_ticket_outcome, ticket, prior_status, result_state
+            )
+        except Exception as fin_exc:
+            logger.warning(
+                "Failed to finalize ticket %s outcome in store: %s", ticket.ticket_id, fin_exc
+            )
+            return {
+                "ticket_id": ticket.ticket_id,
+                "track": ticket.track,
+                "priority_score": ticket.priority_score,
+                "resumed_from_preemption": prior_status == "PAUSED_PREEMPTED",
+                "queue_status": "FAILED",
+                "error": str(fin_exc),
+                "pr_url": result_state.get("pr_url"),
+                "state": result_state,
+            }
 
     async def arun_next_ticket(self, graph: Any) -> dict[str, Any] | None:
         """Async ticket runner compatible with async-only checkpointers like AsyncPostgresSaver."""
@@ -303,10 +362,16 @@ async def run_worker_loop(
     in_flight: set[asyncio.Task[dict[str, Any]]] = set()
     try:
         while max_cycles is None or len(outcomes) < max_cycles:
-            await asyncio.to_thread(
-                scheduler.backlog_store.reap_stale_leases,
-                lease_ttl_seconds=scheduler.lease_ttl_seconds,
-            )
+            if len(in_flight) < slots and (
+                max_cycles is None or len(outcomes) + len(in_flight) < max_cycles
+            ):
+                try:
+                    await asyncio.to_thread(
+                        scheduler.backlog_store.reap_stale_leases,
+                        lease_ttl_seconds=scheduler.lease_ttl_seconds,
+                    )
+                except Exception as reap_exc:
+                    logger.warning("Failed to reap stale worker leases: %s", reap_exc)
             while len(in_flight) < slots and (
                 max_cycles is None or len(outcomes) + len(in_flight) < max_cycles
             ):
@@ -332,10 +397,19 @@ async def run_worker_loop(
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for finished in done:
-                outcome = finished.result()
+                try:
+                    outcome = finished.result()
+                except asyncio.CancelledError:
+                    continue
+                except Exception as task_exc:
+                    logger.warning("Worker task exited with unhandled error: %s", task_exc)
+                    continue
                 outcomes.append(outcome)
                 if on_cycle_complete is not None:
-                    on_cycle_complete(outcome)
+                    try:
+                        on_cycle_complete(outcome)
+                    except Exception as cb_exc:
+                        logger.warning("on_cycle_complete callback raised error: %s", cb_exc)
     except asyncio.CancelledError:
         pass
     finally:

@@ -1,9 +1,12 @@
 import hashlib
+import logging
 import math
 import re
 from typing import Protocol
 
 import litellm
+
+logger = logging.getLogger(__name__)
 
 _STOPWORDS = frozenset(
     {
@@ -76,7 +79,7 @@ class DeterministicHashEmbedder:
         digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=4).digest()
         val = int.from_bytes(digest, "little")
         bucket = val % self.dimensions
-        sign = 1.0 if (val & 1) == 0 else -1.0
+        sign = 1.0 if ((val >> 16) & 1) == 0 else -1.0
         vec[bucket] += sign * weight
 
     def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]:
@@ -123,6 +126,11 @@ class LiteLLMEmbedder:
                 )
                 if isinstance(emb, list) and emb:
                     return [float(x) for x in emb]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "LiteLLM embedding failed for model %s; falling back to %d-dim hash embedder: %s",
+                self.model,
+                self._fallback.dimensions,
+                exc,
+            )
         return self._fallback.embed(text, file_paths=file_paths)

@@ -93,6 +93,24 @@ class GitHubIssueSync:
                 return {"handled": False, "reason": "Issue labels not tracked by Batuta"}
 
             ticket_id = f"GH-{issue_num}"
+            existing = self.scheduler.backlog_store.get_ticket(ticket_id)
+            if existing is not None and existing.status in (
+                "IN_PROGRESS",
+                "PAUSED_PREEMPTED",
+                "ESCALATED_HITL",
+                "PR_READY",
+                "MERGED",
+            ):
+                return {
+                    "handled": True,
+                    "event": "issues",
+                    "ticket_id": existing.ticket_id,
+                    "track": existing.track,
+                    "status": existing.status,
+                    "priority_score": existing.priority_score,
+                    "preempt_triggered": False,
+                    "already_tracked": True,
+                }
             target_files = extract_target_files_from_body(body)
             item = IncomingWorkItem(
                 ticket_id=ticket_id,
@@ -180,6 +198,25 @@ class GitHubIssueSync:
                 return {"handled": False, "reason": "GitLab issue labels not tracked by Batuta"}
 
             ticket_id = f"GL-{issue_iid}"
+            existing = self.scheduler.backlog_store.get_ticket(ticket_id)
+            if existing is not None and existing.status in (
+                "IN_PROGRESS",
+                "PAUSED_PREEMPTED",
+                "ESCALATED_HITL",
+                "PR_READY",
+                "MERGED",
+            ):
+                return {
+                    "handled": True,
+                    "provider": "gitlab",
+                    "event": "issues",
+                    "ticket_id": existing.ticket_id,
+                    "track": existing.track,
+                    "status": existing.status,
+                    "priority_score": existing.priority_score,
+                    "preempt_triggered": False,
+                    "already_tracked": True,
+                }
             item = IncomingWorkItem(
                 ticket_id=ticket_id,
                 source="GITHUB_ISSUE",
@@ -204,7 +241,8 @@ class GitHubIssueSync:
 
         if kind == "merge_request" or event_type.lower() == "merge request hook":
             state = str(attrs.get("state") or "").lower()
-            if action != "merge" and state != "merged":
+            is_merge_event = action == "merge" or (not action and state == "merged")
+            if not is_merge_event:
                 return {"handled": False, "reason": "GitLab MR not merged"}
             mr_title = str(attrs.get("title") or "")
             source_branch = str(attrs.get("source_branch") or "")

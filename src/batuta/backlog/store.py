@@ -230,13 +230,17 @@ class BacklogStore:
         return ticket
 
     def has_queued_track_a(self) -> bool:
+        now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT 1 FROM backlog_tickets
-                WHERE track = 'TRACK_A_FEATURE' AND status = 'QUEUED'
+                WHERE track = 'TRACK_A_FEATURE'
+                  AND status = 'QUEUED'
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 LIMIT 1
-                """
+                """,
+                (now,),
             ).fetchone()
             return row is not None
 
@@ -364,59 +368,71 @@ class BacklogStore:
         delay_seconds: float,
         *,
         max_retries: int = 3,
+        expected_worker_id: str | None = None,
+        restore_status: TicketQueueStatus = "QUEUED",
     ) -> tuple[bool, int]:
         """Schedules exponential-backoff retry if under max_retries, else marks ticket FAILED."""
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         next_at = (now_dt + timedelta(seconds=max(0.0, float(delay_seconds)))).isoformat()
+        requeue_status: TicketQueueStatus = (
+            "PAUSED_PREEMPTED" if restore_status == "PAUSED_PREEMPTED" else "QUEUED"
+        )
         with self._connect(immediate=True) as conn:
             row = conn.execute(
-                "SELECT retry_count FROM backlog_tickets WHERE ticket_id = ?",
+                "SELECT retry_count, claimed_by FROM backlog_tickets WHERE ticket_id = ?",
                 (ticket_id,),
             ).fetchone()
+            if (
+                expected_worker_id is not None
+                and row is not None
+                and row["claimed_by"] is not None
+                and row["claimed_by"] != expected_worker_id
+            ):
+                return False, int(row["retry_count"] or 0)
             current_retries = (
                 int(row["retry_count"]) if row and row["retry_count"] is not None else 0
             )
             new_retries = current_retries + 1
-            if new_retries <= max_retries:
-                conn.execute(
-                    """
-                    UPDATE backlog_tickets
-                    SET status = 'QUEUED',
-                        retry_count = ?,
-                        next_retry_at = ?,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = ?
-                    WHERE ticket_id = ?
-                    """,
-                    (new_retries, next_at, now_iso, ticket_id),
-                )
-                return True, new_retries
+            requeued = new_retries <= max_retries
+            where_clause = "WHERE ticket_id = ?"
+            params: list[object] = [
+                requeue_status if requeued else "FAILED",
+                new_retries,
+                next_at if requeued else None,
+                now_iso,
+                ticket_id,
+            ]
+            if expected_worker_id is not None:
+                where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+                params.append(expected_worker_id)
             conn.execute(
-                """
+                f"""
                 UPDATE backlog_tickets
-                SET status = 'FAILED',
+                SET status = ?,
                     retry_count = ?,
-                    next_retry_at = NULL,
+                    next_retry_at = ?,
                     claimed_by = NULL,
                     claimed_at = NULL,
                     heartbeat_at = NULL,
                     prior_status_before_claim = NULL,
                     updated_at = ?
-                WHERE ticket_id = ?
+                {where_clause}
                 """,
-                (new_retries, now_iso, ticket_id),
+                tuple(params),
             )
-            return False, new_retries
+            return requeued, new_retries
 
-    def mark_preempted(self, ticket_id: str) -> None:
+    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> None:
         now = datetime.now(UTC).isoformat()
+        where_clause = "WHERE ticket_id = ?"
+        params: list[object] = [now, ticket_id]
+        if expected_worker_id is not None:
+            where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+            params.append(expected_worker_id)
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
                     preempted_count = preempted_count + 1,
@@ -425,9 +441,9 @@ class BacklogStore:
                     heartbeat_at = NULL,
                     prior_status_before_claim = NULL,
                     updated_at = ?
-                WHERE ticket_id = ?
+                {where_clause}
                 """,
-                (now, ticket_id),
+                tuple(params),
             )
 
     def update_status(
@@ -435,12 +451,19 @@ class BacklogStore:
         ticket_id: str,
         status: TicketQueueStatus,
         pr_url: str | None = None,
+        *,
+        expected_worker_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        where_clause = "WHERE ticket_id = ?"
         with self._connect() as conn:
             if pr_url is not None:
+                params: list[object] = [status, pr_url, now, ticket_id]
+                if expected_worker_id is not None:
+                    where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+                    params.append(expected_worker_id)
                 conn.execute(
-                    """
+                    f"""
                     UPDATE backlog_tickets
                     SET status = ?,
                         pr_url = ?,
@@ -449,13 +472,17 @@ class BacklogStore:
                         heartbeat_at = NULL,
                         prior_status_before_claim = NULL,
                         updated_at = ?
-                    WHERE ticket_id = ?
+                    {where_clause}
                     """,
-                    (status, pr_url, now, ticket_id),
+                    tuple(params),
                 )
             else:
+                params = [status, now, ticket_id]
+                if expected_worker_id is not None:
+                    where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+                    params.append(expected_worker_id)
                 conn.execute(
-                    """
+                    f"""
                     UPDATE backlog_tickets
                     SET status = ?,
                         claimed_by = NULL,
@@ -463,9 +490,9 @@ class BacklogStore:
                         heartbeat_at = NULL,
                         prior_status_before_claim = NULL,
                         updated_at = ?
-                    WHERE ticket_id = ?
+                    {where_clause}
                     """,
-                    (status, now, ticket_id),
+                    tuple(params),
                 )
 
     def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
