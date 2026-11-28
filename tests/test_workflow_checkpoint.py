@@ -483,27 +483,35 @@ async def test_create_checkpointer_memory_and_postgres_adapter(monkeypatch):
         assert isinstance(mem_saver, MemorySaver)
 
     setup_called = False
+    pool_conninfo: str | None = None
+
+    class FakeAsyncConnectionPool:
+        def __init__(self, conninfo: str, **kwargs):
+            nonlocal pool_conninfo
+            pool_conninfo = conninfo
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
 
     class FakeAsyncPostgresSaver:
+        def __init__(self, conn):
+            self.conn = conn
+
         async def setup(self):
             nonlocal setup_called
             setup_called = True
 
-        @classmethod
-        def from_conn_string(cls, dsn: str):
-            class _Ctx:
-                async def __aenter__(self_inner):
-                    self_inner._inst = cls()
-                    return self_inner._inst
-
-                async def __aexit__(self_inner, exc_type, exc, tb):
-                    return None
-
-            return _Ctx()
-
     import langgraph.checkpoint.postgres.aio as pg_aio
+    import psycopg_pool
 
+    monkeypatch.setattr(psycopg_pool, "AsyncConnectionPool", FakeAsyncConnectionPool)
     monkeypatch.setattr(pg_aio, "AsyncPostgresSaver", FakeAsyncPostgresSaver)
     async with create_checkpointer("postgresql://user:pass@localhost:5432/batuta") as pg_saver:
         assert isinstance(pg_saver, FakeAsyncPostgresSaver)
+        assert isinstance(pg_saver.conn, FakeAsyncConnectionPool)
+        assert pool_conninfo == "postgresql://user:pass@localhost:5432/batuta"
         assert setup_called is True
