@@ -5,6 +5,7 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 ## Documentation
 
 - **[Documentation Hub](docs/README.md)** — Full index & reading path
+- **[Installation & Deployment Guide](docs/deployment.md)** — 60-second local install, `batuta setup`, Docker Compose + Postgres 16 + Caddy HTTPS, Podman & `systemd`
 - **[Quick Guide (HTML Landing Page)](docs/quick-guide.html)** — Self-contained visual guide to install, run, and customize Batuta
 - **[Architecture, Execution Flow & Threat Model](docs/architecture.md)** — Vision, goals, 6-plane architecture, tech stack, Mermaid flow/sequence diagrams, and STRIDE threat model
 - **[Complete User Guide](docs/user-guide.md)** — Step-by-step installation, zero-config onboarding (`init`, `doctor`, `fix`, `status`), sandbox profiles, live & dry-run workflows, HITL resume, MCP & Mobile PWA setup
@@ -107,38 +108,44 @@ batuta/
 
 ## Quick Start
 
-### Installation
+### 1. Install (Lightweight Core, Optional `[postgres]` / `[all]` Extras)
 ```bash
+# Fast local install via bootstrap script (or `uv tool install .` / `pipx install .`)
+./bootstrap.sh                   # Linux / macOS / WSL2
+# .\scripts\install.ps1          # Windows PowerShell
+
+# Or editable developer install:
 pip install -e ".[dev]"
-# Optional extras:
-pip install -e ".[dev,ag2,mcp,otel]"
+pip install -e ".[dev,postgres]" # Add multi-host PostgreSQL support
+pip install -e ".[all]"          # All optional extras (postgres, ag2, mcp, otel)
 ```
 
-### Zero-Config Onboarding in Any Repository
+### 2. Guided Onboarding & Localhost Dashboard (60 Seconds)
 ```bash
 cd /path/to/your-repo
-batuta init
-batuta doctor
+batuta setup                     # Interactive wizard (.batuta/config/ + .batuta/.env + doctor)
+batuta config show               # Inspect resolved config files, ranks & runtime
 batuta fix "Handle whitespace-only bearer tokens in auth middleware" --dry-run
-batuta status
+batuta approve                   # Interactively inspect diffs & approve/revise/abort HITL interrupts
 ```
 
-### Launch Remote Control Server, Mobile PWA & Background Worker
+### 3. Launch Control Server, Installable Mobile PWA & Background Worker
 ```bash
-export BATUTA_CONTROL_TOKEN="replace-with-strong-token"
-# Issue a signed per-reviewer token (optional when require_signed_reviewer_tokens is enabled):
-batuta token issue --reviewer alice@example.com --role reviewer --ttl-hours 24
+# Loopback auto-generates an ephemeral token if BATUTA_CONTROL_TOKEN is unset and opens the browser:
+batuta serve --with-worker --open --dry-run
 
-# Start HTTP/SSE MCP Server + Mobile PWA + continuous autonomous worker:
-batuta serve --host 127.0.0.1 --port 8765 --with-worker --dry-run
-# Open http://127.0.0.1:8765/ on desktop or mobile browser
+# Production Docker Compose (PostgreSQL 16 + optional Caddy automatic HTTPS):
+cp .env.example .env
+docker compose up -d
+# Or with automatic HTTPS: docker compose --profile tls up -d
 ```
 
-### Sandbox Profiles, Telemetry & Live Benchmarks
+### 4. Shell Completions, Sandbox Profiles & Benchmarks
 ```bash
+eval "$(batuta completion bash)" # Supports bash, zsh, fish, powershell
 batuta sandbox build --profile polyglot --dry-run
-batuta benchmark --live --dry-run --benchmarks-config config/benchmarks.yaml
-batuta telemetry --telemetry-db .batuta/telemetry.db
+batuta benchmark --format text --benchmarks-config config/benchmarks.yaml
+batuta telemetry --format text --telemetry-db .batuta/telemetry.db
 ```
 
 ---

@@ -14,7 +14,8 @@ Teams adopting Batuta in production should still keep the following remaining co
 - **WSL2 `mypy` Performance:** Running `mypy` against a `.venv` mounted over `/mnt/c` (9p) can stall while indexing `site-packages`. Use `mypy --no-site-packages --cache-dir=/tmp/mypy_cache src/batuta/` in WSL2 environments.
 
 ## 2. Remote Control Server & Enterprise Identity
-- **Plaintext HTTP Only (Bring Your Own TLS):** `BatutaControlHttpServer` (`batuta serve`) is a lightweight, DoS-bounded `asyncio` HTTP/1.1 + SSE server without built-in TLS termination. For remote or mobile access outside `127.0.0.1`, place it behind a TLS reverse proxy (Caddy, Nginx, Tailscale Serve, or Cloudflare Tunnel).
+- **Plaintext HTTP Only (Bring Your Own TLS):** `BatutaControlHttpServer` (`batuta serve`) is a lightweight, DoS-bounded `asyncio` HTTP/1.1 + SSE server without built-in TLS termination. For remote or mobile access outside `127.0.0.1`, place it behind a TLS reverse proxy — or launch the included Caddy profile via `docker compose --profile tls up -d` (see [docs/deployment.md](deployment.md)).
+- **PostgreSQL Optional Extra:** Starting with `v2.4.0`, PostgreSQL drivers (`psycopg[binary,pool]` and `langgraph-checkpoint-postgres`) are installed via the optional extra `pip install "batuta[postgres]"` (or `batuta[all]`) so SQLite-only installations stay fast and wheel-free.
 - **HMAC-SHA256 Signed Tokens vs. OIDC/SAML SSO:** `batuta token issue` and `batuta token revoke` provide cryptographic RBAC, `kid` key rotation (`BATUTA_CONTROL_PREVIOUS_TOKEN`), `jti` revocation, and optional `HttpOnly; SameSite=Strict` cookie sessions (`/api/v1/auth/session`), while full OIDC/SAML enterprise IdP federation is left to an upstream authenticating proxy.
 
 ## 3. Static Analysis Depth Without External CLI Scanners

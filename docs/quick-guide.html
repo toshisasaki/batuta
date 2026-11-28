@@ -373,19 +373,15 @@
 
       <div class="code-wrap">
         <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-        <pre><code># Clone and create a virtual environment
-git clone https://github.com/&lt;your-org&gt;/batuta.git
-cd batuta
-python3 -m venv .venv &amp;&amp; source .venv/bin/activate
+        <pre><code># One-command local install (auto-detects uv / pipx / python3 -m venv)
+./bootstrap.sh                   # Linux / macOS / WSL2
+# .\scripts\install.ps1          # Windows PowerShell
 
-# Install Batuta (+ dev tools and optional AG2 / MCP / OpenTelemetry extras)
+# Or install directly with pip (lightweight SQLite core; optional [postgres] / [all]):
 pip install -e ".[dev]"
-# Optional: pip install -e ".[dev,ag2,mcp,otel]"
+# Optional PostgreSQL cluster extra: pip install -e ".[dev,postgres]"
 
-# Activate pre-commit secret guard &amp; ruff checks
-git config core.hooksPath .githooks
-
-# Build a hardened offline sandbox image (python, node, rust, go, or polyglot)
+# Build a hardened offline sandbox image (auto-detects Docker or Podman)
 batuta sandbox build --profile polyglot</code></pre>
       </div>
     </section>
@@ -402,23 +398,23 @@ batuta sandbox build --profile polyglot</code></pre>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode(this)">Copy</button>
             <pre><code>cd /path/to/your-project
-batuta init
-batuta doctor
+batuta setup
+batuta config show
 batuta fix "Handle whitespace-only tokens" --dry-run
-batuta status</code></pre>
+batuta approve</code></pre>
           </div>
         </div>
 
         <div class="card">
-          <div class="tag">Step B — Signed Tokens, PWA &amp; Worker</div>
+          <div class="tag">Step B — Localhost Auto-Token, PWA &amp; Docker Compose</div>
           <h3>Launch Control Server + Live Worker</h3>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-            <pre><code>export BATUTA_CONTROL_TOKEN="replace-with-strong-secret"
-batuta token issue --reviewer alice@org --ttl-hours 24
+            <pre><code># Loopback auto-generates a token &amp; opens the installable Mobile PWA:
+batuta serve --with-worker --open --dry-run
 
-# Start HTTP/SSE MCP Server + Mobile PWA + Worker
-batuta serve --host 127.0.0.1 --port 8765 --with-worker --dry-run</code></pre>
+# Or deploy Postgres 16 + Batuta + automatic Caddy HTTPS:
+cp .env.example .env &amp;&amp; docker compose --profile tls up -d</code></pre>
           </div>
         </div>
       </div>
@@ -481,9 +477,11 @@ batuta benchmark --live --dry-run --write-overrides recommended_overrides.yaml</
           </tr>
         </thead>
         <tbody>
-          <tr><td><code>batuta init</code> / <code>batuta doctor</code></td><td>Scaffold <code>.batuta/</code> configs &amp; memory, and verify Git, LLM keys, Docker, VCS, and storage</td></tr>
+          <tr><td><code>batuta setup</code> / <code>batuta init</code> / <code>batuta doctor</code></td><td>Interactive setup wizard (writes <code>.batuta/config/</code> &amp; <code>.batuta/.env</code>) and pre-flight checks</td></tr>
+          <tr><td><code>batuta config show</code></td><td>Inspect resolved config paths (<code>explicit</code> vs <code>.batuta/config</code> vs bundled defaults), tiers &amp; runtime</td></tr>
           <tr><td><code>batuta fix "&lt;prompt&gt;"</code></td><td>Run an ad-hoc governed fix without a task JSON (auto-discovers target files &amp; toolchain)</td></tr>
-          <tr><td><code>batuta status</code></td><td>Inspect pending HITL interrupts (with copy-paste resume commands), queue, budget &amp; memory</td></tr>
+          <tr><td><code>batuta approve</code> / <code>batuta status</code></td><td>Interactively inspect unified diffs &amp; approve/revise/abort paused HITL interrupts in the terminal</td></tr>
+          <tr><td><code>batuta completion bash|zsh|fish|powershell</code></td><td>Emit zero-dependency shell tab-completion scripts dynamically from the CLI parser</td></tr>
           <tr><td><code>batuta run --task-file &lt;json&gt;</code></td><td>Execute a task through the LangGraph workflow (persisted in <code>.batuta/checkpoints.db</code>)</td></tr>
           <tr><td><code>batuta resume --thread-id &lt;id&gt; --decision ...</code></td><td>Submit <code>APPROVE</code>, <code>REVISE</code>, or <code>ABORT</code> to a paused HITL thread (records SHA-256 attestation)</td></tr>
           <tr><td><code>batuta worker</code> / <code>batuta worker-once</code></td><td>Drain Track A/B tickets in parallel (<code>--concurrency</code>, default <code>min(N/2, 4)</code>) with exponential retry backoff</td></tr>

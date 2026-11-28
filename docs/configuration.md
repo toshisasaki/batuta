@@ -246,6 +246,9 @@ Passed to `batuta run --task-file <path>`:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_HEADERS` | `telemetry.exporters` | Auto-enables async batched OTLP `/v1/traces` HTTP export with custom headers |
 | `LANGFUSE_HOST` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | `telemetry.exporters` | Auto-enables async batched Langfuse generation ingestion |
 | `BATUTA_TEST_POSTGRES_DSN` | `tests/test_postgres_live_integration.py` | Enables live PostgreSQL integration tests (automatically run in CI against `postgres:16`) |
+| `BATUTA_NO_DOTENV` | `env_loader` | Set to `1` to disable automatic `.batuta/.env` and `.env` loading at CLI startup |
+| `BATUTA_REVIEWER` | `cli_diagnostics` | Default reviewer identity for `batuta approve` when `git config user.email` is unset |
+| `NO_COLOR` / `FORCE_COLOR` | `cli_style` | Standard terminal color controls (`NO_COLOR=1` disables ANSI colors; `FORCE_COLOR=1` forces them) |
 
 ---
 

@@ -3,6 +3,7 @@
 batuta \- Autonomous Multi-Agent Software Engineering Platform CLI
 .SH SYNOPSIS
 .B batuta
+.RB [ \-V | \-\-version ]
 .RB [ \-v | \-\-verbose ]
 .RB [ \-q | \-\-quiet ]
 .I command
@@ -28,13 +29,56 @@ and
 .I .batuta/knowledge/
 scaffolding inside a repository and append
 .I .batuta/*.db*
+and
+.I .batuta/.env
 to
 .IR .gitignore .
 Accepts
 .BR "\-\-repo PATH" ,
 .BR \-\-force ,
+.BR \-i | \-\-interactive ,
 and
 .BR "\-\-format {text,json}" .
+.TP
+.B setup
+Guided interactive setup wizard (alias for
+.BR "batuta init \-i" )
+that detects Ollama/API keys, Docker/Podman, and repo language, writes tailored
+configs and a
+.I 0600
+.I .batuta/.env
+file, and optionally runs
+.BR "batuta doctor" .
+.TP
+.B config show
+Print resolved paths and sources
+.RI ( explicit ,
+.IR "repo (.batuta/config)" ,
+or
+.IR "bundled default" )
+for all YAML config files, configured N-tier model ranks, coding worker, container
+runtime, and circuit-breaker limits. Accepts
+.BR "\-\-format {text,json}" .
+.TP
+.B approve
+Interactively inspect unified diffs and summaries of paused HITL interrupts in
+the terminal and submit
+.BR APPROVE ,
+.BR REVISE ,
+or
+.BR ABORT
+decisions. Accepts
+.BR "\-\-thread\-id ID" ,
+.BR "\-\-reviewer IDENTITY"
+(defaults to
+.I git config user.email
+or OS user),
+.BR "\-\-format {text,json}" ,
+and workflow/storage options.
+.TP
+.B completion bash | zsh | fish | powershell
+Generate a zero-dependency shell tab-completion script introspected directly
+from the Batuta CLI parser.
 .TP
 .B doctor
 Run non-destructive pre-flight diagnostics (Git worktree, LLM provider keys &
@@ -239,9 +283,12 @@ Accepts
 .BR "\-\-port PORT" ,
 .BR "\-\-auth\-token TOKEN" ,
 .BR \-\-with\-worker ,
+.BR \-\-open ,
 .BR "\-\-concurrency N" ,
 .BR "\-\-poll\-interval SECONDS" ,
-and storage/config options.
+and storage/config options. On loopback hosts without a configured token, an
+ephemeral token is auto-generated and printed to stderr; non-loopback binds
+require an explicit token.
 .SH ENVIRONMENT
 .TP
 .B GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY

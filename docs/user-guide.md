@@ -35,12 +35,17 @@ source .venv/bin/activate      # Linux / macOS / WSL2
 ### Step 2: Install Batuta
 
 ```bash
-# Core + development/testing tools (ruff, mypy, pytest)
+# Lightweight core + development/testing tools (SQLite built-in; no Postgres C build required)
 pip install -e ".[dev]"
 
-# Optional extras: AG2 deliberation adapter, MCP SDK, OpenTelemetry SDK
-pip install -e ".[dev,ag2,mcp,otel]"
+# Add PostgreSQL multi-host support:
+pip install -e ".[dev,postgres]"
+
+# Or install all optional extras (postgres, ag2, mcp, otel):
+pip install -e ".[dev,all]"
 ```
+
+> **Tip:** For one-command setup with `uv` / `pipx` / Docker Compose + Caddy HTTPS, see the dedicated [Installation & Deployment Guide](deployment.md).
 
 ### Step 3: Enable Pre-Commit Safety & Lint Hooks
 
@@ -70,20 +75,25 @@ Batuta bundles default YAML configs (`src/batuta/defaults/`), so you can adopt i
 ```bash
 cd /path/to/your-project
 
-# 1. Scaffold .batuta/config/ and .batuta/knowledge/ (and update .gitignore)
-batuta init
+# 1. Guided interactive setup (writes .batuta/config/, .batuta/.env with 0600 perms, updates .gitignore)
+batuta setup          # or non-interactive: batuta init
 
-# 2. Run pre-flight diagnostics (Git, LLM keys/Ollama, Docker, VCS, storage)
+# 2. Verify environment & inspect resolved configs
 batuta doctor
+batuta config show
 
 # 3. Run an ad-hoc governed fix without writing a task.json (auto-discovers target files!)
 batuta fix "Handle whitespace-only bearer tokens in auth middleware" --dry-run
 
-# 4. Inspect pending HITL interrupts, backlog queue, daily budget & memory health
+# 4. Inspect pending HITL interrupts and approve/revise/abort interactively in your terminal
 batuta status
+batuta approve
+
+# 5. Optional: enable shell tab-completion (bash, zsh, fish, powershell)
+eval "$(batuta completion bash)"
 ```
 
-If `batuta fix` touches a governed path (e.g., `auth`, `migrations/`, `pyproject.toml`), it pauses at an HITL interrupt (exit code `2`), persists the checkpoint in `.batuta/checkpoints.db`, and `batuta status` prints the exact copy-paste `batuta resume` command.
+If `batuta fix` touches a governed path (e.g., `auth`, `migrations/`, `pyproject.toml`), it pauses at an HITL interrupt (exit code `2`), persists the checkpoint in `.batuta/checkpoints.db`, and you can review the diff interactively with `batuta approve` (or non-interactively via `batuta resume`).
 
 ---
 
@@ -181,15 +191,16 @@ batuta token issue --reviewer alice@example.com --role reviewer --ttl-hours 24
 ### Launch HTTP/SSE Control Server + Mobile PWA (+ Optional Embedded Worker)
 
 ```bash
-batuta serve --host 127.0.0.1 --port 8765 --with-worker --dry-run
+# Auto-generates an ephemeral localhost token if BATUTA_CONTROL_TOKEN is unset and opens the browser:
+batuta serve --host 127.0.0.1 --port 8765 --with-worker --open --dry-run
 ```
 
-- Open `http://127.0.0.1:8765/` in any desktop or mobile browser.
-- Connect with your `BATUTA_CONTROL_TOKEN` (or signed `btk.*` token) to use:
-  - **Live SSE Auto-Refresh:** Incoming HITL interrupts, decisions, and injected features stream automatically over `/sse`.
-  - **Pending Approvals + Diff & Spec Drawer:** Expand any card to inspect color-coded unified `git diff`, `ImplementationSpec`, and `TestPlan` before approving. Push alerts with `?thread=<id>` automatically scroll to and open the matching card.
-  - **Backlog & Workers:** Inspect Track A / Track B queue order and dispatch a Track B preemption signal.
-  - **Telemetry & Budget / Knowledge Hygiene / Inject Feature.**
+- Open `http://127.0.0.1:8765/` in any desktop or mobile browser (or install it as a PWA via the browser's "Add to Home Screen" / install prompt).
+- Connect with your `BATUTA_CONTROL_TOKEN` (or ephemeral localhost token / signed `btk.*` token) to use:
+  - **Live SSE Auto-Refresh & Unread Badges:** Incoming HITL interrupts, decisions, worker cycles, and backlog counts stream automatically over `/sse` and `/api/v1/overview`.
+  - **Pending Approvals + Diff & Spec Drawer:** Expand any card to inspect color-coded unified `git diff` with clickable file-jump chips, one-click Copy Diff, verification gate badges, `ImplementationSpec`, and `TestPlan`. Two-step confirmations protect Abort and Prune actions.
+  - **Backlog & Active Workers:** View live `IN_PROGRESS` workers, filter/search Track A & Track B queues, and dispatch a Track B preemption signal.
+  - **Telemetry & Budget / Knowledge Hygiene Search / Inject Feature / Light & Dark Theme Toggle.**
 
 ### Stdio MCP Server (Claude Code, Gemini CLI, Codex, IDE Agents)
 
