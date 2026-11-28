@@ -1137,6 +1137,7 @@ class PostgresKnowledgeStore(KnowledgeStore):
         self._loaded_quarantined_ids: set[str] = set()
         self._dirty_ids: set[str] = set()
         self._pruned_ids: set[str] = set()
+        self._lock = threading.RLock()
         if auto_init:
             self._init_db()
             self._load()
@@ -1166,34 +1167,68 @@ class PostgresKnowledgeStore(KnowledgeStore):
             conn.commit()
 
     def _load(self) -> None:
-        self.entries = {}
-        self.quarantined = {}
-        with self._pg_connect() as conn:
-            rows = conn.execute(
-                "SELECT entry_id, state, payload_json FROM batuta_knowledge_entries"
-            ).fetchall()
-        for row in rows:
-            raw_payload = row["payload_json"]
-            data = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
-            entry = KnowledgeEntry(**data)
-            if entry.state == "QUARANTINED":
-                self.quarantined[entry.entry_id] = entry
-            elif entry.state != "PRUNED":
-                self.entries[entry.entry_id] = entry
-        self._loaded_entry_ids = set(self.entries.keys())
-        self._loaded_quarantined_ids = set(self.quarantined.keys())
+        with self._lock:
+            self.entries = {}
+            self.quarantined = {}
+            with self._pg_connect() as conn:
+                rows = conn.execute(
+                    "SELECT entry_id, state, payload_json FROM batuta_knowledge_entries"
+                ).fetchall()
+            for row in rows:
+                raw_payload = row["payload_json"]
+                data = (
+                    json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
+                )
+                entry = KnowledgeEntry(**data)
+                if entry.state == "QUARANTINED":
+                    self.quarantined[entry.entry_id] = entry
+                elif entry.state != "PRUNED":
+                    self.entries[entry.entry_id] = entry
+            self._loaded_entry_ids = set(self.entries.keys())
+            self._loaded_quarantined_ids = set(self.quarantined.keys())
+
+    def refresh(self) -> None:
+        """Reloads latest multi-host knowledge entries from PostgreSQL while keeping local dirty edits."""
+        with self._lock:
+            dirty_entries = {
+                eid: self.entries[eid] for eid in self._dirty_ids if eid in self.entries
+            }
+            dirty_quar = {
+                eid: self.quarantined[eid] for eid in self._dirty_ids if eid in self.quarantined
+            }
+            pruned = set(self._pruned_ids)
+            self._load()
+            for pid in pruned:
+                self.entries.pop(pid, None)
+                self.quarantined.pop(pid, None)
+            for eid, entry in dirty_entries.items():
+                self.entries[eid] = entry
+                self.quarantined.pop(eid, None)
+            for qid, qentry in dirty_quar.items():
+                self.quarantined[qid] = qentry
+                self.entries.pop(qid, None)
+            self._pruned_ids = pruned
+            self._dirty_ids = set(dirty_entries.keys()) | set(dirty_quar.keys())
 
     def save(self) -> None:
-        now = datetime.now(UTC).isoformat()
-        with self._pg_connect() as conn:
-            for pid in self._pruned_ids:
-                conn.execute("DELETE FROM batuta_knowledge_entries WHERE entry_id = %s", (pid,))
+        with self._lock:
+            now = datetime.now(UTC).isoformat()
+            loaded_ids = self._loaded_entry_ids | self._loaded_quarantined_ids
             all_current = list(self.entries.values()) + list(self.quarantined.values())
-            for entry in all_current:
-                if (
-                    entry.entry_id in self._dirty_ids
-                    or entry.entry_id not in self._loaded_entry_ids | self._loaded_quarantined_ids
-                ):
+            to_upsert = [
+                entry
+                for entry in all_current
+                if entry.entry_id in self._dirty_ids or entry.entry_id not in loaded_ids
+            ]
+            if not self._pruned_ids and not to_upsert:
+                return
+            with self._pg_connect() as conn:
+                if self._pruned_ids:
+                    conn.execute(
+                        "DELETE FROM batuta_knowledge_entries WHERE entry_id = ANY(%s)",
+                        (sorted(self._pruned_ids),),
+                    )
+                for entry in to_upsert:
                     conn.execute(
                         """
                         INSERT INTO batuta_knowledge_entries (
@@ -1213,8 +1248,8 @@ class PostgresKnowledgeStore(KnowledgeStore):
                             now,
                         ),
                     )
-            conn.commit()
-        self._loaded_entry_ids = set(self.entries.keys())
-        self._loaded_quarantined_ids = set(self.quarantined.keys())
-        self._dirty_ids.clear()
-        self._pruned_ids.clear()
+                conn.commit()
+            self._loaded_entry_ids = set(self.entries.keys())
+            self._loaded_quarantined_ids = set(self.quarantined.keys())
+            self._dirty_ids.clear()
+            self._pruned_ids.clear()

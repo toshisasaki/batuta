@@ -136,3 +136,46 @@ def test_unreferenced_runs_and_30_day_quarantine_prune(tmp_path):
     assert len(pruned) == 1
     assert pruned[0].action_type == "PRUNE"
     assert "INV-001" not in store.quarantined
+
+
+def test_hydration_suspect_and_unreferenced_runs_persist_across_save_and_reload(tmp_path):
+    kdir = tmp_path / "k"
+    store = KnowledgeStore(kdir)
+    store.entries["INV-PERSIST"] = KnowledgeEntry(
+        entry_id="INV-PERSIST",
+        category="INVARIANT",
+        target_files=["src/core.py"],
+        git_blob_sha="blob-v1",
+        content="Must survive save",
+        state="ACTIVE",
+    )
+    store.entries["INV-TOUCH"] = KnowledgeEntry(
+        entry_id="INV-TOUCH",
+        category="INVARIANT",
+        target_files=["src/other.py"],
+        content="Track unreferenced runs across saves",
+        state="ACTIVE",
+    )
+    store.entries["INV-MULTI"] = KnowledgeEntry(
+        entry_id="INV-MULTI",
+        category="INVARIANT",
+        target_files=["src/a.py", "src/b.py"],
+        git_blob_sha="blob-a",
+        content="Multi-file invariant should not false-suspect on b.py blob",
+        state="ACTIVE",
+    )
+    store.save()
+
+    # Reload from disk (now in _loaded_entry_ids), mutate via hydrate & record_file_touch, and save
+    s2 = KnowledgeStore(kdir)
+    s2.hydrate_for_files(
+        ["src/core.py", "src/a.py", "src/b.py"],
+        current_blob_shas={"src/core.py": "blob-v2", "src/a.py": "blob-a", "src/b.py": "blob-b"},
+    )
+    s2.record_file_touch(["src/other.py"], referenced_entry_ids=[])
+    s2.save()
+
+    s3 = KnowledgeStore(kdir)
+    assert s3.entries["INV-PERSIST"].state == "SUSPECT"
+    assert s3.entries["INV-TOUCH"].unreferenced_runs == 1
+    assert s3.entries["INV-MULTI"].state == "ACTIVE"

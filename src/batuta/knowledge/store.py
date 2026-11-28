@@ -25,29 +25,26 @@ from batuta.vcs.git_safe import safe_host_git_cmd
 def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
     """Cross-platform advisory lock preventing concurrent local KnowledgeStore save races."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+b") as handle:
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "r+b") as handle:
         locked = False
-        try:
-            if os.name == "posix":
-                import fcntl
+        if os.name == "posix":
+            import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        elif os.name == "nt":
+            import msvcrt
+
+            locking_fn = getattr(msvcrt, "locking", None)
+            lk_lock = getattr(msvcrt, "LK_LOCK", None)
+            if locking_fn is not None and lk_lock is not None:
+                handle.seek(0)
+                locking_fn(handle.fileno(), lk_lock, 1)
                 locked = True
-            elif os.name == "nt":
-                import msvcrt
-
-                locking_fn = getattr(msvcrt, "locking", None)
-                lk_lock = getattr(msvcrt, "LK_LOCK", None)
-                if locking_fn is not None and lk_lock is not None:
-                    handle.seek(0)
-                    if handle.tell() == 0:
-                        handle.write(b"\0")
-                        handle.flush()
-                        handle.seek(0)
-                    locking_fn(handle.fileno(), lk_lock, 1)
-                    locked = True
-        except OSError:
-            locked = False
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"\0")
+                    handle.flush()
         try:
             yield
         finally:
@@ -123,7 +120,7 @@ class KnowledgeStore:
     def load_quirks_markdown(self) -> str:
         quirks_path = self.knowledge_dir / "quirks_and_gotchas.md"
         if quirks_path.exists():
-            return quirks_path.read_text().strip()
+            return quirks_path.read_text(encoding="utf-8", errors="replace").strip()
         return ""
 
     @staticmethod
@@ -249,17 +246,20 @@ class KnowledgeStore:
             if not target_set.intersection(entry.target_files):
                 continue
 
-            if current_blob_shas and entry.git_blob_sha:
-                for tf in entry.target_files:
-                    if tf in current_blob_shas and current_blob_shas[tf] != entry.git_blob_sha:
-                        if (
-                            current_ast_hashes is not None
-                            and entry.ast_symbol_hash is not None
-                            and current_ast_hashes.get(tf) == entry.ast_symbol_hash
-                        ):
-                            entry.git_blob_sha = current_blob_shas[tf]
-                        else:
+            if current_blob_shas and entry.git_blob_sha and len(entry.target_files) == 1:
+                tf = entry.target_files[0]
+                if tf in current_blob_shas and current_blob_shas[tf] != entry.git_blob_sha:
+                    if (
+                        current_ast_hashes is not None
+                        and entry.ast_symbol_hash is not None
+                        and current_ast_hashes.get(tf) == entry.ast_symbol_hash
+                    ):
+                        entry.git_blob_sha = current_blob_shas[tf]
+                        self._dirty_ids.add(entry.entry_id)
+                    else:
+                        if entry.state != "SUSPECT":
                             entry.state = "SUSPECT"
+                            self._dirty_ids.add(entry.entry_id)
 
             if entry.state == "ACTIVE":
                 active_matches.append(entry)
@@ -385,9 +385,12 @@ class KnowledgeStore:
             if not touched_set.intersection(entry.target_files):
                 continue
             if entry.entry_id in referenced_set:
-                entry.unreferenced_runs = 0
+                if entry.unreferenced_runs != 0:
+                    entry.unreferenced_runs = 0
+                    self._dirty_ids.add(entry.entry_id)
                 continue
             entry.unreferenced_runs += 1
+            self._dirty_ids.add(entry.entry_id)
             if entry.unreferenced_runs >= 5:
                 actions.append(self.transition_entry(entry.entry_id, mark_suspect=True))
 

@@ -206,3 +206,76 @@ def test_post_merge_curator_indexes_polyglot_ts_go_rust_modules_and_skips_tests(
 
     assert "app/web/auth.test.ts" not in by_target
     assert "src/tests/test_skip.py" not in by_target
+
+
+def test_post_merge_curator_handles_real_two_parent_merge_commit_and_non_ast_files(tmp_path):
+    subprocess.run(["git", "init", "-b", "main", str(tmp_path)], check=True, capture_output=True)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "config.yaml").write_text("mode: v1\n", encoding="utf-8")
+    _git_commit(tmp_path, "base")
+
+    # Create a real feature branch and merge with --no-ff (2-parent merge commit)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "checkout", "-b", "feat/merge-test"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "src" / "config.yaml").write_text("mode: v2\n", encoding="utf-8")
+    (tmp_path / "src" / "merged_mod.py").write_text(
+        "def merged_handler() -> str:\n    return 'ok'\n", encoding="utf-8"
+    )
+    _git_commit(tmp_path, "feature work")
+
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "checkout", "main"], check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "merge",
+            "--no-ff",
+            "feat/merge-test",
+            "-m",
+            "Merge feature branch",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    merge_sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    store = KnowledgeStore(tmp_path / ".batuta" / "knowledge")
+    # Non-AST file with non-empty ast_symbol_hash must NOT falsely validate via vacuous all([])
+    store.entries["INV-YAML"] = KnowledgeEntry(
+        entry_id="INV-YAML",
+        category="INVARIANT",
+        target_files=["src/config.yaml"],
+        ast_symbol_hash="deadbeef12345678",
+        content="YAML schema invariant",
+        state="ACTIVE",
+    )
+    store.save()
+
+    curator = RetrospectiveCuratorAgent(store, dry_run=True)
+    curator.sync_merged_pr(
+        ticket_id="T-REAL-MERGE",
+        repo_path=tmp_path,
+        merge_commit_sha=merge_sha,
+        persist=True,
+    )
+
+    assert store.entries["INV-YAML"].state == "SUSPECT"
+    assert any(
+        e.category == "COMPONENT_BOUNDARY" and "src/merged_mod.py" in e.target_files
+        for e in store.entries.values()
+    )

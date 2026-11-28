@@ -152,6 +152,8 @@ class RetrospectiveCuratorAgent:
                 "--no-commit-id",
                 "--name-status",
                 "-r",
+                "-m",
+                "--first-parent",
                 merge_commit_sha,
             ),
             capture_output=True,
@@ -270,13 +272,11 @@ class RetrospectiveCuratorAgent:
             if not overlap:
                 continue
 
+            ast_overlap = [tf for tf in overlap if tf in ast_hashes]
             ast_unchanged = bool(
                 entry.ast_symbol_hash
-                and all(
-                    ast_hashes.get(tf) == entry.ast_symbol_hash
-                    for tf in overlap
-                    if tf in ast_hashes
-                )
+                and ast_overlap
+                and all(ast_hashes[tf] == entry.ast_symbol_hash for tf in ast_overlap)
             )
             if ast_unchanged:
                 actions.append(self.store.transition_entry(entry_id, validated=True))
