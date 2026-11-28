@@ -237,3 +237,99 @@ def test_doctor_checks_configured_image_coding_worker_vcs_tokens_and_postgres_co
     assert "github" in local_by_name["vcs_provider"]["detail"]
     assert local_by_name["checkpointer_storage"]["status"] == "PASS"
     assert not (clean_repo / ".batuta" / "checkpoints.db").exists()
+
+
+def test_cli_numeric_validation_subcommand_flags_and_failed_exit_code(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import pytest
+
+    from batuta.cli import build_parser
+
+    parser = build_parser()
+
+    # 1. Invalid numeric bounds fail cleanly at argparse time (exit code 2)
+    invalid_invocations = [
+        ["worker", "--concurrency", "0"],
+        ["worker", "--poll-interval", "0"],
+        ["worker", "--max-cycles", "-2"],
+        ["scan", "--max-files", "0"],
+        ["token", "issue", "--reviewer", "alice", "--ttl-hours", "-1"],
+        ["gc", "--older-than-days", "-5"],
+    ]
+    for argv in invalid_invocations:
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(argv)
+        assert exc_info.value.code == 2
+
+    # 2. Subcommand flags parity: --fast-path on resume, --repo/--driver on serve, -q after subcommand
+    res_args = parser.parse_args(
+        ["resume", "--thread-id", "t1", "--decision", "APPROVE", "--reviewer", "bob", "--fast-path"]
+    )
+    assert res_args.fast_path is True
+    srv_args = parser.parse_args(["serve", "--repo", "/tmp/r", "--driver", "docker", "-q"])
+    assert srv_args.repo == "/tmp/r"
+    assert srv_args.driver == "docker"
+    assert srv_args.quiet is True
+    mcp_args = parser.parse_args(["mcp-stdio", "--driver", "arapuca_process", "-v"])
+    assert mcp_args.driver == "arapuca_process"
+    assert mcp_args.verbose is True
+
+    # 3. Workflow finishing with status == "FAILED" (e.g., HITL ABORT) returns exit code 1
+    (tmp_path / "auth.py").write_text(
+        "def verify(tok):\n    return tok == 'ok'\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    monkeypatch.chdir(tmp_path)
+
+    # Touching auth.py triggers pre-flight governance HITL -> exit code 2
+    rc_pause = cli_main(
+        [
+            "fix",
+            "Update auth verify",
+            "--files",
+            "auth.py",
+            "--ticket-id",
+            "FAIL-1",
+            "--dry-run",
+            "--fast-path",
+            "--format",
+            "json",
+        ]
+    )
+    assert rc_pause == 2
+    capsys.readouterr()
+
+    # Resuming with ABORT ends in status == FAILED -> exit code 1
+    rc_abort = cli_main(
+        [
+            "resume",
+            "--thread-id",
+            "batuta-FAIL-1",
+            "--decision",
+            "ABORT",
+            "--reviewer",
+            "alice",
+            "--dry-run",
+            "--fast-path",
+        ]
+    )
+    out_abort = capsys.readouterr().out
+    assert rc_abort == 1
+    assert '"status": "FAILED"' in out_abort

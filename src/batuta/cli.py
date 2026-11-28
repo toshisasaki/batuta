@@ -1,11 +1,15 @@
 import argparse
 import asyncio
+import inspect
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +36,7 @@ from batuta.gateway.model_registry import ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy
 from batuta.governance.auth import ReviewerTokenManager
 from batuta.governance.circuit_breaker import TicketCircuitBreaker
-from batuta.governance.config import load_governance_config
+from batuta.governance.config import GovernanceConfig, load_governance_config
 from batuta.governance.notifications import InterruptNotifier
 from batuta.governance.policies import GovernancePolicyEngine
 from batuta.graph.state import BatutaWorkflowState, HumanApprovalDecision, TaskInput
@@ -58,12 +62,64 @@ from batuta.storage import (
     create_telemetry_store,
 )
 from batuta.telemetry.exporters import build_exporters_from_config
+from batuta.telemetry.store import TelemetryStore
 from batuta.triage.file_finder import discover_relevant_files
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem
 from batuta.vcs.pr_publisher import DraftPRPublisher
 from batuta.verification.gate_runner import VerificationGateRunner
 from batuta.workers.coding_harness import HeadlessCodingHarness
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError("value must be >= 1")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("value must be >= 0")
+    return value
+
+
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError("value must be > 0")
+    return value
+
+
+def _close_runtime_resources(
+    telemetry_store: TelemetryStore | None = None,
+    notifier: InterruptNotifier | None = None,
+) -> None:
+    if telemetry_store is not None:
+        for exp in list(getattr(telemetry_store, "exporters", []) or []):
+            close_fn = getattr(exp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    if notifier is not None:
+        close_fn = getattr(notifier, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _build_deps(
@@ -75,26 +131,29 @@ def _build_deps(
     proxy: ModelGatewayProxy | None,
     preemption: PreemptionCoordinator | None = None,
     governance_config_path: str = "config/governance.yaml",
+    gov_cfg: GovernanceConfig | None = None,
     telemetry_db: str | None = None,
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
 ) -> WorkflowDependencies:
     knowledge_store = create_knowledge_store(knowledge_dir, postgres_dsn=postgres_dsn)
-    gov_cfg = load_governance_config(governance_config_path)
+    effective_gov = gov_cfg or load_governance_config(governance_config_path)
     telemetry_store = create_telemetry_store(
         telemetry_db or ".batuta/telemetry.db",
         postgres_dsn=postgres_dsn,
-        exporters=build_exporters_from_config(gov_cfg.telemetry),
+        exporters=build_exporters_from_config(effective_gov.telemetry),
     )
-    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+    circuit_breaker = TicketCircuitBreaker(effective_gov.circuit_breakers, telemetry_store)
     registry.attach_telemetry(telemetry_store, circuit_breaker)
-    governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    governance_policy = GovernancePolicyEngine(effective_gov.hitl_policies)
     audit_log = create_audit_log(
         audit_db or ".batuta/governance_audit.db", postgres_dsn=postgres_dsn
     )
     notifier = InterruptNotifier(
-        gov_cfg.notifications,
-        dashboard_base_url=f"http://{gov_cfg.control_server.host}:{gov_cfg.control_server.port}",
+        effective_gov.notifications,
+        dashboard_base_url=(
+            f"http://{effective_gov.control_server.host}:{effective_gov.control_server.port}"
+        ),
     )
 
     return WorkflowDependencies(
@@ -128,28 +187,55 @@ def _workflow_options(fast_path: bool = False) -> WorkflowOptions:
     return WorkflowOptions()
 
 
-async def _run_task(args: argparse.Namespace) -> int:
-    raw_task = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
-    task = TaskInput(**raw_task)
-    thread_id = f"batuta-{task.ticket_id}"
-    config = {"configurable": {"thread_id": thread_id}}
+def _build_initial_state(task: TaskInput, thread_id: str) -> BatutaWorkflowState:
+    return {
+        "task": task.model_dump(),
+        "thread_id": thread_id,
+        "sandbox_id": None,
+        "branch_name": f"batuta/{task.ticket_id}",
+        "current_rank": task.initial_rank,
+        "attempt_number": 1,
+        "hydrated_context": None,
+        "patch_result": None,
+        "verification_report": None,
+        "failure_diagnostics": [],
+        "session_annotations": [],
+        "retrospective_report": None,
+        "status": "INGESTED",
+        "pr_url": None,
+    }
 
+
+@asynccontextmanager
+async def _managed_workflow_runtime(
+    args: argparse.Namespace,
+    *,
+    registry: ModelRegistry | None = None,
+    gov_cfg: GovernanceConfig | None = None,
+    preemption: PreemptionCoordinator | None = None,
+    fast_path: bool = False,
+) -> AsyncIterator[tuple[WorkflowDependencies, Any, GovernanceConfig]]:
     proxy_base = (
         Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
     )
     socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-    registry = ModelRegistry(args.models_config)
-
+    effective_registry = registry or ModelRegistry(args.models_config)
+    effective_gov = gov_cfg or load_governance_config(args.governance_config)
+    deps: WorkflowDependencies | None = None
     try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
+        async with ModelGatewayProxy(
+            effective_registry, socket_dir=socket_dir, tcp_port=0
+        ) as proxy:
             deps = _build_deps(
-                registry=registry,
+                registry=effective_registry,
                 sandbox_config=args.sandbox_config,
                 knowledge_dir=args.knowledge_dir,
-                driver=args.driver,
-                dry_run=args.dry_run,
+                driver=getattr(args, "driver", None),
+                dry_run=bool(getattr(args, "dry_run", False)),
                 proxy=proxy,
+                preemption=preemption,
                 governance_config_path=args.governance_config,
+                gov_cfg=effective_gov,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
@@ -160,75 +246,106 @@ async def _run_task(args: argparse.Namespace) -> int:
                 graph = build_workflow_graph(
                     deps,
                     checkpointer=checkpointer,
-                    options=_workflow_options(args.fast_path),
+                    options=_workflow_options(fast_path),
                 )
-                initial_state: BatutaWorkflowState = {
-                    "task": task.model_dump(),
-                    "thread_id": thread_id,
-                    "sandbox_id": None,
-                    "branch_name": f"batuta/{task.ticket_id}",
-                    "current_rank": task.initial_rank,
-                    "attempt_number": 1,
-                    "hydrated_context": None,
-                    "patch_result": None,
-                    "verification_report": None,
-                    "failure_diagnostics": [],
-                    "session_annotations": [],
-                    "retrospective_report": None,
-                    "status": "INGESTED",
-                    "pr_url": None,
-                }
-
-                async for event in graph.astream(initial_state, config=config):
-                    for node_name, node_out in event.items():
-                        status = node_out.get("status") if isinstance(node_out, dict) else None
-                        print(
-                            json.dumps(
-                                {"event": "node_complete", "node": node_name, "status": status}
-                            ),
-                            flush=True,
-                        )
-
-                snapshot = await graph.aget_state(config)
-                if snapshot.next:
-                    interrupts = []
-                    for task_info in getattr(snapshot, "tasks", []) or []:
-                        for intr in getattr(task_info, "interrupts", []) or []:
-                            interrupts.append(getattr(intr, "value", intr))
-                    print(
-                        json.dumps(
-                            {
-                                "event": "hitl_interrupt",
-                                "thread_id": thread_id,
-                                "interrupts": interrupts,
-                            },
-                            indent=2,
-                        )
-                    )
-                    return 2
-
-                values = snapshot.values
-                summary: dict[str, object] = {
-                    "event": "workflow_complete",
-                    "thread_id": thread_id,
-                    "status": values.get("status"),
-                    "pr_url": values.get("pr_url"),
-                    "attempt_number": values.get("attempt_number"),
-                    "current_rank": values.get("current_rank"),
-                    "retrospective_report": values.get("retrospective_report"),
-                }
-                if values.get("deliberation_result"):
-                    summary["deliberation_turns"] = (values.get("deliberation_result") or {}).get(
-                        "turns_used"
-                    )
-                if values.get("peer_review_result"):
-                    summary["peer_review_approved"] = (values.get("peer_review_result") or {}).get(
-                        "approved"
-                    )
-                print(json.dumps(summary, indent=2))
-                return 0
+                yield deps, graph, effective_gov
     finally:
+        if deps is not None:
+            _close_runtime_resources(deps.telemetry_store, deps.notifier)
         shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+def _build_scheduler_stack(
+    args: argparse.Namespace,
+) -> tuple[ModelRegistry, GovernanceConfig, Any, PreemptionCoordinator, DualTrackScheduler]:
+    registry = ModelRegistry(args.models_config)
+    gov_cfg = load_governance_config(args.governance_config)
+    backlog_store = create_backlog_store(
+        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
+    )
+    preemption = PreemptionCoordinator(backlog_store)
+    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=triage_router,
+        preemption=preemption,
+    )
+    return registry, gov_cfg, backlog_store, preemption, scheduler
+
+
+async def _stream_workflow_events(
+    graph: Any,
+    input_obj: Any,
+    config: dict[str, Any],
+    *,
+    json_events: bool = True,
+    quiet: bool = False,
+) -> tuple[Any, list[Any]]:
+    async for event in graph.astream(input_obj, config=config):
+        for node_name, node_out in event.items():
+            status = node_out.get("status") if isinstance(node_out, dict) else None
+            if json_events:
+                print(
+                    json.dumps({"event": "node_complete", "node": node_name, "status": status}),
+                    flush=True,
+                )
+            elif not quiet:
+                suffix = f" ({status})" if status else ""
+                print(f"[batuta] {node_name}{suffix}", file=sys.stderr, flush=True)
+
+    snapshot = await graph.aget_state(config)
+    interrupts: list[Any] = []
+    if snapshot.next:
+        for task_info in getattr(snapshot, "tasks", []) or []:
+            for intr in getattr(task_info, "interrupts", []) or []:
+                interrupts.append(getattr(intr, "value", intr))
+    return snapshot, interrupts
+
+
+async def _run_task(args: argparse.Namespace) -> int:
+    raw_task = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
+    task = TaskInput(**raw_task)
+    thread_id = f"batuta-{task.ticket_id}"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async with _managed_workflow_runtime(args, fast_path=bool(args.fast_path)) as (_, graph, _):
+        snapshot, interrupts = await _stream_workflow_events(
+            graph, _build_initial_state(task, thread_id), config, json_events=True
+        )
+        if snapshot.next:
+            print(
+                json.dumps(
+                    {
+                        "event": "hitl_interrupt",
+                        "thread_id": thread_id,
+                        "interrupts": interrupts,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+
+        values = snapshot.values
+        summary: dict[str, object] = {
+            "event": "workflow_complete",
+            "thread_id": thread_id,
+            "status": values.get("status"),
+            "pr_url": values.get("pr_url"),
+            "attempt_number": values.get("attempt_number"),
+            "current_rank": values.get("current_rank"),
+            "retrospective_report": values.get("retrospective_report"),
+        }
+        if values.get("deliberation_result"):
+            summary["deliberation_turns"] = (values.get("deliberation_result") or {}).get(
+                "turns_used"
+            )
+        if values.get("peer_review_result"):
+            summary["peer_review_approved"] = (values.get("peer_review_result") or {}).get(
+                "approved"
+            )
+        print(json.dumps(summary, indent=2))
+        return 1 if values.get("status") == "FAILED" else 0
 
 
 async def _resume_task(args: argparse.Namespace) -> int:
@@ -244,345 +361,223 @@ async def _resume_task(args: argparse.Namespace) -> int:
     )
     config = {"configurable": {"thread_id": args.thread_id}}
 
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-    registry = ModelRegistry(args.models_config)
-
-    try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=args.driver,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
-            )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                async for event in graph.astream(
-                    Command(resume=decision.model_dump()), config=config
-                ):
-                    for node_name, node_out in event.items():
-                        status = node_out.get("status") if isinstance(node_out, dict) else None
-                        print(
-                            json.dumps(
-                                {"event": "node_complete", "node": node_name, "status": status}
-                            ),
-                            flush=True,
-                        )
-
-                snapshot = await graph.aget_state(config)
-                if snapshot.next:
-                    interrupts = []
-                    for task_info in getattr(snapshot, "tasks", []) or []:
-                        for intr in getattr(task_info, "interrupts", []) or []:
-                            interrupts.append(getattr(intr, "value", intr))
-                    print(
-                        json.dumps(
-                            {
-                                "event": "hitl_interrupt",
-                                "thread_id": args.thread_id,
-                                "interrupts": interrupts,
-                            },
-                            indent=2,
-                        )
-                    )
-                    return 2
-
-                values = snapshot.values
-                print(
-                    json.dumps(
-                        {
-                            "event": "workflow_resumed_complete",
-                            "thread_id": args.thread_id,
-                            "status": values.get("status"),
-                            "pr_url": values.get("pr_url"),
-                            "retrospective_report": values.get("retrospective_report"),
-                        },
-                        indent=2,
-                    )
+    async with _managed_workflow_runtime(
+        args, fast_path=bool(getattr(args, "fast_path", False))
+    ) as (_, graph, _):
+        snapshot, interrupts = await _stream_workflow_events(
+            graph, Command(resume=decision.model_dump()), config, json_events=True
+        )
+        if snapshot.next:
+            print(
+                json.dumps(
+                    {
+                        "event": "hitl_interrupt",
+                        "thread_id": args.thread_id,
+                        "interrupts": interrupts,
+                    },
+                    indent=2,
                 )
-                return 0
-    finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+            )
+            return 2
+
+        values = snapshot.values
+        print(
+            json.dumps(
+                {
+                    "event": "workflow_resumed_complete",
+                    "thread_id": args.thread_id,
+                    "status": values.get("status"),
+                    "pr_url": values.get("pr_url"),
+                    "retrospective_report": values.get("retrospective_report"),
+                },
+                indent=2,
+            )
+        )
+        return 1 if values.get("status") == "FAILED" else 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    gov_cfg = load_governance_config(getattr(args, "governance_config", "config/governance.yaml"))
+    gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
-        getattr(args, "telemetry_db", ".batuta/telemetry.db"),
-        postgres_dsn=getattr(args, "postgres_dsn", None),
+        args.telemetry_db,
+        postgres_dsn=args.postgres_dsn,
         exporters=build_exporters_from_config(gov_cfg.telemetry),
     )
-    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
-    registry.attach_telemetry(telemetry_store, circuit_breaker)
-    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    try:
+        circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+        registry.attach_telemetry(telemetry_store, circuit_breaker)
+        policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
 
-    knowledge_store = create_knowledge_store(
-        args.knowledge_dir, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
-    scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
-    collector = StaticAnalysisCollector(
-        enable_cli_scanners=bool(getattr(args, "enable_cli_scanners", False))
-    )
-    scanner = ScannerAnalyzerAgent(
-        model_registry=registry,
-        knowledge_store=knowledge_store,
-        collector=collector,
-        dry_run=args.dry_run,
-    )
-
-    summary = scanner.scan_repository(
-        args.repo,
-        since_ref=getattr(args, "since", None),
-        max_files=int(getattr(args, "max_files", 200)),
-    )
-    queued_count = 0
-    duplicate_count = 0
-    published_issues: list[int] = []
-
-    for finding in summary.vetted_findings:
-        issue_num: int | None = None
-        if args.publish_github_issues:
-            issue_num = GitHubIssueSync.publish_finding_issue(finding, dry_run=args.dry_run)
-            if issue_num is not None:
-                published_issues.append(issue_num)
-
-        target_files = list(dict.fromkeys(loc.file_path for loc in finding.affected_locations))
-        item = IncomingWorkItem(
-            ticket_id=finding.finding_id,
-            source="AUTONOMOUS_SCANNER",
-            title=finding.title,
-            description=(
-                f"{finding.root_cause_analysis}\n\n"
-                f"Reproduction: {finding.reproduction_hypothesis}\n"
-                f"Fix: {finding.suggested_fix_direction}"
-            ),
-            repo_url=args.repo,
-            target_files=target_files,
-            labels=["type:bug", "agent:queued"],
-            finding_category=finding.category,
-            finding_severity=finding.severity,
-            github_issue_number=issue_num,
+        knowledge_store = create_knowledge_store(args.knowledge_dir, postgres_dsn=args.postgres_dsn)
+        backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=args.postgres_dsn)
+        triage_router = TriageRouterAgent(
+            registry, dry_run=args.dry_run, policy_engine=policy_engine
         )
-        ticket, _ = scheduler.submit_work_item(item)
-        if ticket.status == "DUPLICATE":
-            duplicate_count += 1
-        else:
-            queued_count += 1
-
-    print(
-        json.dumps(
-            {
-                "event": "scan_complete",
-                "repo": args.repo,
-                "scanned_files_count": summary.scanned_files_count,
-                "raw_findings_count": summary.raw_findings_count,
-                "vetted_findings_count": len(summary.vetted_findings),
-                "queued_count": queued_count,
-                "duplicate_count": duplicate_count,
-                "published_issues": published_issues,
-            },
-            indent=2,
+        scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
+        collector = StaticAnalysisCollector(enable_cli_scanners=bool(args.enable_cli_scanners))
+        scanner = ScannerAnalyzerAgent(
+            model_registry=registry,
+            knowledge_store=knowledge_store,
+            collector=collector,
+            dry_run=args.dry_run,
         )
-    )
-    return 0
+
+        summary = scanner.scan_repository(
+            args.repo,
+            since_ref=args.since,
+            max_files=int(args.max_files),
+        )
+        queued_count = 0
+        duplicate_count = 0
+        published_issues: list[int] = []
+
+        for finding in summary.vetted_findings:
+            issue_num: int | None = None
+            if args.publish_github_issues:
+                issue_num = GitHubIssueSync.publish_finding_issue(
+                    finding, dry_run=args.dry_run, repo_path=args.repo
+                )
+                if issue_num is not None:
+                    published_issues.append(issue_num)
+
+            target_files = list(dict.fromkeys(loc.file_path for loc in finding.affected_locations))
+            item = IncomingWorkItem(
+                ticket_id=finding.finding_id,
+                source="AUTONOMOUS_SCANNER",
+                title=finding.title,
+                description=(
+                    f"{finding.root_cause_analysis}\n\n"
+                    f"Reproduction: {finding.reproduction_hypothesis}\n"
+                    f"Fix: {finding.suggested_fix_direction}"
+                ),
+                repo_url=args.repo,
+                target_files=target_files,
+                labels=["type:bug", "agent:queued"],
+                finding_category=finding.category,
+                finding_severity=finding.severity,
+                github_issue_number=issue_num,
+            )
+            ticket, _ = scheduler.submit_work_item(item)
+            if ticket.status == "DUPLICATE":
+                duplicate_count += 1
+            else:
+                queued_count += 1
+
+        print(
+            json.dumps(
+                {
+                    "event": "scan_complete",
+                    "repo": args.repo,
+                    "scanned_files_count": summary.scanned_files_count,
+                    "raw_findings_count": summary.raw_findings_count,
+                    "vetted_findings_count": len(summary.vetted_findings),
+                    "queued_count": queued_count,
+                    "duplicate_count": duplicate_count,
+                    "published_issues": published_issues,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    finally:
+        _close_runtime_resources(telemetry_store)
 
 
 def _cmd_inject_feature(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    gov_cfg = load_governance_config(getattr(args, "governance_config", "config/governance.yaml"))
+    gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
-        getattr(args, "telemetry_db", ".batuta/telemetry.db"),
-        postgres_dsn=getattr(args, "postgres_dsn", None),
+        args.telemetry_db,
+        postgres_dsn=args.postgres_dsn,
         exporters=build_exporters_from_config(gov_cfg.telemetry),
     )
-    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
-    registry.attach_telemetry(telemetry_store, circuit_breaker)
-    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
-
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
-    scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
-
-    ticket_id = args.ticket_id or f"FEAT-{uuid.uuid4().hex[:6].upper()}"
-    item = IncomingWorkItem(
-        ticket_id=ticket_id,
-        source="HUMAN_CLI",
-        title=args.title,
-        description=args.description,
-        repo_url=args.repo,
-        target_files=list(args.target_files),
-        labels=["type:feature"],
-    )
-    ticket, decision = scheduler.submit_work_item(item)
-    print(
-        json.dumps(
-            {
-                "event": "feature_injected",
-                "ticket": ticket.model_dump(exclude={"embedding"}),
-                "preempt_active_track_b": decision.preempt_active_track_b,
-            },
-            indent=2,
-        )
-    )
-    return 0
-
-
-async def _cmd_worker_once(args: argparse.Namespace) -> int:
-    registry = ModelRegistry(args.models_config)
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    gov_cfg = load_governance_config(args.governance_config)
-    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
-    preemption = PreemptionCoordinator(backlog_store)
-    scheduler = DualTrackScheduler(
-        backlog_store=backlog_store,
-        triage_router=triage_router,
-        preemption=preemption,
-    )
-
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-
     try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=args.driver,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                preemption=preemption,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
-            )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                outcome = await scheduler.arun_next_ticket(graph)
-                if outcome is None:
-                    print(json.dumps({"event": "queue_empty"}, indent=2))
-                    return 0
-                print(
-                    json.dumps(
-                        {
-                            "event": "worker_cycle_complete",
-                            "ticket_id": outcome["ticket_id"],
-                            "track": outcome["track"],
-                            "priority_score": outcome["priority_score"],
-                            "resumed_from_preemption": outcome["resumed_from_preemption"],
-                            "queue_status": outcome["queue_status"],
-                            "pr_url": outcome["pr_url"],
-                        },
-                        indent=2,
-                    )
-                )
-                return 0
-    finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+        circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+        registry.attach_telemetry(telemetry_store, circuit_breaker)
+        policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
 
+        backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=args.postgres_dsn)
+        triage_router = TriageRouterAgent(
+            registry, dry_run=args.dry_run, policy_engine=policy_engine
+        )
+        scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
 
-async def _cmd_worker(args: argparse.Namespace) -> int:
-    registry = ModelRegistry(args.models_config)
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    gov_cfg = load_governance_config(args.governance_config)
-    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
-    preemption = PreemptionCoordinator(backlog_store)
-    scheduler = DualTrackScheduler(
-        backlog_store=backlog_store,
-        triage_router=triage_router,
-        preemption=preemption,
-    )
-
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-
-    def _emit_cycle(outcome: dict[str, Any]) -> None:
+        ticket_id = args.ticket_id or f"FEAT-{uuid.uuid4().hex[:6].upper()}"
+        item = IncomingWorkItem(
+            ticket_id=ticket_id,
+            source="HUMAN_CLI",
+            title=args.title,
+            description=args.description,
+            repo_url=args.repo,
+            target_files=list(args.target_files),
+            labels=["type:feature"],
+        )
+        ticket, decision = scheduler.submit_work_item(item)
         print(
             json.dumps(
                 {
-                    "event": "worker_cycle_complete",
-                    "ticket_id": outcome["ticket_id"],
-                    "track": outcome["track"],
-                    "priority_score": outcome["priority_score"],
-                    "resumed_from_preemption": outcome["resumed_from_preemption"],
-                    "queue_status": outcome["queue_status"],
-                    "pr_url": outcome["pr_url"],
-                }
-            ),
-            flush=True,
-        )
-
-    try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=args.driver,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                preemption=preemption,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
+                    "event": "feature_injected",
+                    "ticket": ticket.model_dump(exclude={"embedding"}),
+                    "preempt_active_track_b": decision.preempt_active_track_b,
+                },
+                indent=2,
             )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                await run_worker_loop(
-                    scheduler,
-                    graph,
-                    poll_interval=args.poll_interval,
-                    max_cycles=args.max_cycles,
-                    concurrency=args.concurrency,
-                    on_cycle_complete=_emit_cycle,
-                )
-                return 0
+        )
+        return 0
     finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+        _close_runtime_resources(telemetry_store)
+
+
+def _format_worker_cycle(outcome: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "event": "worker_cycle_complete",
+        "ticket_id": outcome["ticket_id"],
+        "track": outcome["track"],
+        "priority_score": outcome["priority_score"],
+        "resumed_from_preemption": outcome["resumed_from_preemption"],
+        "queue_status": outcome["queue_status"],
+        "pr_url": outcome["pr_url"],
+    }
+
+
+async def _cmd_worker_once(args: argparse.Namespace) -> int:
+    registry, gov_cfg, _, preemption, scheduler = _build_scheduler_stack(args)
+    async with _managed_workflow_runtime(
+        args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
+    ) as (_, graph, _):
+        outcome = await scheduler.arun_next_ticket(graph)
+        if outcome is None:
+            print(json.dumps({"event": "queue_empty"}, indent=2))
+            return 0
+        print(json.dumps(_format_worker_cycle(outcome), indent=2))
+        return 0
+
+
+async def _cmd_worker(args: argparse.Namespace) -> int:
+    registry, gov_cfg, _, preemption, scheduler = _build_scheduler_stack(args)
+
+    def _emit_cycle(outcome: dict[str, Any]) -> None:
+        print(json.dumps(_format_worker_cycle(outcome)), flush=True)
+
+    async with _managed_workflow_runtime(
+        args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
+    ) as (_, graph, _):
+        await run_worker_loop(
+            scheduler,
+            graph,
+            poll_interval=args.poll_interval,
+            max_cycles=args.max_cycles,
+            concurrency=args.concurrency,
+            on_cycle_complete=_emit_cycle,
+        )
+        return 0
 
 
 def _cmd_post_merge(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
-    knowledge_store = create_knowledge_store(
-        args.knowledge_dir, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
+    knowledge_store = create_knowledge_store(args.knowledge_dir, postgres_dsn=args.postgres_dsn)
+    backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=args.postgres_dsn)
     if backlog_store.get_ticket(args.ticket_id) is not None:
         backlog_store.update_status(args.ticket_id, "MERGED")
 
@@ -600,9 +595,7 @@ def _cmd_post_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_telemetry(args: argparse.Namespace) -> int:
-    store = create_telemetry_store(
-        args.telemetry_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
+    store = create_telemetry_store(args.telemetry_db, postgres_dsn=args.postgres_dsn)
     metrics = store.get_dashboard_metrics()
     out = metrics.model_dump()
     if args.export_jsonl:
@@ -643,180 +636,103 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
-    registry = ModelRegistry(args.models_config)
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    preemption = PreemptionCoordinator(backlog_store)
-    policy_engine = GovernancePolicyEngine(
-        load_governance_config(args.governance_config).hitl_policies
-    )
-    scheduler = DualTrackScheduler(
-        backlog_store=backlog_store,
-        triage_router=TriageRouterAgent(
-            registry, dry_run=args.dry_run, policy_engine=policy_engine
-        ),
-        preemption=preemption,
-    )
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-
-    try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=None,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                preemption=preemption,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
-            )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                assert deps.telemetry_store is not None and deps.audit_log is not None
-                service = BatutaControlService(
-                    graph=graph,
-                    backlog_store=backlog_store,
-                    scheduler=scheduler,
-                    knowledge_store=deps.knowledge_store,
-                    telemetry_store=deps.telemetry_store,
-                    audit_log=deps.audit_log,
-                    notifier=deps.notifier,
-                )
-                await arun_stdio_server(McpJsonRpcHandler(service))
-    finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+    registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
+    async with _managed_workflow_runtime(
+        args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
+    ) as (deps, graph, _):
+        assert deps.telemetry_store is not None and deps.audit_log is not None
+        service = BatutaControlService(
+            graph=graph,
+            backlog_store=backlog_store,
+            scheduler=scheduler,
+            knowledge_store=deps.knowledge_store,
+            telemetry_store=deps.telemetry_store,
+            audit_log=deps.audit_log,
+            notifier=deps.notifier,
+        )
+        await arun_stdio_server(McpJsonRpcHandler(service))
     return 0
 
 
 async def _cmd_serve(args: argparse.Namespace) -> int:
-    registry = ModelRegistry(args.models_config)
-    backlog_store = create_backlog_store(
-        args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-    )
-    preemption = PreemptionCoordinator(backlog_store)
-    policy_engine = GovernancePolicyEngine(
-        load_governance_config(args.governance_config).hitl_policies
-    )
-    scheduler = DualTrackScheduler(
-        backlog_store=backlog_store,
-        triage_router=TriageRouterAgent(
-            registry, dry_run=args.dry_run, policy_engine=policy_engine
-        ),
-        preemption=preemption,
-    )
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+    registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
+    async with _managed_workflow_runtime(
+        args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
+    ) as (deps, graph, effective_gov):
+        assert deps.telemetry_store is not None and deps.audit_log is not None
+        service = BatutaControlService(
+            graph=graph,
+            backlog_store=backlog_store,
+            scheduler=scheduler,
+            knowledge_store=deps.knowledge_store,
+            telemetry_store=deps.telemetry_store,
+            audit_log=deps.audit_log,
+            notifier=deps.notifier,
+        )
+        gh_sync = GitHubIssueSync(
+            scheduler=scheduler, curator_agent=deps.curator_agent, repo_path=args.repo
+        )
+        worker_task: asyncio.Task[list[dict[str, Any]]] | None = None
+        listener_task: asyncio.Task[None] | None = None
 
-    try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=None,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                preemption=preemption,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
+        def _broadcast_worker_cycle(outcome: dict[str, Any]) -> None:
+            summary_payload = {
+                "ticket_id": outcome.get("ticket_id"),
+                "track": outcome.get("track"),
+                "queue_status": outcome.get("queue_status"),
+                "pr_url": outcome.get("pr_url"),
+            }
+            service.publish_event("worker_cycle_complete", summary_payload)
+            if outcome.get("queue_status") == "ESCALATED_HITL":
+                service.publish_event("hitl_interrupt", summary_payload)
+
+        async with BatutaControlHttpServer(
+            service,
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token,
+            github_sync=gh_sync,
+            require_signed_reviewer_tokens=(
+                effective_gov.control_server.require_signed_reviewer_tokens
+            ),
+            trust_proxy_headers=effective_gov.control_server.trust_proxy_headers,
+        ) as server:
+            effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+            if effective_pg_dsn:
+                listener_task = asyncio.create_task(service.listen_cluster_events(effective_pg_dsn))
+            effective_concurrency = (
+                args.concurrency if args.concurrency is not None else default_worker_concurrency()
             )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(deps, checkpointer=checkpointer)
-                assert deps.telemetry_store is not None and deps.audit_log is not None
-                service = BatutaControlService(
-                    graph=graph,
-                    backlog_store=backlog_store,
-                    scheduler=scheduler,
-                    knowledge_store=deps.knowledge_store,
-                    telemetry_store=deps.telemetry_store,
-                    audit_log=deps.audit_log,
-                    notifier=deps.notifier,
+            if args.with_worker:
+                worker_task = asyncio.create_task(
+                    run_worker_loop(
+                        scheduler,
+                        graph,
+                        poll_interval=args.poll_interval,
+                        concurrency=effective_concurrency,
+                        on_cycle_complete=_broadcast_worker_cycle,
+                    )
                 )
-                gh_sync = GitHubIssueSync(
-                    scheduler=scheduler, curator_agent=deps.curator_agent, repo_path="."
-                )
-                worker_task: asyncio.Task[list[dict[str, Any]]] | None = None
-                listener_task: asyncio.Task[None] | None = None
-                gov_cfg = load_governance_config(args.governance_config)
-
-                def _broadcast_worker_cycle(outcome: dict[str, Any]) -> None:
-                    summary_payload = {
-                        "ticket_id": outcome.get("ticket_id"),
-                        "track": outcome.get("track"),
-                        "queue_status": outcome.get("queue_status"),
-                        "pr_url": outcome.get("pr_url"),
+            print(
+                json.dumps(
+                    {
+                        "event": "control_server_started",
+                        "host": args.host,
+                        "port": server.bound_port,
+                        "dashboard_url": f"http://{args.host}:{server.bound_port}/",
+                        "with_worker": bool(args.with_worker),
+                        "concurrency": effective_concurrency if args.with_worker else 0,
                     }
-                    service.publish_event("worker_cycle_complete", summary_payload)
-                    if outcome.get("queue_status") == "ESCALATED_HITL":
-                        service.publish_event("hitl_interrupt", summary_payload)
-
-                async with BatutaControlHttpServer(
-                    service,
-                    host=args.host,
-                    port=args.port,
-                    auth_token=args.auth_token,
-                    github_sync=gh_sync,
-                    require_signed_reviewer_tokens=gov_cfg.control_server.require_signed_reviewer_tokens,
-                    trust_proxy_headers=gov_cfg.control_server.trust_proxy_headers,
-                ) as server:
-                    effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
-                    if effective_pg_dsn:
-                        listener_task = asyncio.create_task(
-                            service.listen_cluster_events(effective_pg_dsn)
-                        )
-                    effective_concurrency = (
-                        args.concurrency
-                        if args.concurrency is not None
-                        else default_worker_concurrency()
-                    )
-                    if args.with_worker:
-                        worker_task = asyncio.create_task(
-                            run_worker_loop(
-                                scheduler,
-                                graph,
-                                poll_interval=args.poll_interval,
-                                concurrency=effective_concurrency,
-                                on_cycle_complete=_broadcast_worker_cycle,
-                            )
-                        )
-                    print(
-                        json.dumps(
-                            {
-                                "event": "control_server_started",
-                                "host": args.host,
-                                "port": server.bound_port,
-                                "dashboard_url": f"http://{args.host}:{server.bound_port}/",
-                                "with_worker": bool(args.with_worker),
-                                "concurrency": effective_concurrency if args.with_worker else 0,
-                            }
-                        ),
-                        flush=True,
-                    )
-                    try:
-                        await asyncio.Event().wait()
-                    finally:
-                        for bg in (worker_task, listener_task):
-                            if bg is not None:
-                                bg.cancel()
-                                await asyncio.gather(bg, return_exceptions=True)
-    finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+                ),
+                flush=True,
+            )
+            try:
+                await asyncio.Event().wait()
+            finally:
+                for bg in (worker_task, listener_task):
+                    if bg is not None:
+                        bg.cancel()
+                        await asyncio.gather(bg, return_exceptions=True)
     return 0
 
 
@@ -894,109 +810,55 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
     thread_id = f"batuta-{task.ticket_id}"
     config = {"configurable": {"thread_id": thread_id}}
 
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
-
-    try:
-        async with ModelGatewayProxy(registry, socket_dir=socket_dir, tcp_port=0) as proxy:
-            deps = _build_deps(
-                registry=registry,
-                sandbox_config=args.sandbox_config,
-                knowledge_dir=args.knowledge_dir,
-                driver=args.driver,
-                dry_run=args.dry_run,
-                proxy=proxy,
-                governance_config_path=args.governance_config,
-                telemetry_db=args.telemetry_db,
-                audit_db=args.audit_db,
-                postgres_dsn=args.postgres_dsn,
-            )
-            async with create_checkpointer(
-                args.postgres_dsn, sqlite_path=args.checkpoints_db
-            ) as checkpointer:
-                graph = build_workflow_graph(
-                    deps,
-                    checkpointer=checkpointer,
-                    options=_workflow_options(args.fast_path),
-                )
-                initial_state: BatutaWorkflowState = {
-                    "task": task.model_dump(),
-                    "thread_id": thread_id,
-                    "sandbox_id": None,
-                    "branch_name": f"batuta/{task.ticket_id}",
-                    "current_rank": task.initial_rank,
-                    "attempt_number": 1,
-                    "hydrated_context": None,
-                    "patch_result": None,
-                    "verification_report": None,
-                    "failure_diagnostics": [],
-                    "session_annotations": [],
-                    "retrospective_report": None,
-                    "status": "INGESTED",
-                    "pr_url": None,
-                }
-                async for event in graph.astream(initial_state, config=config):
-                    for node_name, node_out in event.items():
-                        status = node_out.get("status") if isinstance(node_out, dict) else None
-                        if args.format == "json":
-                            print(
-                                json.dumps(
-                                    {"event": "node_complete", "node": node_name, "status": status}
-                                ),
-                                flush=True,
-                            )
-                        elif not getattr(args, "quiet", False):
-                            suffix = f" ({status})" if status else ""
-                            print(f"[batuta] {node_name}{suffix}", file=sys.stderr, flush=True)
-
-                snapshot = await graph.aget_state(config)
-                if snapshot.next:
-                    interrupts = []
-                    for task_info in getattr(snapshot, "tasks", []) or []:
-                        for intr in getattr(task_info, "interrupts", []) or []:
-                            interrupts.append(getattr(intr, "value", intr))
-                    if args.format == "json":
-                        print(
-                            json.dumps(
-                                {
-                                    "event": "hitl_interrupt",
-                                    "thread_id": thread_id,
-                                    "interrupts": interrupts,
-                                },
-                                indent=2,
-                            )
-                        )
-                    else:
-                        print(f"HITL Interrupt paused on {thread_id}")
-                        print(
-                            f"Resume: batuta resume --thread-id {thread_id} "
-                            f"--decision APPROVE --reviewer <you>"
-                        )
-                    return 2
-
-                values = snapshot.values
-                summary = {
-                    "event": "workflow_complete",
-                    "thread_id": thread_id,
-                    "ticket_id": task.ticket_id,
-                    "target_files": target_files,
-                    "status": values.get("status"),
-                    "pr_url": values.get("pr_url"),
-                    "attempt_number": values.get("attempt_number"),
-                    "current_rank": values.get("current_rank"),
-                }
-                if args.format == "json":
-                    print(json.dumps(summary, indent=2))
-                else:
-                    print(
-                        f"Batuta fix complete ({task.ticket_id}): status={summary['status']} "
-                        f"targets={target_files} pr={summary['pr_url']}"
+    async with _managed_workflow_runtime(
+        args, registry=registry, fast_path=bool(args.fast_path)
+    ) as (_, graph, _):
+        snapshot, interrupts = await _stream_workflow_events(
+            graph,
+            _build_initial_state(task, thread_id),
+            config,
+            json_events=(args.format == "json"),
+            quiet=bool(getattr(args, "quiet", False)),
+        )
+        if snapshot.next:
+            if args.format == "json":
+                print(
+                    json.dumps(
+                        {
+                            "event": "hitl_interrupt",
+                            "thread_id": thread_id,
+                            "interrupts": interrupts,
+                        },
+                        indent=2,
                     )
-                return 0
-    finally:
-        shutil.rmtree(socket_dir, ignore_errors=True)
+                )
+            else:
+                print(f"HITL Interrupt paused on {thread_id}")
+                print(
+                    f"Resume: batuta resume --thread-id {thread_id} "
+                    f"--decision APPROVE --reviewer <you>"
+                )
+            return 2
+
+        values = snapshot.values
+        summary = {
+            "event": "workflow_complete",
+            "thread_id": thread_id,
+            "ticket_id": task.ticket_id,
+            "target_files": target_files,
+            "status": values.get("status"),
+            "pr_url": values.get("pr_url"),
+            "attempt_number": values.get("attempt_number"),
+            "current_rank": values.get("current_rank"),
+        }
+        if args.format == "json":
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"Batuta fix complete ({task.ticket_id}): status={summary['status']} "
+                f"targets={target_files} pr={summary['pr_url']}"
+            )
+        return 1 if values.get("status") == "FAILED" else 0
 
 
 def _cmd_token(args: argparse.Namespace) -> int:
@@ -1031,9 +893,7 @@ def _cmd_token(args: argparse.Namespace) -> int:
             print(tok)
         return 0
     if args.token_command == "revoke":
-        audit_log = create_audit_log(
-            args.audit_db, postgres_dsn=getattr(args, "postgres_dsn", None)
-        )
+        audit_log = create_audit_log(args.audit_db, postgres_dsn=args.postgres_dsn)
         audit_log.revoke_token(args.jti, revoked_by=args.reviewer, reason=args.reason or "")
         print(
             json.dumps(
@@ -1129,6 +989,82 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_verbosity_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS)
+
+
+def _add_config_args(
+    parser: argparse.ArgumentParser,
+    *,
+    models: bool = False,
+    sandbox: bool = False,
+    governance: bool = False,
+) -> None:
+    if models:
+        parser.add_argument("--models-config", default="config/models.yaml")
+    if sandbox:
+        parser.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    if governance:
+        parser.add_argument("--governance-config", default="config/governance.yaml")
+
+
+def _add_storage_args(
+    parser: argparse.ArgumentParser,
+    *,
+    backlog: bool = False,
+    telemetry: bool = False,
+    audit: bool = False,
+    checkpoints: bool = False,
+    knowledge: bool = False,
+    postgres: bool = True,
+) -> None:
+    if backlog:
+        parser.add_argument("--backlog-db", default=".batuta/backlog.db")
+    if knowledge:
+        parser.add_argument("--knowledge-dir", default=".batuta/knowledge")
+    if telemetry:
+        parser.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    if audit:
+        parser.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    if checkpoints:
+        parser.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    if postgres:
+        parser.add_argument("--postgres-dsn", default=None)
+
+
+def _add_workflow_args(
+    parser: argparse.ArgumentParser,
+    *,
+    backlog: bool = False,
+    fast_path: bool = False,
+    driver: bool = True,
+    dry_run: bool = True,
+) -> None:
+    if fast_path:
+        parser.add_argument(
+            "--fast-path",
+            action="store_true",
+            help="Skip multi-agent deliberation and peer review for lightweight runs",
+        )
+    _add_config_args(parser, models=True, sandbox=True, governance=True)
+    _add_storage_args(
+        parser,
+        backlog=backlog,
+        knowledge=True,
+        telemetry=True,
+        audit=True,
+        checkpoints=True,
+        postgres=True,
+    )
+    if driver:
+        parser.add_argument(
+            "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
+        )
+    if dry_run:
+        parser.add_argument("--dry-run", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     parser.add_argument(
@@ -1143,241 +1079,152 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run_p = sub.add_parser("run", help="Execute a JSON task")
-    run_p.add_argument("--task-file", required=True, help="Path to TaskInput JSON file")
-    run_p.add_argument(
-        "--fast-path",
-        action="store_true",
-        help="Skip multi-agent deliberation and peer review for lightweight runs",
-    )
-    run_p.add_argument("--models-config", default="config/models.yaml")
-    run_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    run_p.add_argument("--governance-config", default="config/governance.yaml")
-    run_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    run_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    run_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    run_p.add_argument(
-        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
-    )
-    run_p.add_argument("--postgres-dsn", default=None)
-    run_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    run_p.add_argument("--dry-run", action="store_true")
+    def _add_cmd(
+        name: str, help_text: str, handler: Callable[[argparse.Namespace], Any]
+    ) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_text)
+        p.set_defaults(handler=handler)
+        _add_verbosity_args(p)
+        return p
 
-    res_p = sub.add_parser("resume", help="Resume an interrupted HITL thread")
+    run_p = _add_cmd("run", "Execute a JSON task", _run_task)
+    run_p.add_argument("--task-file", required=True, help="Path to TaskInput JSON file")
+    _add_workflow_args(run_p, fast_path=True)
+
+    res_p = _add_cmd("resume", "Resume an interrupted HITL thread", _resume_task)
     res_p.add_argument("--thread-id", required=True)
     res_p.add_argument("--decision", choices=["APPROVE", "REVISE", "ABORT"], required=True)
     res_p.add_argument("--reviewer", required=True)
     res_p.add_argument("--instructions", default=None)
-    res_p.add_argument("--models-config", default="config/models.yaml")
-    res_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    res_p.add_argument("--governance-config", default="config/governance.yaml")
-    res_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    res_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    res_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    res_p.add_argument(
-        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
-    )
-    res_p.add_argument("--postgres-dsn", default=None)
-    res_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    res_p.add_argument("--dry-run", action="store_true")
+    _add_workflow_args(res_p, fast_path=True)
 
-    scan_p = sub.add_parser("scan", help="Scan repository for autonomous Track B bugs")
+    scan_p = _add_cmd("scan", "Scan repository for autonomous Track B bugs", _cmd_scan)
     scan_p.add_argument("--repo", default=".")
-    scan_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    scan_p.add_argument("--models-config", default="config/models.yaml")
-    scan_p.add_argument("--governance-config", default="config/governance.yaml")
-    scan_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    scan_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    scan_p.add_argument("--postgres-dsn", default=None)
+    _add_config_args(scan_p, models=True, governance=True)
+    _add_storage_args(scan_p, backlog=True, telemetry=True, knowledge=True)
     scan_p.add_argument("--enable-cli-scanners", action="store_true")
     scan_p.add_argument(
         "--since", default=None, help="Incremental scan of files changed since git ref"
     )
-    scan_p.add_argument("--max-files", type=int, default=200)
+    scan_p.add_argument("--max-files", type=_positive_int, default=200)
     scan_p.add_argument("--publish-github-issues", action="store_true")
     scan_p.add_argument("--dry-run", action="store_true")
 
-    inj_p = sub.add_parser("inject-feature", help="Inject a priority Track A feature request")
+    inj_p = _add_cmd(
+        "inject-feature", "Inject a priority Track A feature request", _cmd_inject_feature
+    )
     inj_p.add_argument("--ticket-id", default=None)
     inj_p.add_argument("--title", required=True)
     inj_p.add_argument("--description", required=True)
     inj_p.add_argument("--target-files", nargs="+", required=True)
     inj_p.add_argument("--repo", default=".")
-    inj_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    inj_p.add_argument("--models-config", default="config/models.yaml")
-    inj_p.add_argument("--governance-config", default="config/governance.yaml")
-    inj_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    inj_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    inj_p.add_argument("--postgres-dsn", default=None)
+    _add_config_args(inj_p, models=True, governance=True)
+    _add_storage_args(inj_p, backlog=True, telemetry=True, knowledge=True)
     inj_p.add_argument("--dry-run", action="store_true")
 
-    wrk_p = sub.add_parser("worker-once", help="Claim and execute the highest-priority queued item")
-    wrk_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    wrk_p.add_argument("--models-config", default="config/models.yaml")
-    wrk_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    wrk_p.add_argument("--governance-config", default="config/governance.yaml")
-    wrk_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    wrk_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    wrk_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    wrk_p.add_argument(
-        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
+    wrk_p = _add_cmd(
+        "worker-once", "Claim and execute the highest-priority queued item", _cmd_worker_once
     )
-    wrk_p.add_argument("--postgres-dsn", default=None)
-    wrk_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    wrk_p.add_argument("--dry-run", action="store_true")
+    _add_workflow_args(wrk_p, backlog=True)
 
-    wrkd_p = sub.add_parser("worker", help="Run continuous autonomous worker loop")
-    wrkd_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    wrkd_p.add_argument("--models-config", default="config/models.yaml")
-    wrkd_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    wrkd_p.add_argument("--governance-config", default="config/governance.yaml")
-    wrkd_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    wrkd_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    wrkd_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    wrkd_p.add_argument(
-        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
-    )
-    wrkd_p.add_argument("--postgres-dsn", default=None)
-    wrkd_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    wrkd_p.add_argument("--poll-interval", type=float, default=2.0)
-    wrkd_p.add_argument("--max-cycles", type=int, default=None)
+    wrkd_p = _add_cmd("worker", "Run continuous autonomous worker loop", _cmd_worker)
+    _add_workflow_args(wrkd_p, backlog=True)
+    wrkd_p.add_argument("--poll-interval", type=_positive_float, default=2.0)
+    wrkd_p.add_argument("--max-cycles", type=_positive_int, default=None)
     wrkd_p.add_argument(
         "--concurrency",
-        type=int,
+        type=_positive_int,
         default=None,
         help="Concurrent ticket workers (default: min(N/2, 4) based on CPU count)",
     )
-    wrkd_p.add_argument("--dry-run", action="store_true")
 
-    pm_p = sub.add_parser("post-merge", help="Synchronize knowledge store after PR merge")
+    pm_p = _add_cmd("post-merge", "Synchronize knowledge store after PR merge", _cmd_post_merge)
     pm_p.add_argument("--ticket-id", required=True)
     pm_p.add_argument("--repo", default=".")
     pm_p.add_argument("--merge-sha", default="HEAD")
-    pm_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    pm_p.add_argument("--models-config", default="config/models.yaml")
-    pm_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    pm_p.add_argument("--postgres-dsn", default=None)
+    _add_config_args(pm_p, models=True)
+    _add_storage_args(pm_p, backlog=True, knowledge=True)
     pm_p.add_argument("--dry-run", action="store_true")
 
-    tel_p = sub.add_parser("telemetry", help="Print telemetry dashboard metrics")
-    tel_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    tel_p.add_argument("--postgres-dsn", default=None)
+    tel_p = _add_cmd("telemetry", "Print telemetry dashboard metrics", _cmd_telemetry)
+    _add_storage_args(tel_p, telemetry=True)
     tel_p.add_argument("--export-jsonl", default=None)
 
-    bench_p = sub.add_parser("benchmark", help="Run N-tier routing benchmark optimization suite")
+    bench_p = _add_cmd(
+        "benchmark", "Run N-tier routing benchmark optimization suite", _cmd_benchmark
+    )
     bench_p.add_argument("--benchmarks-config", default="config/benchmarks.yaml")
-    bench_p.add_argument("--models-config", default="config/models.yaml")
-    bench_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    bench_p.add_argument("--governance-config", default="config/governance.yaml")
+    _add_config_args(bench_p, models=True, sandbox=True, governance=True)
     bench_p.add_argument("--live", action="store_true")
     bench_p.add_argument("--dry-run", action="store_true")
     bench_p.add_argument("--write-overrides", default=None)
 
-    mcp_p = sub.add_parser("mcp-stdio", help="Run MCP Control Server over stdin/stdout")
-    mcp_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    mcp_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    mcp_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    mcp_p.add_argument("--models-config", default="config/models.yaml")
-    mcp_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    mcp_p.add_argument("--governance-config", default="config/governance.yaml")
-    mcp_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    mcp_p.add_argument("--postgres-dsn", default=None)
-    mcp_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    mcp_p.add_argument("--dry-run", action="store_true")
+    mcp_p = _add_cmd("mcp-stdio", "Run MCP Control Server over stdin/stdout", _cmd_mcp_stdio)
+    _add_workflow_args(mcp_p, backlog=True)
 
-    srv_p = sub.add_parser("serve", help="Run HTTP/SSE MCP Server & Mobile PWA Dashboard")
+    srv_p = _add_cmd("serve", "Run HTTP/SSE MCP Server & Mobile PWA Dashboard", _cmd_serve)
     srv_p.add_argument("--host", default="127.0.0.1")
     srv_p.add_argument("--port", type=int, default=8765)
     srv_p.add_argument("--auth-token", default=None)
-    srv_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    srv_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    srv_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    srv_p.add_argument("--models-config", default="config/models.yaml")
-    srv_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    srv_p.add_argument("--governance-config", default="config/governance.yaml")
-    srv_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    srv_p.add_argument("--postgres-dsn", default=None)
-    srv_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    srv_p.add_argument("--repo", default=".")
+    _add_workflow_args(srv_p, backlog=True)
     srv_p.add_argument("--with-worker", action="store_true")
-    srv_p.add_argument("--poll-interval", type=float, default=2.0)
+    srv_p.add_argument("--poll-interval", type=_positive_float, default=2.0)
     srv_p.add_argument(
         "--concurrency",
-        type=int,
+        type=_positive_int,
         default=None,
         help="Concurrent ticket workers when --with-worker is enabled (default: min(N/2, 4))",
     )
-    srv_p.add_argument("--dry-run", action="store_true")
 
-    init_p = sub.add_parser("init", help="Initialize .batuta/ config and knowledge store in a repo")
+    init_p = _add_cmd("init", "Initialize .batuta/ config and knowledge store in a repo", _cmd_init)
     init_p.add_argument("--repo", default=".")
     init_p.add_argument("--force", action="store_true")
     init_p.add_argument("--format", choices=["text", "json"], default="text")
 
-    doc_p = sub.add_parser("doctor", help="Run pre-flight environment diagnostics")
+    doc_p = _add_cmd("doctor", "Run pre-flight environment diagnostics", _cmd_doctor)
     doc_p.add_argument("--repo", default=".")
-    doc_p.add_argument("--models-config", default="config/models.yaml")
-    doc_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    doc_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    doc_p.add_argument("--postgres-dsn", default=None)
+    _add_config_args(doc_p, models=True, sandbox=True)
+    _add_storage_args(doc_p, checkpoints=True)
     doc_p.add_argument("--format", choices=["text", "json"], default="text")
 
-    st_p = sub.add_parser("status", help="Show pending HITL interrupts, backlog, budget & memory")
+    st_p = _add_cmd("status", "Show pending HITL interrupts, backlog, budget & memory", _cmd_status)
     st_p.add_argument("--repo", default=".")
-    st_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    st_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    st_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    st_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    st_p.add_argument("--governance-config", default="config/governance.yaml")
-    st_p.add_argument("--postgres-dsn", default=None)
+    _add_config_args(st_p, governance=True)
+    _add_storage_args(st_p, backlog=True, telemetry=True, checkpoints=True, knowledge=True)
     st_p.add_argument("--format", choices=["text", "json"], default="text")
 
-    fix_p = sub.add_parser("fix", help="Run an ad-hoc governed fix without writing a task JSON")
+    fix_p = _add_cmd("fix", "Run an ad-hoc governed fix without writing a task JSON", _cmd_fix)
     fix_p.add_argument("prompt", help="Natural-language description of the fix or change")
     fix_p.add_argument("--repo", default=".")
     fix_p.add_argument("--files", nargs="+", default=None)
     fix_p.add_argument("--title", default=None)
     fix_p.add_argument("--ticket-id", default=None)
     fix_p.add_argument("--base-branch", default="main")
-    fix_p.add_argument(
-        "--fast-path",
-        action="store_true",
-        help="Skip multi-agent deliberation and peer review for lightweight runs",
-    )
-    fix_p.add_argument("--models-config", default="config/models.yaml")
-    fix_p.add_argument("--sandbox-config", default="config/sandbox.yaml")
-    fix_p.add_argument("--governance-config", default="config/governance.yaml")
-    fix_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
-    fix_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    fix_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    fix_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    fix_p.add_argument(
-        "--driver", choices=["docker", "arapuca_vm", "arapuca_process"], default=None
-    )
-    fix_p.add_argument("--postgres-dsn", default=None)
-    fix_p.add_argument("--dry-run", action="store_true")
+    _add_workflow_args(fix_p, fast_path=True)
     fix_p.add_argument("--format", choices=["text", "json"], default="text")
-    fix_p.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS)
-    fix_p.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS)
 
-    tok_p = sub.add_parser("token", help="Manage signed reviewer bearer tokens")
+    tok_p = _add_cmd("token", "Manage signed reviewer bearer tokens", _cmd_token)
     tok_sub = tok_p.add_subparsers(dest="token_command", required=True)
     tok_issue = tok_sub.add_parser("issue", help="Issue an HMAC-SHA256 signed reviewer token")
+    _add_verbosity_args(tok_issue)
     tok_issue.add_argument("--reviewer", required=True)
     tok_issue.add_argument("--role", choices=["admin", "reviewer", "operator"], default="reviewer")
-    tok_issue.add_argument("--ttl-hours", type=float, default=24.0)
+    tok_issue.add_argument("--ttl-hours", type=_positive_float, default=24.0)
     tok_issue.add_argument("--auth-token", default=None)
     tok_issue.add_argument("--format", choices=["text", "json"], default="text")
 
     tok_rev = tok_sub.add_parser("revoke", help="Revoke an issued reviewer token by jti")
+    _add_verbosity_args(tok_rev)
     tok_rev.add_argument("--jti", required=True)
     tok_rev.add_argument("--reviewer", default="admin")
     tok_rev.add_argument("--reason", default="")
-    tok_rev.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    tok_rev.add_argument("--postgres-dsn", default=None)
+    _add_storage_args(tok_rev, audit=True)
 
-    sb_p = sub.add_parser("sandbox", help="Build and inspect sandbox container profiles")
+    sb_p = _add_cmd("sandbox", "Build and inspect sandbox container profiles", _cmd_sandbox)
     sb_sub = sb_p.add_subparsers(dest="sandbox_command", required=True)
     sb_build = sb_sub.add_parser("build", help="Build a hardened Batuta sandbox container image")
+    _add_verbosity_args(sb_build)
     sb_build.add_argument(
         "--profile",
         choices=["python", "node", "rust", "go", "polyglot"],
@@ -1388,17 +1235,16 @@ def build_parser() -> argparse.ArgumentParser:
     sb_build.add_argument("--dry-run", action="store_true")
 
     sb_insp = sb_sub.add_parser("inspect", help="Inspect active sandbox configuration & image")
-    sb_insp.add_argument("--sandbox-config", default="config/sandbox.yaml")
+    _add_verbosity_args(sb_insp)
+    _add_config_args(sb_insp, sandbox=True)
 
-    gc_p = sub.add_parser(
-        "gc", help="Prune completed checkpoints, old telemetry spans, and expired revoked tokens"
+    gc_p = _add_cmd(
+        "gc",
+        "Prune completed checkpoints, old telemetry spans, and expired revoked tokens",
+        _cmd_gc,
     )
-    gc_p.add_argument("--older-than-days", type=int, default=30)
-    gc_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
-    gc_p.add_argument("--backlog-db", default=".batuta/backlog.db")
-    gc_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
-    gc_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
-    gc_p.add_argument("--postgres-dsn", default=None)
+    gc_p.add_argument("--older-than-days", type=_non_negative_int, default=30)
+    _add_storage_args(gc_p, checkpoints=True, backlog=True, telemetry=True, audit=True)
     gc_p.add_argument("--dry-run", action="store_true")
     gc_p.add_argument("--format", choices=["text", "json"], default="json")
 
@@ -1412,43 +1258,13 @@ def main(argv: list[str] | None = None) -> int:
         verbose=bool(getattr(args, "verbose", False)),
         quiet=bool(getattr(args, "quiet", False)),
     )
-    if args.command == "run":
-        return asyncio.run(_run_task(args))
-    if args.command == "resume":
-        return asyncio.run(_resume_task(args))
-    if args.command == "scan":
-        return _cmd_scan(args)
-    if args.command == "inject-feature":
-        return _cmd_inject_feature(args)
-    if args.command == "worker-once":
-        return asyncio.run(_cmd_worker_once(args))
-    if args.command == "worker":
-        return asyncio.run(_cmd_worker(args))
-    if args.command == "post-merge":
-        return _cmd_post_merge(args)
-    if args.command == "telemetry":
-        return _cmd_telemetry(args)
-    if args.command == "benchmark":
-        return _cmd_benchmark(args)
-    if args.command == "mcp-stdio":
-        return asyncio.run(_cmd_mcp_stdio(args))
-    if args.command == "serve":
-        return asyncio.run(_cmd_serve(args))
-    if args.command == "init":
-        return _cmd_init(args)
-    if args.command == "doctor":
-        return _cmd_doctor(args)
-    if args.command == "status":
-        return _cmd_status(args)
-    if args.command == "fix":
-        return asyncio.run(_cmd_fix(args))
-    if args.command == "token":
-        return _cmd_token(args)
-    if args.command == "sandbox":
-        return _cmd_sandbox(args)
-    if args.command == "gc":
-        return _cmd_gc(args)
-    return 1
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        return 1
+    result = handler(args)
+    if inspect.iscoroutine(result):
+        return int(asyncio.run(result))
+    return int(result)
 
 
 if __name__ == "__main__":

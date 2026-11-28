@@ -291,6 +291,7 @@ class GitHubIssueSync:
         finding: FindingReport,
         repo_slug: str | None = None,
         dry_run: bool = False,
+        repo_path: str | Path = ".",
     ) -> int | None:
         loc_lines = "\n".join(
             f"- `{loc.file_path}` (lines {loc.start_line}–{loc.end_line})"
@@ -314,7 +315,7 @@ class GitHubIssueSync:
         remote_or_slug = repo_slug
         if not remote_or_slug:
             remote_proc = subprocess.run(
-                safe_host_git_cmd(".", "remote", "get-url", "origin"),
+                safe_host_git_cmd(repo_path, "remote", "get-url", "origin"),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -346,6 +347,6 @@ class GitHubIssueSync:
         ]
         if repo_slug:
             cmd.extend(["--repo", repo_slug])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        proc = subprocess.run(cmd, cwd=str(repo_path), capture_output=True, text=True, check=True)
         match = _ISSUE_URL_NUM_RE.search(proc.stdout.strip())
         return int(match.group(1)) if match else None
