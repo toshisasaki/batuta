@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
@@ -110,16 +111,17 @@ def estimate_call_cost_usd(
         out_rate = endpoint.cost_per_1k_output_tokens
         return (prompt_tokens / 1000.0) * in_rate + (completion_tokens / 1000.0) * out_rate
 
-    if (
-        endpoint.provider == "openai_compatible"
-        and endpoint.base_url
-        and ("localhost" in endpoint.base_url or "127.0.0.1" in endpoint.base_url)
-    ):
-        return 0.0
+    if endpoint.provider == "openai_compatible" and endpoint.base_url:
+        host = (urlparse(endpoint.base_url).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return 0.0
 
     cost_map = getattr(litellm, "model_cost", None)
     if isinstance(cost_map, dict):
-        for key in (f"{endpoint.provider}/{endpoint.model}", endpoint.model):
+        lookup_keys = [f"{endpoint.provider}/{endpoint.model}", endpoint.model]
+        if endpoint.provider == "google":
+            lookup_keys.insert(0, f"gemini/{endpoint.model}")
+        for key in lookup_keys:
             info = cost_map.get(key)
             if isinstance(info, dict):
                 in_per_tok = info.get("input_cost_per_token")
@@ -223,8 +225,11 @@ class ModelRegistry:
         agent_name: str | None,
         started_iso: str,
         duration_ms: float,
+        status: Literal["OK", "ERROR"] = "OK",
+        error_message: str | None = None,
+        ctx_override: dict[str, str] | None = None,
     ) -> None:
-        ctx = _TELEMETRY_CONTEXT.get()
+        ctx = ctx_override if ctx_override is not None else _TELEMETRY_CONTEXT.get()
         if ctx is None or self._telemetry_store is None:
             return
         from batuta.telemetry.schemas import SpanRecord
@@ -240,8 +245,8 @@ class ModelRegistry:
             comp_chars = (
                 len(str((choices[0].get("message") or {}).get("content", ""))) if choices else 0
             )
-            prompt_tokens = max(1, prompt_chars // 4)
-            completion_tokens = max(1, comp_chars // 4)
+            prompt_tokens = max(1, prompt_chars // 4) if prompt_chars else 0
+            completion_tokens = max(1, comp_chars // 4) if comp_chars else 0
             total_tokens = prompt_tokens + completion_tokens
         elif total_tokens == 0:
             total_tokens = prompt_tokens + completion_tokens
@@ -270,13 +275,49 @@ class ModelRegistry:
             total_tokens=total_tokens,
             estimated_cost_usd=cost_usd,
             duration_ms=round(duration_ms, 2),
-            status="OK",
+            status=status,
+            error_message=error_message,
             started_at=started_iso,
             ended_at=datetime.now(UTC).isoformat(),
         )
         self._telemetry_store.record_span(span)
-        if self._circuit_breaker is not None:
-            self._circuit_breaker.check_before_step(ctx["ticket_id"])
+
+    def _record_failover_error_span(
+        self,
+        *,
+        endpoint: ModelEndpointConfig,
+        requested_rank: int,
+        resolved_rank: int,
+        fallback_index: int,
+        agent_name: str | None,
+        error_message: str,
+        ctx_override: dict[str, str] | None = None,
+    ) -> None:
+        ctx = ctx_override if ctx_override is not None else _TELEMETRY_CONTEXT.get()
+        if ctx is None or self._telemetry_store is None:
+            return
+        from batuta.telemetry.schemas import SpanRecord
+
+        now = datetime.now(UTC).isoformat()
+        self._telemetry_store.record_span(
+            SpanRecord(
+                trace_id=uuid.uuid4().hex,
+                span_id=uuid.uuid4().hex[:16],
+                ticket_id=ctx["ticket_id"],
+                thread_id=ctx["thread_id"],
+                agent_role=agent_name or "gateway_caller",
+                phase=ctx["phase"],
+                requested_rank=requested_rank,
+                resolved_rank=resolved_rank,
+                provider=endpoint.provider,
+                model=endpoint.model,
+                fallback_index=fallback_index,
+                status="ERROR",
+                error_message=error_message[:400],
+                started_at=now,
+                ended_at=now,
+            )
+        )
 
     @property
     def max_rank(self) -> int:
@@ -305,7 +346,15 @@ class ModelRegistry:
 
     def get_candidates(self, rank: int) -> list[ModelEndpointConfig]:
         clamped_rank = max(1, min(rank, self.max_rank))
-        tier = self._tiers_by_rank[clamped_rank]
+        tier = self._tiers_by_rank.get(clamped_rank)
+        if tier is None:
+            if not self._tiers_by_rank:
+                raise RuntimeError("No model tiers configured in models.yaml")
+            nearest_rank = min(
+                self._tiers_by_rank.keys(),
+                key=lambda r: (abs(r - clamped_rank), r),
+            )
+            tier = self._tiers_by_rank[nearest_rank]
         return [tier.primary, *tier.fallbacks]
 
     def format_litellm_params(self, endpoint: ModelEndpointConfig) -> dict[str, Any]:
@@ -347,8 +396,14 @@ class ModelRegistry:
         requested_rank: int,
         caller: Callable[[ModelEndpointConfig], Any],
         escalated_from_rank: int | None = None,
+        *,
+        original_requested_rank: int | None = None,
+        agent_name: str | None = None,
     ) -> tuple[Any, ModelBindingMetadata]:
         resolved_rank = max(1, min(requested_rank, self.max_rank))
+        reported_req_rank = max(
+            1, original_requested_rank if original_requested_rank is not None else requested_rank
+        )
         candidates = self.get_candidates(resolved_rank)
         last_error: Exception | None = None
 
@@ -356,7 +411,7 @@ class ModelRegistry:
             try:
                 response = caller(endpoint)
                 metadata = ModelBindingMetadata(
-                    requested_rank=requested_rank,
+                    requested_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
                     max_configured_rank=self.max_rank,
                     resolved_provider=endpoint.provider,
@@ -365,6 +420,8 @@ class ModelRegistry:
                     escalated_from_rank=escalated_from_rank,
                 )
                 return response, metadata
+            except (TypeError, ValueError):
+                raise
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -373,6 +430,14 @@ class ModelRegistry:
                     endpoint.model,
                     classify_gateway_error(exc),
                     exc,
+                )
+                self._record_failover_error_span(
+                    endpoint=endpoint,
+                    requested_rank=reported_req_rank,
+                    resolved_rank=resolved_rank,
+                    fallback_index=idx,
+                    agent_name=agent_name,
+                    error_message=str(exc),
                 )
                 continue
 
@@ -385,8 +450,14 @@ class ModelRegistry:
         requested_rank: int,
         caller: Callable[[ModelEndpointConfig], Awaitable[Any] | Any],
         escalated_from_rank: int | None = None,
+        *,
+        original_requested_rank: int | None = None,
+        agent_name: str | None = None,
     ) -> tuple[Any, ModelBindingMetadata]:
         resolved_rank = max(1, min(requested_rank, self.max_rank))
+        reported_req_rank = max(
+            1, original_requested_rank if original_requested_rank is not None else requested_rank
+        )
         candidates = self.get_candidates(resolved_rank)
         last_error: Exception | None = None
 
@@ -398,7 +469,7 @@ class ModelRegistry:
                 else:
                     response = maybe_awaitable
                 metadata = ModelBindingMetadata(
-                    requested_rank=requested_rank,
+                    requested_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
                     max_configured_rank=self.max_rank,
                     resolved_provider=endpoint.provider,
@@ -407,6 +478,8 @@ class ModelRegistry:
                     escalated_from_rank=escalated_from_rank,
                 )
                 return response, metadata
+            except (TypeError, ValueError):
+                raise
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -415,6 +488,14 @@ class ModelRegistry:
                     endpoint.model,
                     classify_gateway_error(exc),
                     exc,
+                )
+                self._record_failover_error_span(
+                    endpoint=endpoint,
+                    requested_rank=reported_req_rank,
+                    resolved_rank=resolved_rank,
+                    fallback_index=idx,
+                    agent_name=agent_name,
+                    error_message=str(exc),
                 )
                 continue
 
@@ -452,6 +533,8 @@ class ModelRegistry:
             requested_rank=effective_rank,
             caller=_call,
             escalated_from_rank=escalated_from_rank,
+            original_requested_rank=requested_rank,
+            agent_name=agent_name,
         )
         self._record_completion_telemetry(
             messages=messages,
@@ -493,6 +576,8 @@ class ModelRegistry:
             requested_rank=effective_rank,
             caller=_call,
             escalated_from_rank=escalated_from_rank,
+            original_requested_rank=requested_rank,
+            agent_name=agent_name,
         )
         self._record_completion_telemetry(
             messages=messages,
@@ -515,6 +600,7 @@ class ModelRegistry:
     ) -> tuple[AsyncIterator[dict[str, Any]], ModelBindingMetadata]:
         """Streams SSE completion chunks while recording exact or estimated token telemetry."""
         self._check_breaker()
+        captured_ctx = _TELEMETRY_CONTEXT.get()
         started_iso = datetime.now(UTC).isoformat()
         t0 = time.monotonic()
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
@@ -536,11 +622,14 @@ class ModelRegistry:
             requested_rank=effective_rank,
             caller=_call,
             escalated_from_rank=escalated_from_rank,
+            original_requested_rank=requested_rank,
+            agent_name=agent_name,
         )
 
         async def _metered_stream() -> AsyncIterator[dict[str, Any]]:
             accumulated_parts: list[str] = []
             seen_usage: dict[str, Any] = {}
+            stream_error: str | None = None
             try:
                 if hasattr(raw_stream, "__aiter__"):
                     async for raw_chunk in raw_stream:
@@ -583,6 +672,9 @@ class ModelRegistry:
                         ],
                         "usage": seen_usage or None,
                     }
+            except Exception as exc:
+                stream_error = str(exc)
+                raise
             finally:
                 accumulated_text = "".join(accumulated_parts)
                 prompt_tokens = int(seen_usage.get("prompt_tokens") or 0)
@@ -590,7 +682,9 @@ class ModelRegistry:
                 if prompt_tokens == 0 and completion_tokens == 0:
                     prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
                     prompt_tokens = max(1, prompt_chars // 4) if prompt_chars else 0
-                    completion_tokens = max(1, len(accumulated_text) // 4)
+                    completion_tokens = (
+                        max(1, len(accumulated_text) // 4) if accumulated_text else 0
+                    )
                 synthetic_resp = {
                     "choices": [{"message": {"content": accumulated_text}}],
                     "usage": {
@@ -605,6 +699,9 @@ class ModelRegistry:
                     agent_name=agent_name,
                     started_iso=started_iso,
                     duration_ms=(time.monotonic() - t0) * 1000.0,
+                    status="ERROR" if stream_error is not None else "OK",
+                    error_message=stream_error,
+                    ctx_override=captured_ctx,
                 )
 
         return _metered_stream(), meta

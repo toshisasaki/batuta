@@ -3,9 +3,11 @@ import hmac
 import json
 import logging
 import os
+import threading
 from collections import deque
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel
@@ -44,6 +46,20 @@ class InterruptNotifier:
         else:
             self.webhook_secret = None
         self._recent: deque[InterruptAlertRecord] = deque(maxlen=100)
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+
+    def _get_client(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=float(self.config.timeout_seconds))
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None and not self._client.is_closed:
+                self._client.close()
+            self._client = None
 
     def _sign_body(self, raw_body: bytes) -> str | None:
         if not self.webhook_secret:
@@ -56,7 +72,7 @@ class InterruptNotifier:
         ticket_id = str(payload.get("ticket_id", ""))
         risk_level = str(payload.get("risk_level", "HIGH"))
         trigger_reason = str(payload.get("trigger_reason", "HITL approval required"))
-        dashboard_url = f"{self.dashboard_base_url}/?thread={thread_id}"
+        dashboard_url = f"{self.dashboard_base_url}/?thread={quote(thread_id, safe='')}"
         dispatched_at = datetime.now(UTC).isoformat()
 
         card = {
@@ -81,33 +97,48 @@ class InterruptNotifier:
 
             if self.config.webhook_urls or self.config.ntfy_topic_url:
                 try:
-                    with httpx.Client(timeout=float(self.config.timeout_seconds)) as client:
-                        for url in self.config.webhook_urls:
-                            webhooks_attempted += 1
-                            try:
-                                client.post(url, content=raw_body, headers=headers)
-                            except Exception as exc:
-                                logger.warning("HITL webhook delivery failed (%s): %s", url, exc)
-
-                        if self.config.ntfy_topic_url:
-                            priority = "urgent" if risk_level in ("CRITICAL", "HIGH") else "default"
-                            try:
-                                client.post(
-                                    self.config.ntfy_topic_url,
-                                    content=f"[{risk_level}] {ticket_id}: {trigger_reason}".encode(),
-                                    headers={
-                                        "Title": f"Batuta HITL: {ticket_id}",
-                                        "Priority": priority,
-                                        "Click": dashboard_url,
-                                    },
-                                )
-                                ntfy_sent = True
-                            except Exception as exc:
+                    client = self._get_client()
+                    for url in self.config.webhook_urls:
+                        webhooks_attempted += 1
+                        try:
+                            resp = client.post(url, content=raw_body, headers=headers)
+                            if not resp.is_success:
                                 logger.warning(
-                                    "HITL ntfy delivery failed (%s): %s",
-                                    self.config.ntfy_topic_url,
-                                    exc,
+                                    "HITL webhook returned HTTP %d (%s): %s",
+                                    resp.status_code,
+                                    url,
+                                    resp.text[:200],
                                 )
+                        except Exception as exc:
+                            logger.warning("HITL webhook delivery failed (%s): %s", url, exc)
+
+                    if self.config.ntfy_topic_url:
+                        priority = "urgent" if risk_level in ("CRITICAL", "HIGH") else "default"
+                        try:
+                            resp = client.post(
+                                self.config.ntfy_topic_url,
+                                content=f"[{risk_level}] {ticket_id}: {trigger_reason}".encode(),
+                                headers={
+                                    "Title": f"Batuta HITL: {ticket_id}",
+                                    "Priority": priority,
+                                    "Click": dashboard_url,
+                                },
+                            )
+                            if resp.is_success:
+                                ntfy_sent = True
+                            else:
+                                logger.warning(
+                                    "HITL ntfy returned HTTP %d (%s): %s",
+                                    resp.status_code,
+                                    self.config.ntfy_topic_url,
+                                    resp.text[:200],
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "HITL ntfy delivery failed (%s): %s",
+                                self.config.ntfy_topic_url,
+                                exc,
+                            )
                 except Exception as exc:
                     logger.warning("HITL notification client initialization failed: %s", exc)
 

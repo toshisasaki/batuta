@@ -235,3 +235,97 @@ def test_batched_async_exporters_and_env_config_wiring(tmp_path, monkeypatch):
         for exp in exporters:
             if isinstance(exp, BatchedAsyncSpanExporter):
                 exp.close()
+
+
+def test_batched_exporter_idle_no_spin_and_stream_error_and_cost_lookup(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    from batuta.gateway.model_registry import ModelEndpointConfig, estimate_call_cost_usd
+    from batuta.telemetry.exporters import BatchedAsyncSpanExporter
+
+    # 1. Idle BatchedAsyncSpanExporter sleeps full flush_interval_seconds instead of 100Hz spin
+    class _CountingQueue:
+        def __init__(self, inner):
+            self._inner = inner
+            self.timeouts: list[float] = []
+
+        def get(self, timeout=None):
+            if timeout is not None:
+                self.timeouts.append(timeout)
+            return self._inner.get(timeout=timeout)
+
+        def put_nowait(self, item):
+            return self._inner.put_nowait(item)
+
+        def put(self, item, timeout=None):
+            return self._inner.put(item, timeout=timeout)
+
+    class _NoopExp:
+        def export_span(self, span: SpanRecord) -> None:
+            del span
+
+    exp = BatchedAsyncSpanExporter(_NoopExp(), batch_size=4, flush_interval_seconds=0.1)
+    cq = _CountingQueue(exp._queue)
+    exp._queue = cq  # type: ignore[assignment]
+    try:
+        time.sleep(0.28)
+    finally:
+        exp.close()
+    # In 0.28s with 0.1s flush interval, should wake <= 5 times (never ~28x at 100Hz!)
+    assert len(cq.timeouts) <= 6
+
+    # 2. IPv6 localhost is $0 and google endpoints look up gemini/<model> in litellm.model_cost
+    v6_ep = ModelEndpointConfig(
+        provider="openai_compatible", model="qwen", base_url="http://[::1]:11434/v1"
+    )
+    assert estimate_call_cost_usd(v6_ep, 1, 1000, 1000) == 0.0
+
+    monkeypatch.setattr(
+        "litellm.model_cost",
+        {"gemini/custom-flash": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}},
+    )
+    g_ep = ModelEndpointConfig(provider="google", model="custom-flash")
+    assert abs(estimate_call_cost_usd(g_ep, 2, 100, 50) - 0.2) < 1e-9
+
+    # 3. achat_completion_stream captures telemetry context at call time & logs ERROR on mid-stream failure
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    store = TelemetryStore(tmp_path / "stream_err.db")
+    registry = ModelRegistry("config/models.yaml")
+    registry.attach_telemetry(store)
+
+    async def _failing_stream(**kwargs):
+        del kwargs
+
+        async def _gen():
+            yield {"choices": [{"delta": {"content": "partial"}}]}
+            raise RuntimeError("upstream reset")
+
+        return _gen()
+
+    monkeypatch.setattr("litellm.acompletion", _failing_stream)
+
+    async def _run_stream() -> None:
+        with active_telemetry_context(
+            ticket_id="T-STR-1", thread_id="batuta-T-STR-1", phase="IMPLEMENT"
+        ):
+            stream_iter, meta = await registry.achat_completion_stream(
+                requested_rank=1,
+                agent_name="implementer_coder",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+            assert meta.requested_rank == 1
+            assert meta.resolved_rank == 2
+        # Iterate OUTSIDE active_telemetry_context -> captured context still records ERROR span!
+        try:
+            async for _ in stream_iter:
+                pass
+        except RuntimeError:
+            pass
+
+    asyncio.run(_run_stream())
+    spans = store.list_spans(ticket_id="T-STR-1")
+    assert len(spans) == 1
+    assert spans[0].status == "ERROR"
+    assert "upstream reset" in (spans[0].error_message or "")

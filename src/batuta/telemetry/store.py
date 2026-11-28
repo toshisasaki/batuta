@@ -203,8 +203,7 @@ class TelemetryStore:
     def export_to_jsonl(self, output_path: str | Path) -> int:
         exporter = JsonlFileExporter(output_path)
         spans = self.list_spans(limit=10000)
-        for span in spans:
-            exporter.export_span(span)
+        exporter.export_batch(spans)
         return len(spans)
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:

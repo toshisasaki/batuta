@@ -241,14 +241,23 @@ async def test_coding_harness_wires_ticket_telemetry_and_circuit_breaker_through
         base_url = captured_env["OPENAI_API_BASE"].removesuffix("/v1")
         token = captured_env["OPENAI_API_KEY"]
         async with httpx.AsyncClient(base_url=base_url) as client:
-            # First call exceeds max_tokens_per_ticket=50 -> recorded in telemetry, trips breaker
-            resp = await client.post(
+            # First call succeeds (paid completion is not discarded) and records 60 tokens (> limit 50)
+            resp1 = await client.post(
                 "/v1/chat/completions",
                 headers={"Authorization": f"Bearer {token}"},
                 json={"messages": [{"role": "user", "content": "patch"}]},
             )
-            assert resp.status_code == 502
-            assert "Circuit breaker tripped" in resp.text
+            assert resp1.status_code == 200
+            assert resp1.json()["choices"][0]["message"]["content"] == "ok"
+
+            # Subsequent call is blocked pre-call by the circuit breaker
+            resp2 = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "patch again"}]},
+            )
+            assert resp2.status_code == 502
+            assert "Circuit breaker tripped" in resp2.text
 
         usage = telemetry.get_ticket_usage("MET-1")
         assert usage.total_tokens == 60

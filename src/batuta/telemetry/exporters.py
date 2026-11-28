@@ -96,14 +96,20 @@ class JsonlFileExporter:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def export_span(self, span: SpanRecord) -> None:
-        record = {
-            "span": span.model_dump(),
-            "otlp": span_to_otlp_payload(span),
-        }
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
+        self.export_batch([span])
+
+    def export_batch(self, spans: list[SpanRecord]) -> None:
+        if not spans:
+            return
+        lines = [
+            json.dumps({"span": span.model_dump(), "otlp": span_to_otlp_payload(span)}) + "\n"
+            for span in spans
+        ]
+        with self._lock, self.path.open("a", encoding="utf-8") as handle:
+            handle.writelines(lines)
 
 
 class OtlpHttpSpanExporter:
@@ -118,6 +124,20 @@ class OtlpHttpSpanExporter:
         self.endpoint_url = endpoint_url.rstrip("/")
         self.headers = dict(headers or {})
         self.timeout_seconds = timeout_seconds
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+
+    def _get_client(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=self.timeout_seconds)
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None and not self._client.is_closed:
+                self._client.close()
+            self._client = None
 
     def export_batch(self, spans: list[SpanRecord]) -> None:
         if not spans:
@@ -129,8 +149,14 @@ class OtlpHttpSpanExporter:
         )
         payload = spans_to_otlp_payload(spans)
         try:
-            with httpx.Client(timeout=self.timeout_seconds) as client:
-                client.post(url, json=payload, headers=self.headers)
+            resp = self._get_client().post(url, json=payload, headers=self.headers)
+            if not resp.is_success:
+                logger.warning(
+                    "OTLP span export returned HTTP %d (%s): %s",
+                    resp.status_code,
+                    url,
+                    resp.text[:200],
+                )
         except Exception as exc:
             logger.warning("OTLP span export failed (%s): %s", url, exc)
 
@@ -152,6 +178,20 @@ class LangfuseHttpExporter:
         self.public_key = public_key
         self.secret_key = secret_key
         self.timeout_seconds = timeout_seconds
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+
+    def _get_client(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=self.timeout_seconds)
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None and not self._client.is_closed:
+                self._client.close()
+            self._client = None
 
     def export_batch(self, spans: list[SpanRecord]) -> None:
         if not spans:
@@ -191,9 +231,16 @@ class LangfuseHttpExporter:
                 for span in spans
             ]
         }
+        url = f"{self.host}/api/public/ingestion"
         try:
-            with httpx.Client(timeout=self.timeout_seconds) as client:
-                client.post(f"{self.host}/api/public/ingestion", json=payload, headers=headers)
+            resp = self._get_client().post(url, json=payload, headers=headers)
+            if not resp.is_success:
+                logger.warning(
+                    "Langfuse span export returned HTTP %d (%s): %s",
+                    resp.status_code,
+                    url,
+                    resp.text[:200],
+                )
         except Exception as exc:
             logger.warning("Langfuse span export failed (%s): %s", self.host, exc)
 
@@ -246,14 +293,19 @@ class BatchedAsyncSpanExporter:
         last_flush = time.monotonic()
 
         while True:
-            remaining = max(0.01, self.flush_interval_seconds - (time.monotonic() - last_flush))
+            if batch:
+                remaining = max(0.01, self.flush_interval_seconds - (time.monotonic() - last_flush))
+            else:
+                remaining = self.flush_interval_seconds
             try:
                 item = self._queue.get(timeout=remaining)
             except queue.Empty:
                 if batch:
                     self._deliver_batch(batch)
                     batch = []
-                    last_flush = time.monotonic()
+                last_flush = time.monotonic()
+                if self._closed:
+                    return
                 continue
 
             if item is None:
@@ -266,7 +318,7 @@ class BatchedAsyncSpanExporter:
                 if batch:
                     self._deliver_batch(batch)
                     batch = []
-                    last_flush = time.monotonic()
+                last_flush = time.monotonic()
                 item.set()
                 continue
 
@@ -277,12 +329,15 @@ class BatchedAsyncSpanExporter:
                 last_flush = time.monotonic()
 
     def export_span(self, span: SpanRecord) -> None:
-        if self._closed:
-            return
-        try:
-            self._queue.put_nowait(span)
-        except queue.Full:
-            logger.debug("Dropping telemetry span %s because export queue is full", span.span_id)
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._queue.put_nowait(span)
+            except queue.Full:
+                logger.debug(
+                    "Dropping telemetry span %s because export queue is full", span.span_id
+                )
 
     def flush(self, timeout: float = 5.0) -> None:
         if self._closed or not self._thread.is_alive():
@@ -299,12 +354,19 @@ class BatchedAsyncSpanExporter:
             if self._closed:
                 return
             self._closed = True
+        atexit.unregister(self.close)
         try:
-            self._queue.put(None, timeout=1.0)
+            self._queue.put_nowait(None)
         except queue.Full:
             pass
         if self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        inner_close = getattr(self.inner, "close", None)
+        if callable(inner_close):
+            try:
+                inner_close()
+            except Exception:
+                pass
 
 
 def _parse_otlp_headers(raw: str) -> dict[str, str]:
