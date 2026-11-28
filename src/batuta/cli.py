@@ -6,6 +6,7 @@ import math
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -716,6 +717,58 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return (
+            "microsoft"
+            in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+        )
+    except OSError:
+        return False
+
+
+def _open_browser_url(url: str) -> bool:
+    """Opens a URL in the host browser cleanly across Windows, macOS, Linux, and WSL2."""
+    if _is_wsl():
+        wslview = shutil.which("wslview")
+        if wslview:
+            try:
+                subprocess.Popen(
+                    [wslview, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                return True
+            except OSError:
+                pass
+        cmd_exe = shutil.which("cmd.exe") or (
+            "/mnt/c/Windows/System32/cmd.exe"
+            if Path("/mnt/c/Windows/System32/cmd.exe").is_file()
+            else None
+        )
+        if cmd_exe:
+            try:
+                subprocess.Popen(
+                    [cmd_exe, "/c", "start", "", url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            except OSError:
+                pass
+        return False
+
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return False
+
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
 def _resolve_serve_auth_token(
     host: str,
     explicit_token: str | None,
@@ -811,10 +864,13 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     flush=True,
                 )
             if getattr(args, "open", False):
-                try:
-                    webbrowser.open(dashboard_url)
-                except Exception:
-                    pass
+                opened = _open_browser_url(dashboard_url)
+                if not opened and not getattr(args, "quiet", False):
+                    print(
+                        f"Open Batuta Dashboard in your browser: {dashboard_url}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             print(
                 json.dumps(
                     {

@@ -179,3 +179,36 @@ def test_deepseek_provider_routing_doctor_and_setup_preset(tmp_path: Path, monke
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
         registry.format_litellm_params(ep_no_env)
+
+
+def test_open_browser_url_uses_windows_interop_on_wsl_and_skips_headless_linux(
+    monkeypatch,
+) -> None:
+    import subprocess as sp
+
+    from batuta import cli as cli_mod
+
+    launched: list[list[str]] = []
+
+    def _fake_popen(cmd, **kwargs):
+        launched.append(list(cmd))
+
+    # 1. WSL2 prefers cmd.exe /c start "" <url> when wslview is absent
+    monkeypatch.setattr(cli_mod, "_is_wsl", lambda: True)
+    monkeypatch.setattr(
+        cli_mod.shutil,
+        "which",
+        lambda name: "/mnt/c/Windows/System32/cmd.exe" if name == "cmd.exe" else None,
+    )
+    monkeypatch.setattr(sp, "Popen", _fake_popen)
+    assert cli_mod._open_browser_url("http://127.0.0.1:8765/") is True
+    assert launched == [
+        ["/mnt/c/Windows/System32/cmd.exe", "/c", "start", "", "http://127.0.0.1:8765/"]
+    ]
+
+    # 2. Headless non-WSL Linux skips webbrowser.open cleanly instead of invoking gio
+    monkeypatch.setattr(cli_mod, "_is_wsl", lambda: False)
+    monkeypatch.setattr(cli_mod.sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert cli_mod._open_browser_url("http://127.0.0.1:8765/") is False
