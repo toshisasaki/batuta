@@ -138,6 +138,46 @@ def test_scanner_discards_low_confidence_false_positives_at_max_rank(tmp_path, m
     assert summary.vetted_findings == []
 
 
+def test_scanner_does_not_escalate_rejected_false_positives_and_isolates_errors(
+    tmp_path, monkeypatch
+) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "two.py").write_text("def f(x):\n    eval(x)\n    exec(x)\n", encoding="utf-8")
+    registry = ModelRegistry("config/models.yaml")
+    ranks_seen: list[int] = []
+
+    def fake_chat(**kwargs):
+        rank = kwargs["requested_rank"]
+        ranks_seen.append(rank)
+        if len(ranks_seen) == 1:
+            raise RuntimeError("transient single-finding failure")
+        payload = {
+            "finding_id": "FIND-0002",
+            "category": "SECURITY",
+            "severity": "LOW",
+            "confidence_score": 0.20,
+            "title": "Rejected FP",
+            "root_cause_analysis": "Benign",
+            "reproduction_hypothesis": "None",
+            "affected_locations": [{"file_path": "src/two.py", "start_line": 3, "end_line": 3}],
+            "suggested_fix_direction": "None",
+            "escalated_to_next_rank": False,
+        }
+        return (
+            {"choices": [{"message": {"role": "assistant", "content": json.dumps(payload)}}]},
+            _routing(rank),
+        )
+
+    monkeypatch.setattr(registry, "chat_completion", fake_chat)
+    agent = ScannerAnalyzerAgent(registry, dry_run=False)
+    summary = agent.scan_repository(tmp_path)
+    assert summary.raw_findings_count == 2
+    assert summary.vetted_findings == []
+    # Finding 1 failed gracefully; Finding 2 stopped at Rank 1 without escalating to Ranks 2..4
+    assert ranks_seen == [1, 1]
+
+
 def test_polyglot_scanner_stratified_sampling_and_since_diff(tmp_path):
     import subprocess
 
@@ -205,7 +245,7 @@ def test_scanner_records_telemetry_and_enforces_daily_cost_breaker(tmp_path, mon
     (src_dir / "danger.py").write_text("def run(x):\n    return eval(x)\n", encoding="utf-8")
 
     store = TelemetryStore(tmp_path / "tel.db")
-    breaker = TicketCircuitBreaker(CircuitBreakerConfig(max_daily_cost_usd=0.0025), store)
+    breaker = TicketCircuitBreaker(CircuitBreakerConfig(max_daily_cost_usd=0.0015), store)
     registry = ModelRegistry("config/models.yaml")
     # Route scanner to cloud Rank 2 so real non-zero USD cost accrues in TelemetryStore
     registry.config.agent_overrides["scanner_analyzer"] = {"min_rank": 2}

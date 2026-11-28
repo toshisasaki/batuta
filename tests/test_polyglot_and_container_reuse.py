@@ -141,3 +141,17 @@ def test_monorepo_target_aware_detection_and_pnpm_yarn_bun_package_managers(
     (bun_dir / "package.json").write_text('{"name":"b"}\n', encoding="utf-8")
     (bun_dir / "bun.lock").write_text("{}\n", encoding="utf-8")
     assert detect_project_toolchain(bun_dir)["test_commands"] == ["bun test"]
+
+    # Root with BOTH pyproject.toml and package.json respects target file extension (.py -> python)
+    hybrid = tmp_path / "hybrid_repo"
+    (hybrid / "src").mkdir(parents=True)
+    (hybrid / "pyproject.toml").write_text('[project]\nname = "hybrid"\n', encoding="utf-8")
+    (hybrid / "package.json").write_text('{"name":"hybrid"}\n', encoding="utf-8")
+    (hybrid / "src" / "worker.py").write_text("x = 1\n", encoding="utf-8")
+    py_tc = detect_project_toolchain(hybrid, target_files=["src/worker.py"])
+    assert py_tc["test_commands"] == ["pytest -q"]
+
+    # pnpm/yarn/bun commands pass DiffSpecValidator allowlist
+    assert DiffSpecValidator.sanitize_test_plan_commands(
+        ["pnpm test", "yarn test", "bun test", "bunx vitest"]
+    ) == ["pnpm test", "yarn test", "bun test", "bunx vitest"]

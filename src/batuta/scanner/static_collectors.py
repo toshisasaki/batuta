@@ -1,5 +1,6 @@
 import ast
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ from batuta.defaults import resolve_config_path
 from batuta.sandbox.manager import SandboxManager
 from batuta.scanner.schemas import FindingCategory, FindingSeverity, RawStaticFinding
 from batuta.vcs.git_safe import safe_host_git_cmd
+
+logger = logging.getLogger(__name__)
 
 _SKIP_DIRS = {
     ".git",
@@ -422,17 +425,35 @@ class StaticAnalysisCollector:
             )
 
     @staticmethod
-    def run_ruff_json(repo_path: str | Path) -> list[RawStaticFinding]:
+    def run_ruff_json(
+        repo_path: str | Path, target_files: list[str] | None = None
+    ) -> list[RawStaticFinding]:
         if shutil.which("ruff") is None:
             return []
-        proc = subprocess.run(
-            ["ruff", "check", "--output-format", "json", str(repo_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=SandboxManager.sanitize_env(),
-            check=False,
-        )
+        root = Path(repo_path).resolve()
+        if target_files is not None:
+            py_targets = [
+                str(root / tf)
+                for tf in target_files
+                if Path(tf).suffix.lower() == ".py" and (root / tf).is_file()
+            ]
+            if not py_targets:
+                return []
+            cmd = ["ruff", "check", "--output-format", "json", *py_targets]
+        else:
+            cmd = ["ruff", "check", "--output-format", "json", str(repo_path)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=SandboxManager.sanitize_env(),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.warning("ruff static scan failed or timed out: %s", exc)
+            return []
         if not proc.stdout.strip():
             return []
         try:
@@ -440,7 +461,6 @@ class StaticAnalysisCollector:
         except json.JSONDecodeError:
             return []
 
-        root = Path(repo_path).resolve()
         out: list[RawStaticFinding] = []
         for item in items:
             raw_file = item.get("filename", "")
@@ -466,27 +486,40 @@ class StaticAnalysisCollector:
 
     @staticmethod
     def run_semgrep_json(
-        repo_path: str | Path, rules_path: str = "docker/semgrep-rules.yaml"
+        repo_path: str | Path,
+        rules_path: str = "docker/semgrep-rules.yaml",
+        target_files: list[str] | None = None,
     ) -> list[RawStaticFinding]:
         resolved_rules = resolve_config_path(rules_path, "semgrep-rules.yaml")
         if shutil.which("semgrep") is None or not resolved_rules.exists():
             return []
-        proc = subprocess.run(
-            [
-                "semgrep",
-                "scan",
-                "--config",
-                str(resolved_rules),
-                "--json",
-                "--quiet",
-                str(repo_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=SandboxManager.sanitize_env(),
-            check=False,
-        )
+        root = Path(repo_path).resolve()
+        if target_files is not None:
+            targets = [str(root / tf) for tf in target_files if (root / tf).is_file()]
+            if not targets:
+                return []
+        else:
+            targets = [str(repo_path)]
+        try:
+            proc = subprocess.run(
+                [
+                    "semgrep",
+                    "scan",
+                    "--config",
+                    str(resolved_rules),
+                    "--json",
+                    "--quiet",
+                    *targets,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=SandboxManager.sanitize_env(),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.warning("semgrep static scan failed or timed out: %s", exc)
+            return []
         if not proc.stdout.strip():
             return []
         try:
@@ -494,7 +527,6 @@ class StaticAnalysisCollector:
         except json.JSONDecodeError:
             return []
 
-        root = Path(repo_path).resolve()
         out: list[RawStaticFinding] = []
         for res in payload.get("results") or []:
             raw_file = res.get("path", "")
@@ -529,6 +561,7 @@ class StaticAnalysisCollector:
         since_ref: str | None = None,
         max_files: int = 200,
     ) -> tuple[list[str], list[RawStaticFinding]]:
+        scoped = target_files is not None or bool(since_ref)
         if target_files is not None:
             rel_files = list(target_files)
         elif since_ref:
@@ -540,6 +573,7 @@ class StaticAnalysisCollector:
         findings = self.scan_python_ast(repo_path, py_files)
         findings.extend(self.scan_polyglot_patterns(repo_path, rel_files))
         if self.enable_cli_scanners:
-            findings.extend(self.run_ruff_json(repo_path))
-            findings.extend(self.run_semgrep_json(repo_path))
+            cli_targets = rel_files if scoped else None
+            findings.extend(self.run_ruff_json(repo_path, target_files=cli_targets))
+            findings.extend(self.run_semgrep_json(repo_path, target_files=cli_targets))
         return rel_files, findings

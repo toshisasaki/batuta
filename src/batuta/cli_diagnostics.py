@@ -108,22 +108,36 @@ def run_doctor(
     checks: list[dict[str, str]] = []
 
     # 1. Git repository check
-    git_proc = subprocess.run(
-        safe_host_git_cmd(repo, "rev-parse", "--is-inside-work-tree"),
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
-        status_proc = subprocess.run(
-            safe_host_git_cmd(repo, "status", "--porcelain"),
+    try:
+        git_proc = subprocess.run(
+            safe_host_git_cmd(repo, "rev-parse", "--is-inside-work-tree"),
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-        dirty = bool(status_proc.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        checks.append(
+            {
+                "name": "git_repository",
+                "status": "FAIL",
+                "detail": f"Git check failed ({exc})",
+                "fix": "Ensure git is installed and responsive",
+            }
+        )
+        git_proc = None
+    if git_proc is not None and git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
+        try:
+            status_proc = subprocess.run(
+                safe_host_git_cmd(repo, "status", "--porcelain"),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            dirty = bool(status_proc.stdout.strip())
+        except (subprocess.TimeoutExpired, OSError):
+            dirty = False
         checks.append(
             {
                 "name": "git_repository",
@@ -134,7 +148,7 @@ def run_doctor(
                 "fix": "git status" if dirty else "",
             }
         )
-    else:
+    elif git_proc is not None:
         checks.append(
             {
                 "name": "git_repository",
@@ -201,23 +215,29 @@ def run_doctor(
     arapuca_bin = shutil.which("arapuca")
     docker_reachable = False
     if docker_bin:
-        info_proc = subprocess.run(
-            ["docker", "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if info_proc.returncode == 0:
-            docker_reachable = True
-            img_proc = subprocess.run(
-                ["docker", "image", "inspect", configured_image],
+        try:
+            info_proc = subprocess.run(
+                ["docker", "info", "--format", "{{.ServerVersion}}"],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
             )
-            has_img = img_proc.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            info_proc = None
+        if info_proc is not None and info_proc.returncode == 0:
+            docker_reachable = True
+            try:
+                img_proc = subprocess.run(
+                    ["docker", "image", "inspect", configured_image],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                has_img = img_proc.returncode == 0
+            except (subprocess.TimeoutExpired, OSError):
+                has_img = False
             checks.append(
                 {
                     "name": "sandbox_runtime",
@@ -294,7 +314,7 @@ def run_doctor(
             }
         )
     else:
-        custom_cfg = sandbox_cfg.get("custom_cli") or {}
+        custom_cfg = sandbox_cfg.get("custom_worker_cli") or sandbox_cfg.get("custom_cli") or {}
         cmd_tpl = list(custom_cfg.get("command_template") or [])
         cli_bin = str(cmd_tpl[0]) if cmd_tpl else ""
         cli_ready = docker_reachable or bool(cli_bin and shutil.which(cli_bin))
@@ -311,19 +331,23 @@ def run_doctor(
 
     # 4. VCS readiness (GitHub, GitLab, Forgejo/Gitea)
     ready_vcs: list[str] = []
+    has_gh_env_token = bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     gh_bin = shutil.which("gh")
-    if gh_bin:
-        gh_auth = subprocess.run(
-            ["gh", "auth", "status"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if gh_auth.returncode == 0 or bool(os.environ.get("GITHUB_TOKEN")):
-            ready_vcs.append("github")
-    elif os.environ.get("GITHUB_TOKEN"):
+    if has_gh_env_token:
         ready_vcs.append("github")
+    elif gh_bin:
+        try:
+            gh_auth = subprocess.run(
+                ["gh", "auth", "status"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if gh_auth.returncode == 0:
+                ready_vcs.append("github")
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     if os.environ.get("GITLAB_TOKEN"):
         ready_vcs.append("gitlab")
@@ -378,10 +402,21 @@ def run_doctor(
             )
     else:
         try:
+            import sqlite3
+            from contextlib import closing
+
             cp_path = Path(checkpoints_db)
             if not cp_path.is_absolute():
                 cp_path = repo / cp_path
-            SqliteCheckpointSaver(cp_path)
+            if cp_path.exists():
+                with closing(sqlite3.connect(str(cp_path), timeout=3.0)) as conn:
+                    conn.execute("SELECT 1").fetchone()
+            else:
+                probe_dir = cp_path.parent
+                while not probe_dir.exists() and probe_dir.parent != probe_dir:
+                    probe_dir = probe_dir.parent
+                if not os.access(probe_dir, os.W_OK):
+                    raise PermissionError(f"Directory is not writable: {probe_dir}")
             checks.append(
                 {
                     "name": "checkpointer_storage",

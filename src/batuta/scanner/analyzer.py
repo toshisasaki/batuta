@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from contextlib import nullcontext
 from pathlib import Path
@@ -13,10 +14,13 @@ from batuta.gateway.model_registry import (
     active_telemetry_context,
     get_active_telemetry_context,
 )
+from batuta.governance.circuit_breaker import CircuitBreakerTrippedError
 from batuta.knowledge.store import KnowledgeStore
 from batuta.scanner.prompts import SCANNER_SYSTEM_PROMPT, build_scanner_slice_prompt
 from batuta.scanner.schemas import CodeLocation, FindingReport, RawStaticFinding, ScanSummary
 from batuta.scanner.static_collectors import StaticAnalysisCollector
+
+logger = logging.getLogger(__name__)
 
 
 class ScannerAnalyzerAgent:
@@ -205,43 +209,64 @@ class ScannerAnalyzerAgent:
                     )
                     continue
 
-                rank = 1
-                escalated_from: int | None = None
-                code_slice = self._numbered_slice(root / file_path, raw.start_line, raw.end_line)
-                report = self._invoke_finding_at_rank(
-                    rank=rank,
-                    escalated_from_rank=escalated_from,
-                    finding_id=fid,
-                    raw=raw,
-                    numbered_slice=code_slice,
-                    hydrated_context=hydrated_ctx,
-                    expanded_call_graph=None,
-                )
-
-                while (
-                    report.confidence_score < self.confidence_threshold
-                    or report.escalated_to_next_rank
-                ) and rank < self.model_registry.max_rank:
-                    escalated_from = rank
-                    rank += 1
-                    full_slice = self._numbered_slice(
-                        root / file_path, raw.start_line, raw.end_line, full_file=True
-                    )
-                    expanded_ctx = extractor.build_deliberation_context(
-                        repo_path=root, target_files=[file_path], hydrated_context=hydrated_ctx
+                try:
+                    rank = 1
+                    escalated_from: int | None = None
+                    code_slice = self._numbered_slice(
+                        root / file_path, raw.start_line, raw.end_line
                     )
                     report = self._invoke_finding_at_rank(
                         rank=rank,
                         escalated_from_rank=escalated_from,
                         finding_id=fid,
                         raw=raw,
-                        numbered_slice=full_slice,
+                        numbered_slice=code_slice,
                         hydrated_context=hydrated_ctx,
-                        expanded_call_graph=expanded_ctx,
+                        expanded_call_graph=None,
                     )
 
-                if report.confidence_score >= self.min_publish_confidence:
-                    vetted.append(report)
+                    # Only escalate uncertain findings or explicit step-up requests;
+                    # clearly rejected false positives (< min_publish_confidence) stop at Rank 1.
+                    while (
+                        report.escalated_to_next_rank
+                        or (
+                            self.min_publish_confidence
+                            <= report.confidence_score
+                            < self.confidence_threshold
+                        )
+                    ) and rank < self.model_registry.max_rank:
+                        escalated_from = rank
+                        rank += 1
+                        full_slice = self._numbered_slice(
+                            root / file_path, raw.start_line, raw.end_line, full_file=True
+                        )
+                        expanded_ctx = extractor.build_deliberation_context(
+                            repo_path=root,
+                            target_files=[file_path],
+                            hydrated_context=hydrated_ctx,
+                        )
+                        report = self._invoke_finding_at_rank(
+                            rank=rank,
+                            escalated_from_rank=escalated_from,
+                            finding_id=fid,
+                            raw=raw,
+                            numbered_slice=full_slice,
+                            hydrated_context=hydrated_ctx,
+                            expanded_call_graph=expanded_ctx,
+                        )
+
+                    if report.confidence_score >= self.min_publish_confidence:
+                        vetted.append(report)
+                except CircuitBreakerTrippedError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping scanner finding %s (%s:%d) after analysis error: %s",
+                        fid,
+                        raw.file_path,
+                        raw.start_line,
+                        exc,
+                    )
 
         return ScanSummary(
             repo_path=str(root),

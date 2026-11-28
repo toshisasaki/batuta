@@ -23,9 +23,14 @@ _SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([^:/]+):(.+)$")
 def parse_git_remote(remote_url: str) -> ParsedGitRemote:
     """Parses HTTPS or SSH git remote URLs into provider, host, repo_slug, and API base URL."""
     raw = remote_url.strip()
+    scheme = "https"
+    port: int | None = None
     if "://" in raw:
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if parsed.scheme in ("http", "https"):
+            scheme = parsed.scheme
         path = parsed.path.lstrip("/")
     else:
         match = _SCP_REMOTE_RE.match(raw)
@@ -39,19 +44,31 @@ def parse_git_remote(remote_url: str) -> ParsedGitRemote:
     if not host or not repo_slug:
         raise ValueError(f"Unable to extract host and repo_slug from: {remote_url}")
 
-    if "github.com" in host or os.environ.get("GITHUB_API_URL"):
+    host_with_port = f"{host}:{port}" if port is not None else host
+    gh_api_env = os.environ.get("GITHUB_API_URL", "").strip()
+    gh_env_host = (urlparse(gh_api_env).hostname or "").lower() if gh_api_env else ""
+
+    if host == "github.com" or host.endswith(".github.com"):
         provider: VcsProvider = "github"
-        api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-    elif "gitlab" in host or os.environ.get("GITLAB_TOKEN"):
+        api_base = (gh_api_env or "https://api.github.com").rstrip("/")
+    elif (
+        host == "gitlab.com"
+        or host.endswith(".gitlab.com")
+        or host.startswith("gitlab.")
+        or ".gitlab." in host
+    ):
         provider = "gitlab"
-        api_base = f"https://{host}/api/v4"
+        api_base = f"{scheme}://{host_with_port}/api/v4"
+    elif gh_api_env and gh_env_host and (gh_env_host == host or gh_env_host == f"api.{host}"):
+        provider = "github"
+        api_base = gh_api_env.rstrip("/")
     else:
         provider = "forgejo"
-        api_base = f"https://{host}/api/v1"
+        api_base = f"{scheme}://{host_with_port}/api/v1"
 
     return ParsedGitRemote(
         provider=provider,
-        host=host,
+        host=host_with_port,
         repo_slug=repo_slug,
         api_base_url=api_base,
     )
@@ -189,6 +206,8 @@ def create_issue_via_rest(
     url = f"{remote.api_base_url}/repos/{remote.repo_slug}/issues"
     headers = {"Authorization": f"token {token}"}
     payload = {"title": title, "body": body}
+    if labels:
+        payload["labels"] = labels
     with httpx.Client(timeout=timeout_seconds) as client:
         resp = client.post(url, headers=headers, json=payload)
         resp.raise_for_status()

@@ -225,3 +225,15 @@ def test_doctor_checks_configured_image_coding_worker_vcs_tokens_and_postgres_co
     ok_by_name = {c["name"]: c for c in rep_ok["checks"]}
     assert ok_by_name["checkpointer_storage"]["status"] == "PASS"
     assert "SELECT 1 OK" in ok_by_name["checkpointer_storage"]["detail"]
+
+    # 3. Local doctor check is non-destructive (does not create .batuta/checkpoints.db) and honors GH_TOKEN
+    clean_repo = tmp_path / "clean_repo"
+    clean_repo.mkdir()
+    subprocess.run(["git", "-C", str(clean_repo), "init", "-b", "main"], check=True)
+    monkeypatch.setenv("GH_TOKEN", "ghp-test-token")
+    monkeypatch.delenv("BATUTA_POSTGRES_DSN", raising=False)
+    rep_local = run_doctor(clean_repo, sandbox_config=str(custom_sb))
+    local_by_name = {c["name"]: c for c in rep_local["checks"]}
+    assert "github" in local_by_name["vcs_provider"]["detail"]
+    assert local_by_name["checkpointer_storage"]["status"] == "PASS"
+    assert not (clean_repo / ".batuta" / "checkpoints.db").exists()

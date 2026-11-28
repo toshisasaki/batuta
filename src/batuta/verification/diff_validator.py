@@ -15,6 +15,10 @@ _ALLOWED_SINGLE_BINARIES = {
     "go",
     "npm",
     "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "bunx",
     "vitest",
     "jest",
 }
@@ -137,7 +141,7 @@ class DiffSpecValidator:
                     f"(for {tc.test_name})"
                 )
                 continue
-            if tc.test_name.startswith("test_"):
+            if tc.test_name.startswith("test_") and target_test_path.suffix.lower() == ".py":
                 text = target_test_path.read_text(encoding="utf-8", errors="replace")
                 pattern = re.compile(
                     rf"^\s*(?:async\s+)?def\s+{re.escape(tc.test_name)}\b", re.MULTILINE

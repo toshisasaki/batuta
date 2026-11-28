@@ -12,6 +12,7 @@ from batuta.benchmark.schemas import (
     RoutingOptimizationReport,
     RoutingProfileConfig,
 )
+from batuta.defaults import resolve_config_path
 from batuta.gateway.model_registry import ModelRegistry, estimate_call_cost_usd
 
 
@@ -25,7 +26,8 @@ class BenchmarkSuiteRunner:
     def load_suite(
         benchmarks_path: str | Path = "config/benchmarks.yaml",
     ) -> tuple[list[BenchmarkCase], list[RoutingProfileConfig]]:
-        raw = yaml.safe_load(Path(benchmarks_path).read_text(encoding="utf-8")) or {}
+        resolved = resolve_config_path(benchmarks_path, "benchmarks.yaml")
+        raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
         cases = [BenchmarkCase(**c) for c in (raw.get("cases") or [])]
         profiles = [RoutingProfileConfig(**p) for p in (raw.get("profiles") or [])]
         return cases, profiles
@@ -182,75 +184,86 @@ class BenchmarkSuiteRunner:
         from batuta.verification.gate_runner import VerificationGateRunner
         from batuta.workers.coding_harness import HeadlessCodingHarness
 
-        with tempfile.TemporaryDirectory(prefix=f"batuta-bench-{case.case_id}-") as tmpdir:
-            tmp = Path(tmpdir)
-            gov_cfg = load_governance_config(governance_config)
-            tel_store = TelemetryStore(tmp / "telemetry.db")
-            socket_dir = tmp / "proxy"
-            async with ModelGatewayProxy(
-                self.model_registry, socket_dir=socket_dir, tcp_port=0
-            ) as proxy:
-                deps = WorkflowDependencies(
-                    model_registry=self.model_registry,
-                    knowledge_store=KnowledgeStore(tmp / "knowledge"),
-                    sandbox_manager=SandboxManager(sandbox_config, dry_run=dry_run_sandbox),
-                    coding_harness=HeadlessCodingHarness(),
-                    gate_runner=VerificationGateRunner(
-                        max_configured_rank=self.model_registry.max_rank,
-                        max_attempts=profile.max_attempts,
-                    ),
-                    pr_publisher=DraftPRPublisher(),
-                    proxy=proxy,
-                    persist_knowledge=False,
-                    dry_run_vcs=True,
-                    deliberation_orchestrator=BatutaGroupChatOrchestrator(
-                        self.model_registry, dry_run=dry_run_sandbox
-                    ),
-                    peer_reviewer=PostImplementationPeerReviewer(
-                        self.model_registry, dry_run=dry_run_sandbox
-                    ),
-                    telemetry_store=tel_store,
-                    circuit_breaker=TicketCircuitBreaker(gov_cfg.circuit_breakers, tel_store),
-                    governance_policy=GovernancePolicyEngine(gov_cfg.hitl_policies),
-                    audit_log=GovernanceAuditLog(tmp / "audit.db"),
-                )
-                graph = build_workflow_graph(deps, checkpointer=MemorySaver())
-                ticket_id = f"{case.case_id}-{profile.profile_name}"
-                thread_id = f"batuta-{ticket_id}"
-                init_state: BatutaWorkflowState = {
-                    "task": {
-                        "ticket_id": ticket_id,
-                        "repo_url": case.repo_url,
-                        "base_branch": case.base_branch,
-                        "title": case.title,
-                        "description": case.description,
-                        "target_files": list(case.target_files),
-                        "test_commands": list(case.test_commands),
-                        "initial_rank": profile.initial_implementer_rank,
-                        "max_attempts": profile.max_attempts,
-                    },
-                    "thread_id": thread_id,
-                    "sandbox_id": None,
-                    "branch_name": f"batuta/{ticket_id}",
-                    "current_rank": profile.initial_implementer_rank,
-                    "attempt_number": 1,
-                    "hydrated_context": None,
-                    "patch_result": None,
-                    "verification_report": None,
-                    "failure_diagnostics": [],
-                    "session_annotations": [],
-                    "retrospective_report": None,
-                    "status": "INGESTED",
-                    "pr_url": None,
-                }
-                out: dict[str, Any] = await graph.ainvoke(
-                    init_state, config={"configurable": {"thread_id": thread_id}}
-                )
-                passed = bool(out.get("pr_url")) and "__interrupt__" not in out
-                attempts_used = int(out.get("attempt_number") or 1)
-                escalations = 1 if out.get("escalated_from_rank") is not None else 0
-                usage = tel_store.get_ticket_usage(ticket_id)
-                return passed, attempts_used, escalations, usage.total_tokens, usage.total_cost_usd
+        prev_tel = self.model_registry._telemetry_store
+        prev_brk = self.model_registry._circuit_breaker
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"batuta-bench-{case.case_id}-") as tmpdir:
+                tmp = Path(tmpdir)
+                gov_cfg = load_governance_config(governance_config)
+                tel_store = TelemetryStore(tmp / "telemetry.db")
+                socket_dir = tmp / "proxy"
+                async with ModelGatewayProxy(
+                    self.model_registry, socket_dir=socket_dir, tcp_port=0
+                ) as proxy:
+                    deps = WorkflowDependencies(
+                        model_registry=self.model_registry,
+                        knowledge_store=KnowledgeStore(tmp / "knowledge"),
+                        sandbox_manager=SandboxManager(sandbox_config, dry_run=dry_run_sandbox),
+                        coding_harness=HeadlessCodingHarness(),
+                        gate_runner=VerificationGateRunner(
+                            max_configured_rank=self.model_registry.max_rank,
+                            max_attempts=profile.max_attempts,
+                        ),
+                        pr_publisher=DraftPRPublisher(),
+                        proxy=proxy,
+                        persist_knowledge=False,
+                        dry_run_vcs=True,
+                        deliberation_orchestrator=BatutaGroupChatOrchestrator(
+                            self.model_registry, dry_run=dry_run_sandbox
+                        ),
+                        peer_reviewer=PostImplementationPeerReviewer(
+                            self.model_registry, dry_run=dry_run_sandbox
+                        ),
+                        telemetry_store=tel_store,
+                        circuit_breaker=TicketCircuitBreaker(gov_cfg.circuit_breakers, tel_store),
+                        governance_policy=GovernancePolicyEngine(gov_cfg.hitl_policies),
+                        audit_log=GovernanceAuditLog(tmp / "audit.db"),
+                    )
+                    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
+                    ticket_id = f"{case.case_id}-{profile.profile_name}"
+                    thread_id = f"batuta-{ticket_id}"
+                    init_state: BatutaWorkflowState = {
+                        "task": {
+                            "ticket_id": ticket_id,
+                            "repo_url": case.repo_url,
+                            "base_branch": case.base_branch,
+                            "title": case.title,
+                            "description": case.description,
+                            "target_files": list(case.target_files),
+                            "test_commands": list(case.test_commands),
+                            "initial_rank": profile.initial_implementer_rank,
+                            "max_attempts": profile.max_attempts,
+                        },
+                        "thread_id": thread_id,
+                        "sandbox_id": None,
+                        "branch_name": f"batuta/{ticket_id}",
+                        "current_rank": profile.initial_implementer_rank,
+                        "attempt_number": 1,
+                        "hydrated_context": None,
+                        "patch_result": None,
+                        "verification_report": None,
+                        "failure_diagnostics": [],
+                        "session_annotations": [],
+                        "retrospective_report": None,
+                        "status": "INGESTED",
+                        "pr_url": None,
+                    }
+                    out: dict[str, Any] = await graph.ainvoke(
+                        init_state, config={"configurable": {"thread_id": thread_id}}
+                    )
+                    passed = bool(out.get("pr_url")) and "__interrupt__" not in out
+                    attempts_used = int(out.get("attempt_number") or 1)
+                    escalations = 1 if out.get("escalated_from_rank") is not None else 0
+                    usage = tel_store.get_ticket_usage(ticket_id)
+                    return (
+                        passed,
+                        attempts_used,
+                        escalations,
+                        usage.total_tokens,
+                        usage.total_cost_usd,
+                    )
+        finally:
+            self.model_registry.attach_telemetry(prev_tel, prev_brk)
 
     def _execute_case_live(
         self,

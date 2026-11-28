@@ -1,23 +1,60 @@
+import json
+import shlex
 from pathlib import Path
 from typing import Literal
 
 _ToolchainKind = Literal["python", "rust", "go", "node"]
 
+_EXT_TO_TOOLCHAIN: dict[str, _ToolchainKind] = {
+    ".py": "python",
+    ".rs": "rust",
+    ".go": "go",
+    ".ts": "node",
+    ".tsx": "node",
+    ".js": "node",
+    ".jsx": "node",
+    ".mjs": "node",
+    ".cjs": "node",
+}
 
-def _detect_manifest_kind(directory: Path) -> _ToolchainKind | None:
-    if (directory / "Cargo.toml").exists():
-        return "rust"
-    if (directory / "go.mod").exists():
-        return "go"
-    if (directory / "package.json").exists():
-        return "node"
-    if (
+
+def _has_manifest_for_kind(directory: Path, kind: _ToolchainKind) -> bool:
+    if kind == "rust":
+        return (directory / "Cargo.toml").exists()
+    if kind == "go":
+        return (directory / "go.mod").exists()
+    if kind == "node":
+        return (directory / "package.json").exists()
+    return (
         (directory / "pyproject.toml").exists()
         or (directory / "setup.py").exists()
         or (directory / "requirements.txt").exists()
-    ):
-        return "python"
+    )
+
+
+def _detect_manifest_kind(
+    directory: Path, preferred_kind: _ToolchainKind | None = None
+) -> _ToolchainKind | None:
+    if preferred_kind is not None and _has_manifest_for_kind(directory, preferred_kind):
+        return preferred_kind
+    for kind in ("rust", "go", "node", "python"):
+        if _has_manifest_for_kind(directory, kind):  # type: ignore[arg-type]
+            return kind  # type: ignore[return-value]
     return None
+
+
+def _package_json_has_script(pkg_dir: Path, script_name: str) -> bool:
+    pkg_json = pkg_dir / "package.json"
+    if not pkg_json.is_file():
+        return False
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        scripts = data.get("scripts")
+        if isinstance(scripts, dict):
+            return script_name in scripts
+        return False
+    except Exception:
+        return True
 
 
 def _detect_node_package_manager(
@@ -40,9 +77,10 @@ def _detect_node_package_manager(
 def _commands_for_package(pkg_dir: Path, root: Path, kind: _ToolchainKind) -> dict[str, list[str]]:
     rel_path = pkg_dir.relative_to(root).as_posix()
     is_root = rel_path in ("", ".")
+    quoted_rel = shlex.quote(rel_path)
 
     if kind == "python":
-        target = "." if is_root else rel_path
+        target = "." if is_root else quoted_rel
         return {
             "build_commands": [f"python -m compileall -q {target}"],
             "lint_commands": [f"ruff check {target}"],
@@ -56,7 +94,7 @@ def _commands_for_package(pkg_dir: Path, root: Path, kind: _ToolchainKind) -> di
                 "lint_commands": ["cargo clippy -- -D warnings"],
                 "test_commands": ["cargo test --quiet"],
             }
-        manifest = f"{rel_path}/Cargo.toml"
+        manifest = shlex.quote(f"{rel_path}/Cargo.toml")
         return {
             "build_commands": [f"cargo check --quiet --manifest-path {manifest}"],
             "lint_commands": [f"cargo clippy --manifest-path {manifest} -- -D warnings"],
@@ -64,7 +102,7 @@ def _commands_for_package(pkg_dir: Path, root: Path, kind: _ToolchainKind) -> di
         }
 
     if kind == "go":
-        pkg_pattern = "./..." if is_root else f"./{rel_path}/..."
+        pkg_pattern = "./..." if is_root else shlex.quote(f"./{rel_path}/...")
         return {
             "build_commands": [f"go build {pkg_pattern}"],
             "lint_commands": [f"go vet {pkg_pattern}"],
@@ -74,50 +112,51 @@ def _commands_for_package(pkg_dir: Path, root: Path, kind: _ToolchainKind) -> di
     # Node / TypeScript
     pm = _detect_node_package_manager(pkg_dir, root)
     has_ts = (pkg_dir / "tsconfig.json").exists()
+    tsconfig_arg = shlex.quote(f"{rel_path}/tsconfig.json")
     build_cmds: list[str] = []
     if has_ts:
         if pm == "pnpm":
             build_cmds = (
                 ["pnpm exec tsc --noEmit"]
                 if is_root
-                else [f"pnpm --dir {rel_path} exec tsc --noEmit"]
+                else [f"pnpm --dir {quoted_rel} exec tsc --noEmit"]
             )
         elif pm == "bun":
             build_cmds = (
-                ["bunx tsc --noEmit"]
-                if is_root
-                else [f"bunx tsc --noEmit -p {rel_path}/tsconfig.json"]
+                ["bunx tsc --noEmit"] if is_root else [f"bunx tsc --noEmit -p {tsconfig_arg}"]
             )
         else:
             build_cmds = (
                 ["npx --no-install tsc --noEmit"]
                 if is_root
-                else [f"npx --no-install tsc --noEmit -p {rel_path}/tsconfig.json"]
+                else [f"npx --no-install tsc --noEmit -p {tsconfig_arg}"]
             )
 
     if pm == "pnpm":
-        prefix = "pnpm" if is_root else f"pnpm --dir {rel_path}"
+        prefix = "pnpm" if is_root else f"pnpm --dir {quoted_rel}"
         return {
             "build_commands": build_cmds,
             "lint_commands": [f"{prefix} run --if-present lint"],
             "test_commands": [f"{prefix} run --if-present test"],
         }
     if pm == "yarn":
-        prefix = "yarn" if is_root else f"yarn --cwd {rel_path}"
+        prefix = "yarn" if is_root else f"yarn --cwd {quoted_rel}"
+        lint_cmds = [f"{prefix} run lint"] if _package_json_has_script(pkg_dir, "lint") else []
         return {
             "build_commands": build_cmds,
-            "lint_commands": [f"{prefix} run lint"],
+            "lint_commands": lint_cmds,
             "test_commands": [f"{prefix} test"],
         }
     if pm == "bun":
-        prefix = "bun" if is_root else f"bun --cwd {rel_path}"
+        prefix = "bun" if is_root else f"bun --cwd {quoted_rel}"
+        lint_cmds = [f"{prefix} run lint"] if _package_json_has_script(pkg_dir, "lint") else []
         return {
             "build_commands": build_cmds,
-            "lint_commands": [f"{prefix} run lint"],
+            "lint_commands": lint_cmds,
             "test_commands": [f"{prefix} test"],
         }
 
-    prefix = "npm" if is_root else f"npm --prefix {rel_path}"
+    prefix = "npm" if is_root else f"npm --prefix {quoted_rel}"
     return {
         "build_commands": build_cmds,
         "lint_commands": [f"{prefix} run lint --if-present"],
@@ -134,9 +173,10 @@ def _find_nearest_package_for_target(
     candidate = (root / clean).resolve()
     if root not in candidate.parents and candidate != root:
         return None
+    preferred_kind = _EXT_TO_TOOLCHAIN.get(Path(clean).suffix.lower())
     cur = candidate if candidate.is_dir() else candidate.parent
     while True:
-        kind = _detect_manifest_kind(cur)
+        kind = _detect_manifest_kind(cur, preferred_kind=preferred_kind)
         if kind is not None:
             return cur, kind
         if cur == root or cur.parent == cur:

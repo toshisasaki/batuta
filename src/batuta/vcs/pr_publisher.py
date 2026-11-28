@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from batuta.gateway.model_registry import ModelBindingMetadata
@@ -179,6 +180,25 @@ class DraftPRPublisher:
             text=True,
             check=True,
         )
+        staged_proc = subprocess.run(
+            safe_host_git_cmd(workspace_path, "diff", "--cached", "--name-only"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        cache_dirs = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+        cache_paths = [
+            p.strip()
+            for p in staged_proc.stdout.splitlines()
+            if p.strip() and cache_dirs.intersection(Path(p.strip()).parts)
+        ]
+        if cache_paths:
+            subprocess.run(
+                safe_host_git_cmd(workspace_path, "reset", "-q", "HEAD", "--", *cache_paths),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         status_proc = subprocess.run(
             safe_host_git_cmd(workspace_path, "status", "--porcelain"),
             capture_output=True,
@@ -232,14 +252,17 @@ class DraftPRPublisher:
             check=False,
         )
         if remote_proc.returncode == 0 and remote_proc.stdout.strip():
-            rest_url = create_pull_request_via_rest(
-                remote_proc.stdout.strip(),
-                head_branch=branch_name,
-                base_branch=base_branch,
-                title=f"[{ticket_id}] {title}",
-                body=body,
-                draft=draft,
-            )
+            try:
+                rest_url = create_pull_request_via_rest(
+                    remote_proc.stdout.strip(),
+                    head_branch=branch_name,
+                    base_branch=base_branch,
+                    title=f"[{ticket_id}] {title}",
+                    body=body,
+                    draft=draft,
+                )
+            except ValueError:
+                rest_url = None
             if rest_url:
                 return rest_url
 

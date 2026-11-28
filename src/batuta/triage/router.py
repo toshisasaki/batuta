@@ -214,7 +214,13 @@ class TriageRouterAgent:
         rationale = str(parsed.get("routing_rationale") or f"Routed {item.ticket_id} to {track}")[
             :300
         ]
-        target_modules = parsed.get("target_modules") or list(item.target_files)
+        raw_mods = parsed.get("target_modules")
+        if isinstance(raw_mods, str):
+            target_modules = [raw_mods.strip()] if raw_mods.strip() else list(item.target_files)
+        elif isinstance(raw_mods, list):
+            target_modules = [str(m) for m in raw_mods if str(m).strip()] or list(item.target_files)
+        else:
+            target_modules = list(item.target_files)
 
         try:
             return TriageDecision(

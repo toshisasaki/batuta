@@ -126,3 +126,32 @@ def test_pr_publisher_uses_rest_api_for_github_gitlab_and_forgejo_without_gh_cli
     assert captured_calls[0]["json"]["draft"] is True
     assert captured_calls[1]["json"]["title"] == "[T-1] Add REST support"
     assert captured_calls[2]["json"]["title"].startswith("WIP: ")
+
+
+def test_parse_git_remote_host_precedence_ports_and_dot_git_removal_detection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from batuta.vcs.git_safe import snapshot_git_metadata, verify_git_metadata_unchanged
+
+    # GITHUB_API_URL / GITLAB_TOKEN must NOT hijack Forgejo or GitLab remotes
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-xyz")
+
+    fj_local = parse_git_remote("http://git.internal:3000/team/service.git")
+    assert fj_local.provider == "forgejo"
+    assert fj_local.api_base_url == "http://git.internal:3000/api/v1"
+
+    gl_self = parse_git_remote("http://gitlab.internal:8080/org/app.git")
+    assert gl_self.provider == "gitlab"
+    assert gl_self.api_base_url == "http://gitlab.internal:8080/api/v4"
+
+    # Deleting .git inside sandbox triggers tamper detection
+    repo = tmp_path / "repo_del"
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    snap = snapshot_git_metadata(repo)
+    import shutil
+
+    shutil.rmtree(repo / ".git")
+    errors = verify_git_metadata_unchanged(repo, snap)
+    assert any("deleted or replaced" in e for e in errors)

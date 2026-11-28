@@ -50,9 +50,11 @@ def verify_git_metadata_unchanged(
     before: dict[str, str],
 ) -> list[str]:
     """Detects and cleans up any sandbox tampering with .git/config or .git/hooks/*."""
-    git_dir = Path(workspace_path) / ".git"
-    if not git_dir.is_dir() or not before:
+    if not before:
         return []
+    git_dir = Path(workspace_path) / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        return [".git directory was deleted or replaced inside sandbox"]
 
     after = snapshot_git_metadata(workspace_path)
     tampered: list[str] = []

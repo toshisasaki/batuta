@@ -463,10 +463,13 @@ class AG2GroupChatAdapter:
         qa_agent.register_reply([autogen.Agent, None], _qa_reply)
         sec_agent.register_reply([autogen.Agent, None], _sec_reply)
 
+        initiator = autogen.ConversableAgent(
+            name="DeliberationCoordinator", llm_config=False, human_input_mode="NEVER"
+        )
         group_chat = autogen.GroupChat(
             agents=[arch_agent, qa_agent, sec_agent],
             messages=[],
-            max_round=MAX_DEBATE_TURNS,
+            max_round=MAX_DEBATE_TURNS + 1,
             speaker_selection_method="round_robin",
         )
         manager = autogen.GroupChatManager(
@@ -474,7 +477,7 @@ class AG2GroupChatAdapter:
             llm_config=False,
             is_termination_msg=lambda m: "CONSENSUS_REACHED" in str(m.get("content", "")),
         )
-        arch_agent.initiate_chat(manager, message=f"Deliberate ticket {ticket_id}: {title}")
+        initiator.initiate_chat(manager, message=f"Deliberate ticket {ticket_id}: {title}")
 
         spec = state["spec"]
         tp = state["test_plan"]
