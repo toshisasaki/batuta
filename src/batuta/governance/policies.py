@@ -6,11 +6,14 @@ _SQL_DDL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ALTER TABLE", re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)),
     ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
     ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
+    ("TRUNCATE TABLE", re.compile(r"\bTRUNCATE\s+TABLE\b", re.IGNORECASE)),
+    ("DROP INDEX", re.compile(r"\bDROP\s+INDEX\b", re.IGNORECASE)),
     (
         "CREATE INDEX CONCURRENTLY",
         re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b", re.IGNORECASE),
     ),
     ("op.drop_table", re.compile(r"\bop\.drop_table\s*\(")),
+    ("op.drop_column", re.compile(r"\bop\.drop_column\s*\(")),
     ("op.alter_column", re.compile(r"\bop\.alter_column\s*\(")),
 )
 

@@ -20,11 +20,39 @@ _ALLOWED_SINGLE_BINARIES = {
 }
 
 
+_MAX_UNBOUNDED_DIFF_CHARS = 5 * 1024 * 1024
+
+
 class DiffSpecValidator:
     """Deterministically validates workspace git diffs against ImplementationSpec and TestPlan."""
 
     @staticmethod
-    def extract_workspace_diff(workspace_path: str, max_chars: int = 24000) -> str:
+    def list_workspace_changed_files(workspace_path: str) -> list[str]:
+        """Returns all tracked and untracked modified file paths directly from workspace git."""
+        ws = Path(workspace_path)
+        if not (ws / ".git").exists():
+            return []
+        proc = subprocess.run(
+            safe_host_git_cmd(ws, "status", "--porcelain", "-uall"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        changed: list[str] = []
+        for line in proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip().strip('"').replace("\\", "/")
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip().strip('"').replace("\\", "/")
+            if rel:
+                changed.append(rel)
+        return list(dict.fromkeys(changed))
+
+    @staticmethod
+    def extract_workspace_diff(workspace_path: str, max_chars: int | None = 24000) -> str:
         ws = Path(workspace_path)
         if not (ws / ".git").exists():
             return ""
@@ -64,9 +92,10 @@ class DiffSpecValidator:
                     )
 
         combined = "\n\n".join(parts)
-        if len(combined) > max_chars:
+        effective_limit = _MAX_UNBOUNDED_DIFF_CHARS if max_chars is None else max_chars
+        if len(combined) > effective_limit:
             marker = "\n... [DIFF TRUNCATED]"
-            combined = combined[: max_chars - len(marker)] + marker
+            combined = combined[: effective_limit - len(marker)] + marker
         return combined
 
     @staticmethod

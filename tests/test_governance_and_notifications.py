@@ -93,3 +93,114 @@ def test_governance_audit_log_computes_deterministic_sha256_attestation(tmp_path
 
     tampered = loaded[0].model_copy(update={"reviewer_identity": "spoof@evil.com"})
     assert GovernanceAuditLog.verify_record(tampered) is False
+
+
+def test_large_diff_beyond_24kb_still_triggers_policy_and_hashes_full_diff(tmp_path) -> None:
+    import hashlib
+    import subprocess
+
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Command
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.audit_log import GovernanceAuditLog
+    from batuta.governance.config import HitlPoliciesConfig
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.graph.workflow import WorkflowDependencies, build_workflow_graph
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.sandbox.manager import SandboxManager
+    from batuta.vcs.pr_publisher import DraftPRPublisher
+    from batuta.verification.diff_validator import DiffSpecValidator
+    from batuta.verification.gate_runner import VerificationGateRunner
+    from batuta.workers.coding_harness import HeadlessCodingHarness
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(ws)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.name", "T"], check=True)
+    (ws / "service.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws), "add", "service.py"], check=True)
+    subprocess.run(["git", "-C", str(ws), "commit", "-m", "init"], check=True)
+
+    # Write >30 KB padding followed by destructive SQL DDL past the 24 KB UI preview limit
+    padding = "\n".join(f"VAR_{i} = 'padding_value_{i:04d}'" for i in range(1100))
+    (ws / "service.py").write_text(f"{padding}\nSQL = 'DROP TABLE users;'\n", encoding="utf-8")
+
+    full_diff = DiffSpecValidator.extract_workspace_diff(str(ws), max_chars=None)
+    assert len(full_diff) > 26000
+    expected_full_sha = hashlib.sha256(full_diff.encode("utf-8")).hexdigest()
+
+    registry = ModelRegistry("config/models.yaml")
+    audit = GovernanceAuditLog(tmp_path / "audit.db")
+    sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+
+    # Point provision to our real temp repo with the >30 KB diff
+    orig_provision = sandbox_mgr.provision
+
+    def _provision_real(ticket_id, workspace_path, branch_name, **kwargs):
+        del workspace_path
+        kwargs["ephemeral_workspace"] = False
+        return orig_provision(ticket_id, str(ws), branch_name, **kwargs)
+
+    sandbox_mgr.provision = _provision_real  # type: ignore[method-assign]
+
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=KnowledgeStore(tmp_path / "k"),
+        sandbox_manager=sandbox_mgr,
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        governance_policy=GovernancePolicyEngine(HitlPoliciesConfig()),
+        audit_log=audit,
+    )
+    cfg = {"configurable": {"thread_id": "batuta-BIGDIFF-1"}}
+    state = {
+        "task": {
+            "ticket_id": "BIGDIFF-1",
+            "repo_url": str(ws),
+            "base_branch": "main",
+            "title": "Large refactor",
+            "description": "Modify service.py",
+            "target_files": ["service.py"],
+            "initial_rank": 1,
+            "max_attempts": 1,
+        },
+        "thread_id": "batuta-BIGDIFF-1",
+        "sandbox_id": None,
+        "branch_name": "batuta/BIGDIFF-1",
+        "current_rank": 1,
+        "attempt_number": 1,
+        "hydrated_context": None,
+        "patch_result": None,
+        "verification_report": None,
+        "failure_diagnostics": [],
+        "session_annotations": [],
+        "retrospective_report": None,
+        "status": "INGESTED",
+        "pr_url": None,
+    }
+    # Fast-path bypasses peer review, so verify full diff policy directly + via post_patch_policy_gate
+    graph_full = build_workflow_graph(deps, checkpointer=MemorySaver())
+    out = graph_full.invoke(state, config=cfg)
+    assert "__interrupt__" in out
+
+    # Approve and confirm diff_sha256 in audit log matches the FULL >30 KB diff, not 24 KB preview
+    resumed = graph_full.invoke(
+        Command(
+            resume={
+                "thread_id": "batuta-BIGDIFF-1",
+                "decision": "APPROVE",
+                "reviewer_identity": "sec@corp",
+            }
+        ),
+        config=cfg,
+    )
+    assert resumed.get("pr_url") is not None
+    events = audit.list_events("BIGDIFF-1")
+    assert len(events) == 1
+    assert events[0].diff_sha256 == expected_full_sha
+    assert len(resumed.get("latest_git_diff") or "") <= 24000

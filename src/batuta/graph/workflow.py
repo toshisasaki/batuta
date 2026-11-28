@@ -818,6 +818,12 @@ def build_workflow_graph(
             "status": "IMPLEMENTING",
         }
 
+    def _truncate_diff_preview(diff_text: str, max_chars: int = 24000) -> str:
+        if len(diff_text) <= max_chars:
+            return diff_text
+        marker = "\n... [DIFF TRUNCATED]"
+        return diff_text[: max_chars - len(marker)] + marker
+
     def post_patch_policy_gate(
         state: BatutaWorkflowState,
     ) -> Command[Literal["publish_draft_pr", "hitl_escalation"]]:
@@ -825,25 +831,35 @@ def build_workflow_graph(
             return Command(goto="publish_draft_pr")
 
         patch_result = state.get("patch_result") or {}
-        mod_files = list(patch_result.get("modified_files") or [])
         ws_path = state.get("workspace_path") or "."
-        git_diff = (
-            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000)
+        all_changed_files = list(
+            dict.fromkeys(
+                [
+                    *(patch_result.get("modified_files") or []),
+                    *(patch_result.get("added_test_files") or []),
+                    *DiffSpecValidator.list_workspace_changed_files(ws_path),
+                ]
+            )
+        )
+        # Evaluate policy against the complete untruncated diff so large patches cannot hide DDL
+        full_git_diff = (
+            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
             or state.get("latest_git_diff")
             or ""
         )
+        preview_diff = _truncate_diff_preview(full_git_diff)
         assert governance_policy is not None
-        triggers = governance_policy.evaluate_post_patch_diff(mod_files, git_diff)
+        triggers = governance_policy.evaluate_post_patch_diff(all_changed_files, full_git_diff)
         if triggers:
             return Command(
                 goto="hitl_escalation",
                 update={
                     "hitl_stage": "POST_PATCH_POLICY",
                     "failure_diagnostics": triggers,
-                    "latest_git_diff": git_diff,
+                    "latest_git_diff": preview_diff,
                 },
             )
-        return Command(goto="publish_draft_pr", update={"latest_git_diff": git_diff})
+        return Command(goto="publish_draft_pr", update={"latest_git_diff": preview_diff})
 
     def publish_draft_pr(state: BatutaWorkflowState) -> dict[str, Any]:
         task = state["task"]
@@ -884,12 +900,15 @@ def build_workflow_graph(
         )
 
         ws_path = state.get("workspace_path") or "."
-        diff_text = (
-            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000) if ws_path else "")
+        full_diff_text = (
+            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None) if ws_path else "")
             or state.get("latest_git_diff")
             or ""
         )
-        diff_sha256 = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text else ""
+        diff_sha256 = (
+            hashlib.sha256(full_diff_text.encode("utf-8")).hexdigest() if full_diff_text else ""
+        )
+        diff_text = _truncate_diff_preview(full_diff_text)
 
         if state.get("sandbox_id"):
             deps.sandbox_manager.destroy(
