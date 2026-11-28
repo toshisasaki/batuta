@@ -228,10 +228,19 @@ class PostgresBacklogStore(BacklogStore):
                     status = EXCLUDED.status,
                     title = EXCLUDED.title,
                     description = EXCLUDED.description,
+                    repo_url = EXCLUDED.repo_url,
+                    base_branch = EXCLUDED.base_branch,
                     target_files_json = EXCLUDED.target_files_json,
                     assigned_rank = EXCLUDED.assigned_rank,
                     requires_hitl_gate = EXCLUDED.requires_hitl_gate,
                     duplicate_of_id = EXCLUDED.duplicate_of_id,
+                    github_issue_number = EXCLUDED.github_issue_number,
+                    embedding_json = EXCLUDED.embedding_json,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
+                    next_retry_at = NULL,
                     updated_at = EXCLUDED.updated_at
                 """,
                 (
@@ -470,45 +479,28 @@ class PostgresBacklogStore(BacklogStore):
         expected_worker_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        set_clauses = [
+            "status = %s",
+            "claimed_by = NULL",
+            "claimed_at = NULL",
+            "heartbeat_at = NULL",
+            "prior_status_before_claim = NULL",
+            "updated_at = %s",
+        ]
+        params: list[Any] = [status, now]
+        if pr_url is not None:
+            set_clauses.insert(1, "pr_url = %s")
+            params.insert(1, pr_url)
         where_clause = "WHERE ticket_id = %s"
+        params.append(ticket_id)
+        if expected_worker_id is not None:
+            where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+            params.append(expected_worker_id)
         with self._pg_connect() as conn:
-            if pr_url is not None:
-                params: list[Any] = [status, pr_url, now, ticket_id]
-                if expected_worker_id is not None:
-                    where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
-                    params.append(expected_worker_id)
-                conn.execute(
-                    f"""
-                    UPDATE batuta_backlog_tickets
-                    SET status = %s,
-                        pr_url = %s,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = %s
-                    {where_clause}
-                    """,
-                    tuple(params),
-                )
-            else:
-                params = [status, now, ticket_id]
-                if expected_worker_id is not None:
-                    where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
-                    params.append(expected_worker_id)
-                conn.execute(
-                    f"""
-                    UPDATE batuta_backlog_tickets
-                    SET status = %s,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = %s
-                    {where_clause}
-                    """,
-                    tuple(params),
-                )
+            conn.execute(
+                f"UPDATE batuta_backlog_tickets SET {', '.join(set_clauses)} {where_clause}",
+                tuple(params),
+            )
             conn.commit()
 
     def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
@@ -534,32 +526,21 @@ class PostgresBacklogStore(BacklogStore):
         status: str | None = None,
         limit: int = 50,
     ) -> list[BacklogTicket]:
+        where_clause = "WHERE status = %s" if status is not None else ""
+        params: tuple[Any, ...] = (status, limit) if status is not None else (limit,)
         with self._pg_connect() as conn:
-            if status is not None:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM batuta_backlog_tickets
-                    WHERE status = %s
-                    ORDER BY
-                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
-                      priority_score DESC,
-                      created_at ASC
-                    LIMIT %s
-                    """,
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM batuta_backlog_tickets
-                    ORDER BY
-                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
-                      priority_score DESC,
-                      created_at ASC
-                    LIMIT %s
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM batuta_backlog_tickets
+                {where_clause}
+                ORDER BY
+                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  priority_score DESC,
+                  created_at ASC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
             return [self._dict_to_ticket(r) for r in rows]
 
     def list_active_for_dedup(self) -> list[BacklogTicket]:
@@ -608,7 +589,13 @@ class PostgresBacklogStore(BacklogStore):
         data: dict[str, Any],
         channel: str = "batuta_events",
     ) -> None:
-        payload = json.dumps({"event": event_type, "data": data})[:7500]
+        payload = json.dumps({"event": event_type, "data": data}, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > 7500:
+            summary_data: dict[str, Any] = {"truncated": True}
+            for key in ("ticket_id", "thread_id", "status", "queue_status", "pr_url"):
+                if key in data and data[key] is not None:
+                    summary_data[key] = str(data[key])[:256]
+            payload = json.dumps({"event": event_type, "data": summary_data}, ensure_ascii=False)
         with self._pg_connect() as conn:
             conn.execute("SELECT pg_notify(%s, %s)", (channel, payload))
             conn.commit()
@@ -803,10 +790,10 @@ class PostgresTelemetryStore(TelemetryStore):
             span_count=int(row["span_count"]) if row else 0,
         )
 
-    def get_daily_cost_usd(self, utc_date_prefix: str | None = None) -> float:
+    def get_daily_cost_usd(self, day_utc: str | None = None) -> float:
         from batuta.telemetry.store import _utc_day_bounds
 
-        day_start, day_end = _utc_day_bounds(utc_date_prefix)
+        day_start, day_end = _utc_day_bounds(day_utc)
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
@@ -819,26 +806,18 @@ class PostgresTelemetryStore(TelemetryStore):
         return float(row["daily_cost"]) if row else 0.0
 
     def list_spans(self, ticket_id: str | None = None, limit: int = 500) -> list[SpanRecord]:
+        where_clause = "WHERE ticket_id = %s" if ticket_id else ""
+        params: tuple[Any, ...] = (ticket_id, limit) if ticket_id else (limit,)
         with self._pg_connect() as conn:
-            if ticket_id:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM batuta_telemetry_spans
-                    WHERE ticket_id = %s
-                    ORDER BY started_at ASC
-                    LIMIT %s
-                    """,
-                    (ticket_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM batuta_telemetry_spans
-                    ORDER BY started_at ASC
-                    LIMIT %s
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM batuta_telemetry_spans
+                {where_clause}
+                ORDER BY started_at ASC, span_id ASC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
         return [SpanRecord(**r) for r in rows]
 
     def export_to_jsonl(
@@ -847,31 +826,24 @@ class PostgresTelemetryStore(TelemetryStore):
         exporter = JsonlFileExporter(output_path)
         exported = 0
         offset = 0
+        where_clause = "WHERE ticket_id = %s" if ticket_id else ""
         with self._pg_connect() as conn:
             while True:
-                if ticket_id:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM batuta_telemetry_spans
-                        WHERE ticket_id = %s
-                        ORDER BY started_at ASC
-                        LIMIT %s OFFSET %s
-                        """,
-                        (ticket_id, batch_size, offset),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM batuta_telemetry_spans
-                        ORDER BY started_at ASC
-                        LIMIT %s OFFSET %s
-                        """,
-                        (batch_size, offset),
-                    ).fetchall()
+                params: tuple[Any, ...] = (
+                    (ticket_id, batch_size, offset) if ticket_id else (batch_size, offset)
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM batuta_telemetry_spans
+                    {where_clause}
+                    ORDER BY started_at ASC, span_id ASC
+                    LIMIT %s OFFSET %s
+                    """,
+                    params,
+                ).fetchall()
                 if not rows:
                     break
-                for row in rows:
-                    exporter.export_span(SpanRecord(**row))
+                exporter.export_batch([SpanRecord(**row) for row in rows])
                 exported += len(rows)
                 if len(rows) < batch_size:
                     break
@@ -879,7 +851,9 @@ class PostgresTelemetryStore(TelemetryStore):
         return exported
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:
-        today_prefix = datetime.now(UTC).date().isoformat()
+        from batuta.telemetry.store import _utc_day_bounds
+
+        day_start, day_end = _utc_day_bounds()
         with self._pg_connect() as conn:
             totals = conn.execute(
                 """
@@ -890,12 +864,17 @@ class PostgresTelemetryStore(TelemetryStore):
                     COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost,
                     COALESCE(SUM(estimated_tokens_saved), 0) AS tokens_saved,
                     COALESCE(
-                        SUM(CASE WHEN started_at LIKE %s THEN estimated_cost_usd ELSE 0.0 END),
+                        SUM(
+                            CASE
+                                WHEN started_at >= %s AND started_at < %s THEN estimated_cost_usd
+                                ELSE 0.0
+                            END
+                        ),
                         0.0
                     ) AS daily_cost
                 FROM batuta_telemetry_spans
                 """,
-                (f"{today_prefix}%",),
+                (day_start, day_end),
             ).fetchone()
 
             debate_rows = conn.execute(
@@ -1100,20 +1079,13 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
         return record
 
     def list_events(self, ticket_id: str | None = None) -> list[AuditAttestationRecord]:
+        where_clause = "WHERE ticket_id = %s" if ticket_id else ""
+        params: tuple[Any, ...] = (ticket_id,) if ticket_id else ()
         with self._pg_connect() as conn:
-            if ticket_id:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM batuta_governance_audit_events
-                    WHERE ticket_id = %s
-                    ORDER BY created_at ASC
-                    """,
-                    (ticket_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM batuta_governance_audit_events ORDER BY created_at ASC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM batuta_governance_audit_events {where_clause} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
         return [AuditAttestationRecord(**r) for r in rows]
 
     def revoke_token(self, jti: str, *, revoked_by: str = "admin", reason: str = "") -> None:

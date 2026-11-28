@@ -443,45 +443,28 @@ class BacklogStore:
         expected_worker_id: str | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        set_clauses = [
+            "status = ?",
+            "claimed_by = NULL",
+            "claimed_at = NULL",
+            "heartbeat_at = NULL",
+            "prior_status_before_claim = NULL",
+            "updated_at = ?",
+        ]
+        params: list[object] = [status, now]
+        if pr_url is not None:
+            set_clauses.insert(1, "pr_url = ?")
+            params.insert(1, pr_url)
         where_clause = "WHERE ticket_id = ?"
+        params.append(ticket_id)
+        if expected_worker_id is not None:
+            where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+            params.append(expected_worker_id)
         with self._connect() as conn:
-            if pr_url is not None:
-                params: list[object] = [status, pr_url, now, ticket_id]
-                if expected_worker_id is not None:
-                    where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
-                    params.append(expected_worker_id)
-                conn.execute(
-                    f"""
-                    UPDATE backlog_tickets
-                    SET status = ?,
-                        pr_url = ?,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = ?
-                    {where_clause}
-                    """,
-                    tuple(params),
-                )
-            else:
-                params = [status, now, ticket_id]
-                if expected_worker_id is not None:
-                    where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
-                    params.append(expected_worker_id)
-                conn.execute(
-                    f"""
-                    UPDATE backlog_tickets
-                    SET status = ?,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = ?
-                    {where_clause}
-                    """,
-                    tuple(params),
-                )
+            conn.execute(
+                f"UPDATE backlog_tickets SET {', '.join(set_clauses)} {where_clause}",
+                tuple(params),
+            )
 
     def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
         clamped = max(1, min(int(priority_score), 100))
@@ -507,32 +490,21 @@ class BacklogStore:
         status: str | None = None,
         limit: int = 50,
     ) -> list[BacklogTicket]:
+        where_clause = "WHERE status = ?" if status is not None else ""
+        params: tuple[object, ...] = (status, limit) if status is not None else (limit,)
         with self._connect() as conn:
-            if status is not None:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM backlog_tickets
-                    WHERE status = ?
-                    ORDER BY
-                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
-                      priority_score DESC,
-                      created_at ASC
-                    LIMIT ?
-                    """,
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM backlog_tickets
-                    ORDER BY
-                      CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
-                      priority_score DESC,
-                      created_at ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM backlog_tickets
+                {where_clause}
+                ORDER BY
+                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  priority_score DESC,
+                  created_at ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
             return [self._row_to_ticket(r) for r in rows]
 
     def list_active_for_dedup(self) -> list[BacklogTicket]:

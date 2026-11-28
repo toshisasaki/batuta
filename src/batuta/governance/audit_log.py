@@ -152,20 +152,13 @@ class GovernanceAuditLog:
         return record
 
     def list_events(self, ticket_id: str | None = None) -> list[AuditAttestationRecord]:
+        where_clause = "WHERE ticket_id = ?" if ticket_id else ""
+        params: tuple[object, ...] = (ticket_id,) if ticket_id else ()
         with self._connect() as conn:
-            if ticket_id:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM governance_audit_events
-                    WHERE ticket_id = ?
-                    ORDER BY created_at ASC
-                    """,
-                    (ticket_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM governance_audit_events ORDER BY created_at ASC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM governance_audit_events {where_clause} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
             return [AuditAttestationRecord(**dict(r)) for r in rows]
 
     @staticmethod

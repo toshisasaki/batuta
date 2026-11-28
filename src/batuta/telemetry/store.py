@@ -4,6 +4,14 @@ from contextlib import AbstractContextManager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from batuta.sqlite_utils import init_sqlite_wal, sqlite_connection
+from batuta.telemetry.exporters import JsonlFileExporter, SpanExporter
+from batuta.telemetry.schemas import (
+    SpanRecord,
+    TelemetryDashboardMetrics,
+    TicketBudgetSnapshot,
+)
+
 
 def _utc_day_bounds(day_utc: str | None = None) -> tuple[str, str]:
     prefix = day_utc or datetime.now(UTC).strftime("%Y-%m-%d")
@@ -12,15 +20,6 @@ def _utc_day_bounds(day_utc: str | None = None) -> tuple[str, str]:
     except ValueError:
         next_day = f"{prefix}\uffff"
     return prefix, next_day
-
-
-from batuta.sqlite_utils import init_sqlite_wal, sqlite_connection
-from batuta.telemetry.exporters import JsonlFileExporter, SpanExporter
-from batuta.telemetry.schemas import (
-    SpanRecord,
-    TelemetryDashboardMetrics,
-    TicketBudgetSnapshot,
-)
 
 
 class TelemetryStore:
@@ -203,24 +202,49 @@ class TelemetryStore:
         return span
 
     def list_spans(self, ticket_id: str | None = None, limit: int = 500) -> list[SpanRecord]:
+        where_clause = "WHERE ticket_id = ?" if ticket_id else ""
+        params: tuple[object, ...] = (ticket_id, limit) if ticket_id else (limit,)
         with self._connect() as conn:
-            if ticket_id:
-                rows = conn.execute(
-                    "SELECT * FROM telemetry_spans WHERE ticket_id = ? ORDER BY started_at ASC LIMIT ?",
-                    (ticket_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM telemetry_spans ORDER BY started_at ASC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM telemetry_spans
+                {where_clause}
+                ORDER BY started_at ASC, span_id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
             return [SpanRecord(**dict(r)) for r in rows]
 
-    def export_to_jsonl(self, output_path: str | Path) -> int:
+    def export_to_jsonl(
+        self, output_path: str | Path, ticket_id: str | None = None, batch_size: int = 5000
+    ) -> int:
         exporter = JsonlFileExporter(output_path)
-        spans = self.list_spans(limit=10000)
-        exporter.export_batch(spans)
-        return len(spans)
+        exported = 0
+        offset = 0
+        where_clause = "WHERE ticket_id = ?" if ticket_id else ""
+        with self._connect() as conn:
+            while True:
+                params: tuple[object, ...] = (
+                    (ticket_id, batch_size, offset) if ticket_id else (batch_size, offset)
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM telemetry_spans
+                    {where_clause}
+                    ORDER BY started_at ASC, span_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    params,
+                ).fetchall()
+                if not rows:
+                    break
+                exporter.export_batch([SpanRecord(**dict(r)) for r in rows])
+                exported += len(rows)
+                if len(rows) < batch_size:
+                    break
+                offset += batch_size
+        return exported
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:
         day_start, day_end = _utc_day_bounds()
