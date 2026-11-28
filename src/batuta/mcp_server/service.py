@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import uuid
 from typing import Any, Literal
 
@@ -14,6 +15,8 @@ from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.prompts import format_interrupt_for_modality
 from batuta.telemetry.store import TelemetryStore
 from batuta.triage.schemas import IncomingWorkItem
+
+logger = logging.getLogger(__name__)
 
 
 class BatutaControlService:
@@ -62,12 +65,12 @@ class BatutaControlService:
             try:
                 q.put_nowait(message)
             except asyncio.QueueFull:
-                pass
+                logger.debug("Dropping SSE event %s for saturated subscriber queue", event_type)
         if relay_cluster and hasattr(self.backlog_store, "notify_event"):
             try:
                 self.backlog_store.notify_event(event_type, data)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("PostgreSQL NOTIFY relay failed for %s: %s", event_type, exc)
 
     async def listen_cluster_events(
         self,
@@ -89,12 +92,12 @@ class BatutaControlService:
                         evt_data = payload.get("data")
                         if isinstance(evt_data, dict):
                             self.publish_event(evt_type, evt_data, relay_cluster=False)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Ignoring malformed cluster NOTIFY payload: %s", exc)
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("PostgreSQL LISTEN loop exited unexpectedly: %s", exc)
 
     def register_thread(self, thread_id: str) -> None:
         self._tracked_threads.add(thread_id)
@@ -107,8 +110,8 @@ class BatutaControlService:
         if checkpointer is not None and hasattr(checkpointer, "list_thread_ids"):
             try:
                 ids.update(checkpointer.list_thread_ids())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to list checkpointer thread IDs: %s", exc)
         return sorted(ids)
 
     def _extract_interrupt_payload(self, thread_id: str) -> InterruptReviewPayload | None:
@@ -146,8 +149,8 @@ class BatutaControlService:
                     tid = (cfg.get("configurable") or {}).get("thread_id")
                     if tid:
                         ids.add(str(tid))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Async checkpointer alist() failed: %s", exc)
         return sorted(ids)
 
     async def _acollect_pending_approvals(self) -> list[InterruptReviewPayload]:
@@ -233,8 +236,8 @@ class BatutaControlService:
                 snap = self.graph.get_state({"configurable": {"thread_id": thread_id}})
                 if snap and getattr(snap, "values", None):
                     values = dict(snap.values)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Async checkpointer alist() failed: %s", exc)
             attestations = [r.model_dump() for r in self.audit_log.list_events(ticket_id)]
             return {
                 "uri": uri,

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 from collections import deque
 from datetime import UTC, datetime
@@ -10,6 +11,8 @@ import httpx
 from pydantic import BaseModel
 
 from batuta.governance.config import NotificationsConfig
+
+logger = logging.getLogger(__name__)
 
 
 class InterruptAlertRecord(BaseModel):
@@ -83,8 +86,8 @@ class InterruptNotifier:
                             webhooks_attempted += 1
                             try:
                                 client.post(url, content=raw_body, headers=headers)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("HITL webhook delivery failed (%s): %s", url, exc)
 
                         if self.config.ntfy_topic_url:
                             priority = "urgent" if risk_level in ("CRITICAL", "HIGH") else "default"
@@ -99,10 +102,14 @@ class InterruptNotifier:
                                     },
                                 )
                                 ntfy_sent = True
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
+                            except Exception as exc:
+                                logger.warning(
+                                    "HITL ntfy delivery failed (%s): %s",
+                                    self.config.ntfy_topic_url,
+                                    exc,
+                                )
+                except Exception as exc:
+                    logger.warning("HITL notification client initialization failed: %s", exc)
 
         record = InterruptAlertRecord(
             thread_id=thread_id,

@@ -43,6 +43,7 @@ from batuta.graph.workflow import (
     create_checkpointer,
 )
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
+from batuta.logging_config import configure_logging
 from batuta.mcp_server.http_server import BatutaControlHttpServer
 from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
 from batuta.mcp_server.service import BatutaControlService
@@ -936,15 +937,18 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
                     "pr_url": None,
                 }
                 async for event in graph.astream(initial_state, config=config):
-                    if args.format == "json":
-                        for node_name, node_out in event.items():
-                            status = node_out.get("status") if isinstance(node_out, dict) else None
+                    for node_name, node_out in event.items():
+                        status = node_out.get("status") if isinstance(node_out, dict) else None
+                        if args.format == "json":
                             print(
                                 json.dumps(
                                     {"event": "node_complete", "node": node_name, "status": status}
                                 ),
                                 flush=True,
                             )
+                        elif not getattr(args, "quiet", False):
+                            suffix = f" ({status})" if status else ""
+                            print(f"[batuta] {node_name}{suffix}", file=sys.stderr, flush=True)
 
                 snapshot = await graph.aget_state(config)
                 if snapshot.next:
@@ -1126,6 +1130,16 @@ def _cmd_gc(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", default=False, help="Enable DEBUG logging on stderr"
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Suppress live progress lines and non-error logs on stderr",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a JSON task")
@@ -1341,6 +1355,8 @@ def build_parser() -> argparse.ArgumentParser:
     fix_p.add_argument("--postgres-dsn", default=None)
     fix_p.add_argument("--dry-run", action="store_true")
     fix_p.add_argument("--format", choices=["text", "json"], default="text")
+    fix_p.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS)
+    fix_p.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS)
 
     tok_p = sub.add_parser("token", help="Manage signed reviewer bearer tokens")
     tok_sub = tok_p.add_subparsers(dest="token_command", required=True)
@@ -1391,6 +1407,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    configure_logging(
+        verbose=bool(getattr(args, "verbose", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
     if args.command == "run":
         return asyncio.run(_run_task(args))
     if args.command == "resume":
