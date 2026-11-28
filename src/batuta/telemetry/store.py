@@ -1,8 +1,18 @@
 import sqlite3
 import uuid
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+
+
+def _utc_day_bounds(day_utc: str | None = None) -> tuple[str, str]:
+    prefix = day_utc or datetime.now(UTC).strftime("%Y-%m-%d")
+    try:
+        next_day = (date.fromisoformat(prefix) + timedelta(days=1)).isoformat()
+    except ValueError:
+        next_day = f"{prefix}\uffff"
+    return prefix, next_day
+
 
 from batuta.sqlite_utils import init_sqlite_wal, sqlite_connection
 from batuta.telemetry.exporters import JsonlFileExporter, SpanExporter
@@ -71,6 +81,12 @@ class TelemetryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_telemetry_phase
                 ON telemetry_spans (phase, agent_role)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_started_at
+                ON telemetry_spans (started_at)
                 """
             )
 
@@ -148,15 +164,15 @@ class TelemetryStore:
             )
 
     def get_daily_cost_usd(self, day_utc: str | None = None) -> float:
-        prefix = day_utc or datetime.now(UTC).strftime("%Y-%m-%d")
+        day_start, day_end = _utc_day_bounds(day_utc)
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS daily_cost
                 FROM telemetry_spans
-                WHERE started_at LIKE ?
+                WHERE started_at >= ? AND started_at < ?
                 """,
-                (f"{prefix}%",),
+                (day_start, day_end),
             ).fetchone()
             assert row is not None
             return float(row["daily_cost"])
@@ -207,6 +223,7 @@ class TelemetryStore:
         return len(spans)
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:
+        day_start, day_end = _utc_day_bounds()
         with self._connect() as conn:
             totals = conn.execute(
                 """
@@ -215,9 +232,19 @@ class TelemetryStore:
                     COUNT(*) AS spans,
                     COALESCE(SUM(total_tokens), 0) AS total_tokens,
                     COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost,
-                    COALESCE(SUM(estimated_tokens_saved), 0) AS tokens_saved
+                    COALESCE(SUM(estimated_tokens_saved), 0) AS tokens_saved,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN started_at >= ? AND started_at < ? THEN estimated_cost_usd
+                                ELSE 0.0
+                            END
+                        ),
+                        0.0
+                    ) AS daily_cost
                 FROM telemetry_spans
-                """
+                """,
+                (day_start, day_end),
             ).fetchone()
             assert totals is not None
 
@@ -282,7 +309,7 @@ class TelemetryStore:
             total_spans=int(totals["spans"] or 0),
             total_tokens=int(totals["total_tokens"] or 0),
             total_cost_usd=round(float(totals["total_cost"] or 0.0), 6),
-            daily_cost_usd=round(self.get_daily_cost_usd(), 6),
+            daily_cost_usd=round(float(totals["daily_cost"] or 0.0), 6),
             estimated_tokens_saved_by_hydration=int(totals["tokens_saved"] or 0),
             debate_average_turns=round(avg_turns, 2),
             debate_deadlock_rate=round(deadlock_rate, 4),

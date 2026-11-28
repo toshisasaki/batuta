@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import contextvars
 import inspect
@@ -555,7 +556,11 @@ class ModelRegistry:
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ModelBindingMetadata]:
-        self._check_breaker()
+        captured_ctx = _TELEMETRY_CONTEXT.get()
+        if captured_ctx is not None and self._circuit_breaker is not None:
+            await asyncio.to_thread(
+                self._circuit_breaker.check_before_step, captured_ctx["ticket_id"]
+            )
         started_iso = datetime.now(UTC).isoformat()
         t0 = time.monotonic()
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
@@ -579,13 +584,15 @@ class ModelRegistry:
             original_requested_rank=requested_rank,
             agent_name=agent_name,
         )
-        self._record_completion_telemetry(
+        await asyncio.to_thread(
+            self._record_completion_telemetry,
             messages=messages,
             response=resp,
             metadata=meta,
             agent_name=agent_name,
             started_iso=started_iso,
             duration_ms=(time.monotonic() - t0) * 1000.0,
+            ctx_override=captured_ctx,
         )
         return resp, meta
 
@@ -599,8 +606,11 @@ class ModelRegistry:
         response_format: dict[str, Any] | None = None,
     ) -> tuple[AsyncIterator[dict[str, Any]], ModelBindingMetadata]:
         """Streams SSE completion chunks while recording exact or estimated token telemetry."""
-        self._check_breaker()
         captured_ctx = _TELEMETRY_CONTEXT.get()
+        if captured_ctx is not None and self._circuit_breaker is not None:
+            await asyncio.to_thread(
+                self._circuit_breaker.check_before_step, captured_ctx["ticket_id"]
+            )
         started_iso = datetime.now(UTC).isoformat()
         t0 = time.monotonic()
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
@@ -692,7 +702,8 @@ class ModelRegistry:
                         "completion_tokens": completion_tokens,
                     },
                 }
-                self._record_completion_telemetry(
+                await asyncio.to_thread(
+                    self._record_completion_telemetry,
                     messages=messages,
                     response=synthetic_resp,
                     metadata=meta,

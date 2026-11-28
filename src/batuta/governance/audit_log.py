@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+import threading
 import uuid
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,9 @@ class GovernanceAuditLog:
     def __init__(self, db_path: str | Path = ".batuta/governance_audit.db") -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._revoked_lock = threading.Lock()
+        self._revoked_cache: set[str] = set()
+        self._revoked_cache_sig: tuple[int, int, int, int] | None = None
         self._init_db()
 
     def _connect(self, *, immediate: bool = False) -> AbstractContextManager[sqlite3.Connection]:
@@ -178,23 +182,46 @@ class GovernanceAuditLog:
         )
         return expected == record.attestation_sha256
 
+    def _db_file_sig(self) -> tuple[int, int, int, int]:
+        try:
+            st = self.db_path.stat()
+            db_mtime, db_size = st.st_mtime_ns, st.st_size
+        except OSError:
+            db_mtime, db_size = 0, 0
+        wal_path = Path(f"{self.db_path}-wal")
+        try:
+            wst = wal_path.stat()
+            wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
+        except OSError:
+            wal_mtime, wal_size = 0, 0
+        return (db_mtime, db_size, wal_mtime, wal_size)
+
     def revoke_token(self, jti: str, *, revoked_by: str = "admin", reason: str = "") -> None:
         now = datetime.now(UTC).isoformat()
+        clean_jti = jti.strip()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO revoked_tokens (jti, revoked_by, reason, revoked_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (jti.strip(), revoked_by.strip() or "admin", reason.strip(), now),
+                (clean_jti, revoked_by.strip() or "admin", reason.strip(), now),
             )
+        with self._revoked_lock:
+            self._revoked_cache.add(clean_jti)
+            self._revoked_cache_sig = None
 
     def is_token_revoked(self, jti: str) -> bool:
         if not jti:
             return False
-        with self._connect() as conn:
-            row = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
-            return row is not None
+        with self._revoked_lock:
+            sig = self._db_file_sig()
+            if self._revoked_cache_sig != sig:
+                with self._connect() as conn:
+                    rows = conn.execute("SELECT jti FROM revoked_tokens").fetchall()
+                self._revoked_cache = {str(r["jti"]) for r in rows}
+                self._revoked_cache_sig = sig
+            return jti in self._revoked_cache
 
     def prune_revoked_tokens_older_than(
         self,
@@ -217,4 +244,7 @@ class GovernanceAuditLog:
                 "DELETE FROM revoked_tokens WHERE revoked_at < ?",
                 (cutoff,),
             )
-            return int(cur.rowcount or 0)
+            deleted = int(cur.rowcount or 0)
+        with self._revoked_lock:
+            self._revoked_cache_sig = None
+        return deleted

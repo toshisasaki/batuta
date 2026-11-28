@@ -77,6 +77,7 @@ class PostgresBacklogStore(BacklogStore):
         self.dsn = dsn
         self.db_path = Path(dsn)
         self._use_pool = use_pool
+        self._has_pgvector: bool | None = None
         if auto_init:
             self._init_db()
 
@@ -614,13 +615,17 @@ class PostgresBacklogStore(BacklogStore):
 
     def has_pgvector_extension(self) -> bool:
         """Returns True if the optional pgvector extension is installed on the PostgreSQL host."""
+        if self._has_pgvector is not None:
+            return self._has_pgvector
         try:
             with self._pg_connect() as conn:
                 row = conn.execute(
                     "SELECT 1 FROM pg_extension WHERE extname = 'vector' LIMIT 1"
                 ).fetchone()
-                return row is not None
+                self._has_pgvector = row is not None
+                return self._has_pgvector
         except Exception:
+            self._has_pgvector = False
             return False
 
     def search_similar_active_tickets(
@@ -717,6 +722,12 @@ class PostgresTelemetryStore(TelemetryStore):
                 ON batuta_telemetry_spans (ticket_id, started_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pg_telemetry_started_at
+                ON batuta_telemetry_spans (started_at)
+                """
+            )
             conn.commit()
 
     def record_span(self, span: SpanRecord) -> None:
@@ -793,15 +804,17 @@ class PostgresTelemetryStore(TelemetryStore):
         )
 
     def get_daily_cost_usd(self, utc_date_prefix: str | None = None) -> float:
-        prefix = utc_date_prefix or datetime.now(UTC).date().isoformat()
+        from batuta.telemetry.store import _utc_day_bounds
+
+        day_start, day_end = _utc_day_bounds(utc_date_prefix)
         with self._pg_connect() as conn:
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS daily_cost
                 FROM batuta_telemetry_spans
-                WHERE started_at LIKE %s
+                WHERE started_at >= %s AND started_at < %s
                 """,
-                (f"{prefix}%",),
+                (day_start, day_end),
             ).fetchone()
         return float(row["daily_cost"]) if row else 0.0
 

@@ -155,6 +155,15 @@ class BatutaControlHttpServer:
             max_failures=max_auth_failures,
             window_seconds=auth_window_seconds,
         )
+        self._token_manager: ReviewerTokenManager | None = (
+            ReviewerTokenManager(self.auth_token, previous_secrets=self.previous_auth_tokens)
+            if self.auth_token
+            else None
+        )
+        self._token_manager_key: tuple[str, tuple[str, ...]] = (
+            self.auth_token,
+            tuple(self.previous_auth_tokens),
+        )
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
 
@@ -189,15 +198,21 @@ class BatutaControlHttpServer:
                 return v.strip()
         return ""
 
+    def _get_token_manager(self) -> ReviewerTokenManager:
+        key = (self.auth_token, tuple(self.previous_auth_tokens))
+        if self._token_manager is None or self._token_manager_key != key:
+            self._token_manager = ReviewerTokenManager(
+                self.auth_token, previous_secrets=self.previous_auth_tokens
+            )
+            self._token_manager_key = key
+        return self._token_manager
+
     def _verify_supplied_token(self, supplied: str) -> tuple[bool, ReviewerClaims | None]:
         if not self.auth_token or not supplied:
             return False, None
         if supplied.startswith(ReviewerTokenManager.PREFIX):
             try:
-                mgr = ReviewerTokenManager(
-                    self.auth_token, previous_secrets=self.previous_auth_tokens
-                )
-                claims = mgr.verify_token(
+                claims = self._get_token_manager().verify_token(
                     supplied, revoked_check=self.service.audit_log.is_token_revoked
                 )
                 return True, claims
@@ -337,7 +352,9 @@ class BatutaControlHttpServer:
                     await self._send_json(writer, 400, {"error": str(exc)})
                     return
                 supplied_tok = str(body.get("token") or "").strip()
-                ok, session_claims = self._verify_supplied_token(supplied_tok)
+                ok, session_claims = await asyncio.to_thread(
+                    self._verify_supplied_token, supplied_tok
+                )
                 if not ok:
                     self._auth_rate_limiter.record_failure(client_ip)
                     await self._send_json(writer, 401, {"error": "Invalid credentials"})
@@ -448,7 +465,9 @@ class BatutaControlHttpServer:
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
-            authorized, claims = self._authenticate_request(headers, method=method)
+            authorized, claims = await asyncio.to_thread(
+                self._authenticate_request, headers, method
+            )
             if not authorized:
                 has_supplied_creds = bool(
                     headers.get("authorization", "").strip()
@@ -521,16 +540,16 @@ class BatutaControlHttpServer:
                 return
 
             if method == "GET" and path == "/sse":
-                pending = await self.service.acall_tool("list_pending_approvals", {})
-                initial_events = (
-                    "event: endpoint\ndata: /mcp\n\n"
-                    f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n"
-                ).encode()
                 snapshot_only = (
                     query_params.get("once", ["0"])[0] == "1"
                     or headers.get("x-sse-mode", "").lower() == "snapshot"
                 )
                 if snapshot_only:
+                    pending = await self.service.acall_tool("list_pending_approvals", {})
+                    initial_events = (
+                        "event: endpoint\ndata: /mcp\n\n"
+                        f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n"
+                    ).encode()
                     head = (
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: text/event-stream\r\n"
@@ -539,31 +558,42 @@ class BatutaControlHttpServer:
                         "Connection: close\r\n\r\n"
                     ).encode("latin-1")
                     writer.write(head + initial_events)
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=10.0)
                     return
 
-                head = (
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/event-stream\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n\r\n"
-                ).encode("latin-1")
-                writer.write(head + initial_events)
-                await writer.drain()
-
+                # Subscribe BEFORE fetching initial snapshot to eliminate TOCTOU dropped events
                 queue = self.service.subscribe_events()
                 try:
+                    pending = await self.service.acall_tool("list_pending_approvals", {})
+                    initial_events = (
+                        "event: endpoint\ndata: /mcp\n\n"
+                        f"event: hitl_interrupt\ndata: {json.dumps(pending)}\n\n"
+                    ).encode()
+                    head = (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                    ).encode("latin-1")
+                    writer.write(head + initial_events)
+                    await asyncio.wait_for(writer.drain(), timeout=10.0)
+
                     while True:
                         try:
                             evt = await asyncio.wait_for(queue.get(), timeout=15.0)
+                            safe_evt = (
+                                str(evt.get("event") or "message")
+                                .replace("\r", "")
+                                .replace("\n", "")
+                            )
                             frame = (
-                                f"event: {evt['event']}\ndata: {json.dumps(evt['data'])}\n\n"
+                                f"event: {safe_evt}\ndata: {json.dumps(evt.get('data'))}\n\n"
                             ).encode()
                             writer.write(frame)
                         except TimeoutError:
                             writer.write(b": keepalive\n\n")
-                        await writer.drain()
-                except (ConnectionError, OSError, asyncio.CancelledError):
+                        await asyncio.wait_for(writer.drain(), timeout=10.0)
+                except (ConnectionError, OSError, TimeoutError, asyncio.CancelledError):
                     pass
                 finally:
                     self.service.unsubscribe_events(queue)
@@ -693,8 +723,10 @@ class BatutaControlHttpServer:
                 return
 
             if method == "GET" and path == "/api/v1/telemetry/summary":
-                metrics = self.service.telemetry_store.get_dashboard_metrics().model_dump()
-                await self._send_json(writer, 200, metrics)
+                metrics_obj = await asyncio.to_thread(
+                    self.service.telemetry_store.get_dashboard_metrics
+                )
+                await self._send_json(writer, 200, metrics_obj.model_dump())
                 return
 
             await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})

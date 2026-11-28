@@ -328,39 +328,27 @@ class BacklogStore:
         ref_time = now or datetime.now(UTC)
         cutoff = (ref_time - timedelta(seconds=lease_ttl_seconds)).isoformat()
         now_iso = ref_time.isoformat()
-        recovered: list[str] = []
         with self._connect(immediate=True) as conn:
             rows = conn.execute(
                 """
-                SELECT ticket_id, prior_status_before_claim
-                FROM backlog_tickets
+                UPDATE backlog_tickets
+                SET status = CASE
+                        WHEN prior_status_before_claim IN ('QUEUED', 'PAUSED_PREEMPTED')
+                            THEN prior_status_before_claim
+                        ELSE 'QUEUED'
+                    END,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    prior_status_before_claim = NULL,
+                    updated_at = ?
                 WHERE status = 'IN_PROGRESS'
                   AND COALESCE(heartbeat_at, claimed_at, updated_at) < ?
+                RETURNING ticket_id
                 """,
-                (cutoff,),
+                (now_iso, cutoff),
             ).fetchall()
-            for r in rows:
-                tid = str(r["ticket_id"])
-                restore = (
-                    str(r["prior_status_before_claim"])
-                    if r["prior_status_before_claim"] in ("QUEUED", "PAUSED_PREEMPTED")
-                    else "QUEUED"
-                )
-                conn.execute(
-                    """
-                    UPDATE backlog_tickets
-                    SET status = ?,
-                        claimed_by = NULL,
-                        claimed_at = NULL,
-                        heartbeat_at = NULL,
-                        prior_status_before_claim = NULL,
-                        updated_at = ?
-                    WHERE ticket_id = ?
-                    """,
-                    (restore, now_iso, tid),
-                )
-                recovered.append(tid)
-        return recovered
+        return [str(r["ticket_id"]) for r in rows]
 
     def schedule_retry(
         self,

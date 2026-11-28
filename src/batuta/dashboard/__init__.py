@@ -1,3 +1,4 @@
+import functools
 from pathlib import Path
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -9,8 +10,9 @@ _MIME_TYPES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=16)
 def load_static_asset(filename: str) -> tuple[bytes, str]:
-    """Loads a static PWA dashboard asset and returns (content_bytes, content_type)."""
+    """Loads and caches a static PWA dashboard asset, returning (content_bytes, content_type)."""
     safe_name = Path(filename).name
     asset_path = _STATIC_DIR / safe_name
     if not asset_path.is_file():

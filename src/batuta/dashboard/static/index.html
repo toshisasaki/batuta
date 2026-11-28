@@ -269,64 +269,68 @@
       }
     }
 
-    async function loadApprovals() {
+    function renderApprovals(items) {
       const el = document.getElementById("panel-approvals");
       const savedDrafts = {};
       el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
         if (ta.value) savedDrafts[ta.dataset.revThread] = ta.value;
       });
+      if (!items.length) {
+        el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>';
+        return;
+      }
+      el.innerHTML = items.map(p => {
+        const tid = esc(p.thread_id);
+        const ticket = esc(p.ticket_id);
+        const risk = esc(p.risk_level);
+        return `
+          <div class="card" id="card-${tid}" data-card-thread="${tid}">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>${ticket}</strong>
+              <span class="badge risk-${risk}">${risk}</span>
+            </div>
+            <p>${esc(p.trigger_reason)}</p>
+            <p class="muted"><strong>Architecture:</strong> ${esc(p.architectural_summary)}</p>
+            <p class="muted"><strong>Security:</strong> ${esc(p.security_verdict_summary)}</p>
+            <p class="muted"><strong>Diff:</strong> ${esc(p.diff_stat_summary)}</p>
+            <div class="actions">
+              <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
+            </div>
+            <div id="drawer-${tid}" class="drawer hidden"></div>
+            <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
+            <div class="actions">
+              <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE')">Approve</button>
+              <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE')">Request Revision</button>
+              <button class="btn-danger" data-thread="${tid}" onclick="decide(this.dataset.thread,'ABORT')">Abort</button>
+            </div>
+            <div class="muted" data-decision-err="${tid}" style="margin-top:6px;"></div>
+          </div>
+        `;
+      }).join("");
+
+      el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
+        if (savedDrafts[ta.dataset.revThread]) ta.value = savedDrafts[ta.dataset.revThread];
+      });
+
+      const targetThread = new URLSearchParams(window.location.search).get("thread");
+      if (targetThread) {
+        const matched = items.find(p => p.thread_id === targetThread);
+        const card = Array.from(el.querySelectorAll("[data-card-thread]")).find(
+          node => node.dataset.cardThread === targetThread
+        );
+        if (card && matched) {
+          card.classList.add("card-highlight");
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          toggleAuditDrawer(matched.thread_id, matched.ticket_id);
+        }
+      }
+    }
+
+    async function loadApprovals() {
+      const el = document.getElementById("panel-approvals");
       try {
         const data = await api("/api/v1/approvals");
-        const items = data.pending_approvals || [];
-        if (!items.length) {
-          el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>';
-          return;
-        }
-        el.innerHTML = items.map(p => {
-          const tid = esc(p.thread_id);
-          const ticket = esc(p.ticket_id);
-          const risk = esc(p.risk_level);
-          return `
-            <div class="card" id="card-${tid}" data-card-thread="${tid}">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong>${ticket}</strong>
-                <span class="badge risk-${risk}">${risk}</span>
-              </div>
-              <p>${esc(p.trigger_reason)}</p>
-              <p class="muted"><strong>Architecture:</strong> ${esc(p.architectural_summary)}</p>
-              <p class="muted"><strong>Security:</strong> ${esc(p.security_verdict_summary)}</p>
-              <p class="muted"><strong>Diff:</strong> ${esc(p.diff_stat_summary)}</p>
-              <div class="actions">
-                <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
-              </div>
-              <div id="drawer-${tid}" class="drawer hidden"></div>
-              <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
-              <div class="actions">
-                <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE')">Approve</button>
-                <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE')">Request Revision</button>
-                <button class="btn-danger" data-thread="${tid}" onclick="decide(this.dataset.thread,'ABORT')">Abort</button>
-              </div>
-              <div class="muted" data-decision-err="${tid}" style="margin-top:6px;"></div>
-            </div>
-          `;
-        }).join("");
-
-        el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
-          if (savedDrafts[ta.dataset.revThread]) ta.value = savedDrafts[ta.dataset.revThread];
-        });
-
-        const targetThread = new URLSearchParams(window.location.search).get("thread");
-        if (targetThread) {
-          const matched = items.find(p => p.thread_id === targetThread);
-          const card = Array.from(el.querySelectorAll("[data-card-thread]")).find(
-            node => node.dataset.cardThread === targetThread
-          );
-          if (card && matched) {
-            card.classList.add("card-highlight");
-            card.scrollIntoView({ behavior: "smooth", block: "center" });
-            toggleAuditDrawer(matched.thread_id, matched.ticket_id);
-          }
-        }
+        renderApprovals(data.pending_approvals || []);
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
       }
@@ -537,8 +541,20 @@
           const frames = buf.split(/\r?\n\r?\n/);
           buf = frames.pop() || "";
           for (const frame of frames) {
-            if (
-              frame.includes("event: hitl_interrupt") ||
+            if (frame.includes("event: hitl_interrupt")) {
+              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
+              let handledInline = false;
+              if (dataLine && activeTab === "approvals") {
+                try {
+                  const payload = JSON.parse(dataLine.slice(5).trim());
+                  if (Array.isArray(payload.pending_approvals)) {
+                    renderApprovals(payload.pending_approvals);
+                    handledInline = true;
+                  }
+                } catch (_) {}
+              }
+              if (!handledInline && activeTab === "approvals") loadApprovals();
+            } else if (
               frame.includes("event: decision_submitted") ||
               frame.includes("event: feature_injected") ||
               frame.includes("event: worker_preempted") ||
@@ -572,13 +588,13 @@
       else if (activeTab === "knowledge") loadKnowledge();
     }
 
-    // Resume an active HttpOnly cookie session transparently on reload
+    // Resume an active HttpOnly cookie session transparently on reload (single approvals fetch)
     (async function bootstrapSession() {
       try {
-        await api("/api/v1/approvals");
+        const initial = await api("/api/v1/approvals");
         sessionConnected = true;
         authStatusEl.textContent = "Session active";
-        loadApprovals();
+        renderApprovals(initial.pending_approvals || []);
         connectLiveSse();
       } catch (_) {
         sessionConnected = false;

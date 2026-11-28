@@ -77,27 +77,41 @@ class BatutaControlService:
         postgres_dsn: str,
         channel: str = "batuta_events",
     ) -> None:
-        """Relays PostgreSQL LISTEN/NOTIFY cluster events onto local SSE subscriber queues."""
+        """Relays PostgreSQL LISTEN/NOTIFY cluster events onto local SSE queues with backoff reconnect."""
         import psycopg
 
         if not channel.replace("_", "").isalnum():
             raise ValueError(f"Invalid PostgreSQL LISTEN channel: {channel}")
-        try:
-            async with await psycopg.AsyncConnection.connect(postgres_dsn, autocommit=True) as conn:
-                await conn.execute(f"LISTEN {channel}")
-                async for notify in conn.notifies():
-                    try:
-                        payload = json.loads(notify.payload)
-                        evt_type = str(payload.get("event") or "cluster_event")
-                        evt_data = payload.get("data")
-                        if isinstance(evt_data, dict):
-                            self.publish_event(evt_type, evt_data, relay_cluster=False)
-                    except Exception as exc:
-                        logger.debug("Ignoring malformed cluster NOTIFY payload: %s", exc)
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.warning("PostgreSQL LISTEN loop exited unexpectedly: %s", exc)
+        backoff = 1.0
+        while True:
+            try:
+                async with await psycopg.AsyncConnection.connect(
+                    postgres_dsn, autocommit=True
+                ) as conn:
+                    await conn.execute(f"LISTEN {channel}")
+                    backoff = 1.0
+                    async for notify in conn.notifies():
+                        try:
+                            payload = json.loads(notify.payload)
+                            evt_type = str(payload.get("event") or "cluster_event")
+                            evt_data = payload.get("data")
+                            if isinstance(evt_data, dict):
+                                self.publish_event(evt_type, evt_data, relay_cluster=False)
+                        except Exception as exc:
+                            logger.debug("Ignoring malformed cluster NOTIFY payload: %s", exc)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "PostgreSQL LISTEN loop disconnected (%s); reconnecting in %.1fs",
+                    exc,
+                    backoff,
+                )
+                try:
+                    await asyncio.sleep(backoff)
+                except asyncio.CancelledError:
+                    return
+                backoff = min(30.0, backoff * 2.0)
 
     def register_thread(self, thread_id: str) -> None:
         self._tracked_threads.add(thread_id)
@@ -140,9 +154,13 @@ class BatutaControlService:
         return None
 
     async def _aall_known_thread_ids(self) -> list[str]:
-        ids = set(self._all_known_thread_ids())
+        ids = set(await asyncio.to_thread(self._all_known_thread_ids))
         checkpointer = getattr(self.graph, "checkpointer", None)
-        if checkpointer is not None and hasattr(checkpointer, "alist"):
+        if (
+            checkpointer is not None
+            and not hasattr(checkpointer, "list_thread_ids")
+            and hasattr(checkpointer, "alist")
+        ):
             try:
                 async for tup in checkpointer.alist(None):
                     cfg = getattr(tup, "config", None) or {}
@@ -154,12 +172,17 @@ class BatutaControlService:
         return sorted(ids)
 
     async def _acollect_pending_approvals(self) -> list[InterruptReviewPayload]:
-        pending: list[InterruptReviewPayload] = []
-        for tid in await self._aall_known_thread_ids():
-            payload = await self._aextract_interrupt_payload(tid)
-            if payload is not None:
-                pending.append(payload)
-        return pending
+        thread_ids = await self._aall_known_thread_ids()
+        if not thread_ids:
+            return []
+        sem = asyncio.Semaphore(8)
+
+        async def _check(tid: str) -> InterruptReviewPayload | None:
+            async with sem:
+                return await self._aextract_interrupt_payload(tid)
+
+        results = await asyncio.gather(*(_check(tid) for tid in thread_ids))
+        return [payload for payload in results if payload is not None]
 
     async def aread_resource(self, uri: str) -> dict[str, Any]:
         """Async resource reader compatible with async-only checkpointers like AsyncPostgresSaver."""
@@ -170,7 +193,7 @@ class BatutaControlService:
         if uri.startswith("workflow://tickets/") and uri.endswith("/audit-bundle"):
             ticket_id = uri.removeprefix("workflow://tickets/").removesuffix("/audit-bundle")
             thread_id = f"batuta-{ticket_id}"
-            ticket = self.backlog_store.get_ticket(ticket_id)
+            ticket = await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id)
             values: dict[str, Any] = {}
             try:
                 snap = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
@@ -178,12 +201,15 @@ class BatutaControlService:
                     values = dict(snap.values)
             except Exception:
                 try:
-                    snap = self.graph.get_state({"configurable": {"thread_id": thread_id}})
+                    snap = await asyncio.to_thread(
+                        self.graph.get_state, {"configurable": {"thread_id": thread_id}}
+                    )
                     if snap and getattr(snap, "values", None):
                         values = dict(snap.values)
                 except Exception:
                     pass
-            attestations = [r.model_dump() for r in self.audit_log.list_events(ticket_id)]
+            events = await asyncio.to_thread(self.audit_log.list_events, ticket_id)
+            attestations = [r.model_dump() for r in events]
             return {
                 "uri": uri,
                 "ticket_id": ticket_id,
@@ -198,7 +224,7 @@ class BatutaControlService:
                 "attestations": attestations,
             }
 
-        return self.read_resource(uri)
+        return await asyncio.to_thread(self.read_resource, uri)
 
     def read_resource(self, uri: str) -> dict[str, Any]:
         if uri == "workflow://threads/active":
@@ -345,17 +371,24 @@ class BatutaControlService:
             ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
                 "batuta-"
             )
-            if self.backlog_store.get_ticket(ticket_id) is not None:
+            if await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id) is not None:
                 if "__interrupt__" in resumed:
-                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+                    await asyncio.to_thread(
+                        self.backlog_store.update_status, ticket_id, "ESCALATED_HITL"
+                    )
                 elif resumed.get("pr_url"):
-                    self.backlog_store.update_status(
-                        ticket_id, "PR_READY", pr_url=resumed["pr_url"]
+                    await asyncio.to_thread(
+                        self.backlog_store.update_status,
+                        ticket_id,
+                        "PR_READY",
+                        resumed["pr_url"],
                     )
                 elif resumed.get("status") == "FAILED":
-                    self.backlog_store.update_status(ticket_id, "FAILED")
+                    await asyncio.to_thread(self.backlog_store.update_status, ticket_id, "FAILED")
                 else:
-                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+                    await asyncio.to_thread(
+                        self.backlog_store.update_status, ticket_id, "ESCALATED_HITL"
+                    )
 
             attestations = resumed.get("attestation_records") or []
             latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
@@ -369,7 +402,7 @@ class BatutaControlService:
             self.publish_event("decision_submitted", out)
             return out
 
-        return self.call_tool(name, arguments)
+        return await asyncio.to_thread(self.call_tool, name, arguments)
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "list_pending_approvals":
