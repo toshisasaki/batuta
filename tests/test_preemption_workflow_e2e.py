@@ -215,3 +215,88 @@ def test_triage_sensitive_module_governance_interrupt(tmp_path):
     assert resumed["triage_approved"] is True
     assert resumed["pr_url"] == "https://github.com/dry-run/repo/pull/GOV-AUTH"
     assert resumed["status"] == "RETROSPECTIVE_COMPLETE"
+
+
+def test_preemption_at_peer_review_reprovisions_destroyed_sandbox_cleanly(tmp_path):
+    registry = ModelRegistry("config/models.yaml")
+    sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+    knowledge_store = KnowledgeStore(tmp_path / "knowledge_pr")
+    backlog_store = BacklogStore(tmp_path / "backlog_pr.db")
+    preemption = PreemptionCoordinator(backlog_store)
+    triage_router = TriageRouterAgent(registry, dry_run=True)
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=triage_router,
+        preemption=preemption,
+    )
+
+    scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="BUG-PR-PREEMPT",
+            source="AUTONOMOUS_SCANNER",
+            title="Fix retry loop",
+            description="Prevent stale retry counter",
+            repo_url=str(tmp_path),
+            target_files=["src/retry.py"],
+            labels=["type:bug", "agent:queued"],
+            finding_category="BUG",
+            finding_severity="HIGH",
+        )
+    )
+
+    gate_runner = _passing_gate_runner(registry)
+    orig_run = gate_runner.run_in_sandbox
+    injected = {"done": False}
+
+    def run_then_inject_track_a(**kw):
+        res = orig_run(**kw)
+        if kw["ticket_id"] == "BUG-PR-PREEMPT" and not injected["done"]:
+            injected["done"] = True
+            scheduler.submit_work_item(
+                IncomingWorkItem(
+                    ticket_id="FEAT-PR-URGENT",
+                    source="HUMAN_CLI",
+                    title="Urgent customer fix",
+                    description="Preempt Track B right before run_peer_review",
+                    repo_url=str(tmp_path),
+                    target_files=["src/api.py"],
+                    labels=["type:feature"],
+                )
+            )
+        return res
+
+    gate_runner.run_in_sandbox = run_then_inject_track_a  # type: ignore[method-assign]
+
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=knowledge_store,
+        sandbox_manager=sandbox_mgr,
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=gate_runner,
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        preemption_coordinator=preemption,
+    )
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=_PREEMPT_OPTS)
+
+    # 1. Track B preempts at run_peer_review and destroys its sandbox
+    out_1 = scheduler.run_next_ticket(graph)
+    assert out_1 is not None
+    assert out_1["ticket_id"] == "BUG-PR-PREEMPT"
+    assert out_1["queue_status"] == "PAUSED_PREEMPTED"
+    assert sandbox_mgr._active_sessions == {}
+
+    # 2. Track A runs first to completion
+    out_2 = scheduler.run_next_ticket(graph)
+    assert out_2 is not None
+    assert out_2["ticket_id"] == "FEAT-PR-URGENT"
+    assert out_2["queue_status"] == "PR_READY"
+
+    # 3. Track B resumes cleanly, detects destroyed sandbox in run_peer_review, re-provisions, and succeeds
+    out_3 = scheduler.run_next_ticket(graph)
+    assert out_3 is not None
+    assert out_3["ticket_id"] == "BUG-PR-PREEMPT"
+    assert out_3["resumed_from_preemption"] is True
+    assert out_3["queue_status"] == "PR_READY"
+    assert out_3["pr_url"] == "https://github.com/dry-run/repo/pull/BUG-PR-PREEMPT"

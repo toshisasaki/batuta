@@ -1,5 +1,6 @@
 import hashlib
 import os
+import shutil
 import tempfile
 import uuid
 from collections.abc import AsyncIterator
@@ -15,7 +16,11 @@ from langgraph.types import Command, interrupt
 from batuta.backlog.scheduler import PreemptionCoordinator
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
-from batuta.deliberation.schemas import ImplementationSpec, TestPlan
+from batuta.deliberation.schemas import (
+    FileModificationPlan,
+    ImplementationSpec,
+    TestPlan,
+)
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelRegistry,
@@ -222,6 +227,57 @@ def build_workflow_graph(
     if telemetry_store is not None or circuit_breaker is not None:
         deps.model_registry.attach_telemetry(telemetry_store, circuit_breaker)
 
+    notified_interrupts: set[tuple[str, str, int, int]] = set()
+    snapshotted_diffs: dict[tuple[str, str, int, int], tuple[str, str]] = {}
+
+    def _is_resuming_interrupt() -> bool:
+        """Returns True when LangGraph re-enters an interrupted node with resume values."""
+        try:
+            from langgraph.config import get_config
+
+            cfg = get_config()
+            scratchpad = (cfg.get("configurable") or {}).get("__pregel_scratchpad")
+            return bool(getattr(scratchpad, "resume", None))
+        except Exception:
+            return False
+
+    def _interrupt_dedup_key(state: BatutaWorkflowState, stage: str) -> tuple[str, str, int, int]:
+        return (
+            state["thread_id"],
+            stage,
+            state.get("attempt_number", 1),
+            len(state.get("attestation_records") or []),
+        )
+
+    def _truncate_diff_preview(diff_text: str, max_chars: int = 24000) -> str:
+        if len(diff_text) <= max_chars:
+            return diff_text
+        marker = "\n... [DIFF TRUNCATED]"
+        return diff_text[: max_chars - len(marker)] + marker
+
+    def _snapshot_workspace_diff(state: BatutaWorkflowState) -> tuple[str | None, str | None]:
+        ws_path = state.get("workspace_path")
+        full_diff = (
+            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
+            if ws_path and Path(ws_path).exists()
+            else ""
+        )
+        if full_diff:
+            return (
+                hashlib.sha256(full_diff.encode("utf-8")).hexdigest(),
+                _truncate_diff_preview(full_diff),
+            )
+        return state.get("pending_diff_sha256"), state.get("latest_git_diff")
+
+    def _cleanup_workspace_if_deferred(state: BatutaWorkflowState) -> None:
+        sandbox_id = state.get("sandbox_id")
+        if sandbox_id and sandbox_id in deps.sandbox_manager._active_sessions:
+            deps.sandbox_manager.destroy(sandbox_id, cleanup_workspace=True)
+            return
+        ws_path = state.get("workspace_path")
+        if ws_path and state.get("workspace_ephemeral") is True:
+            shutil.rmtree(ws_path, ignore_errors=True)
+
     def _tel_ctx(state: BatutaWorkflowState, phase: str) -> Any:
         if not flags.enable_telemetry_and_breakers:
             return nullcontext()
@@ -261,6 +317,7 @@ def build_workflow_graph(
     def _trip_breaker(
         state: BatutaWorkflowState, exc: CircuitBreakerTrippedError, phase: str
     ) -> Command[Literal["hitl_escalation"]]:
+        diff_sha, preview_diff = _snapshot_workspace_diff(state)
         if state.get("sandbox_id"):
             deps.sandbox_manager.destroy(state["sandbox_id"])  # type: ignore[arg-type]
         _record_node_span(
@@ -274,13 +331,17 @@ def build_workflow_graph(
             goto="hitl_escalation",
             update={
                 "sandbox_id": None,
+                "workspace_path": None,
+                "workspace_ephemeral": False,
+                "pending_diff_sha256": diff_sha,
+                "latest_git_diff": preview_diff,
                 "status": "CIRCUIT_BREAKER_TRIPPED",
                 "hitl_stage": "CIRCUIT_BREAKER",
                 "circuit_breaker_error": str(exc),
             },
         )
 
-    def _provision_fresh_sandbox(state: BatutaWorkflowState) -> tuple[str, str]:
+    def _provision_fresh_sandbox(state: BatutaWorkflowState) -> tuple[str, str, bool]:
         task = state["task"]
         ticket_id = task["ticket_id"]
         branch_name = state["branch_name"]
@@ -314,7 +375,7 @@ def build_workflow_graph(
             if start_res.exit_code != 0:
                 session.container_running = False
 
-        return session.sandbox_id, session.workspace_path
+        return session.sandbox_id, session.workspace_path, session.ephemeral_workspace
 
     def _check_preemption(state: BatutaWorkflowState, paused_before_node: str) -> bool:
         if (
@@ -441,7 +502,10 @@ def build_workflow_graph(
 
     def triage_governance_gate(
         state: BatutaWorkflowState,
-    ) -> Command[Literal["run_deliberation", "run_retrospective"]]:
+    ) -> Command[Any]:
+        next_after_triage: Literal["run_deliberation", "provision_sandbox"] = (
+            "run_deliberation" if flags.enable_deliberation else "provision_sandbox"
+        )
         if state.get("requires_triage_hitl") is True and not state.get("triage_approved"):
             task = state["task"]
             triggers = (
@@ -463,13 +527,17 @@ def build_workflow_graph(
                 security_verdict_summary="Pre-deliberation high-impact governance policy gate.",
                 diff_stat_summary="No changes applied yet.",
             )
-            if notifier is not None:
-                notifier.notify_interrupt(payload.model_dump())
-            _record_node_span(
-                state, phase="TRIAGE", agent_role="governance_gate", status="HITL_PAUSED"
-            )
+            dedup_key = _interrupt_dedup_key(state, "TRIAGE_GOVERNANCE")
+            if not _is_resuming_interrupt() and dedup_key not in notified_interrupts:
+                notified_interrupts.add(dedup_key)
+                if notifier is not None:
+                    notifier.notify_interrupt(payload.model_dump())
+                _record_node_span(
+                    state, phase="TRIAGE", agent_role="governance_gate", status="HITL_PAUSED"
+                )
 
             raw_decision = interrupt(payload.model_dump())
+            notified_interrupts.discard(dedup_key)
             decision = HumanApprovalDecision(**raw_decision)
             attestations = list(state.get("attestation_records") or [])
             if audit_log is not None:
@@ -498,10 +566,16 @@ def build_workflow_graph(
                 "triage_approved": True,
                 "hitl_stage": None,
             }
+            if decision.revision_instructions:
+                update["human_debate_guidance"] = decision.revision_instructions
+                if not flags.enable_deliberation or decision.decision == "REVISE":
+                    diags = list(state.get("failure_diagnostics") or [])
+                    diags.append(f"[TRIAGE_GUIDANCE]: {decision.revision_instructions}")
+                    update["failure_diagnostics"] = diags
             if flags.enable_telemetry_and_breakers:
                 update["attestation_records"] = attestations
-            return Command(goto="run_deliberation", update=update)
-        return Command(goto="run_deliberation")
+            return Command(goto=next_after_triage, update=update)
+        return Command(goto=next_after_triage)
 
     def run_deliberation(
         state: BatutaWorkflowState,
@@ -579,10 +653,11 @@ def build_workflow_graph(
 
     def provision_sandbox(state: BatutaWorkflowState) -> dict[str, Any]:
         _check_preemption(state, "provision_sandbox")
-        sandbox_id, ws_path = _provision_fresh_sandbox(state)
+        sandbox_id, ws_path, ws_ephemeral = _provision_fresh_sandbox(state)
         return {
             "sandbox_id": sandbox_id,
             "workspace_path": ws_path,
+            "workspace_ephemeral": ws_ephemeral,
             "status": "SANDBOX_READY",
         }
 
@@ -591,12 +666,15 @@ def build_workflow_graph(
         task = state["task"]
         sandbox_id = state.get("sandbox_id")
         ws_path = state.get("workspace_path")
+        ws_ephemeral = bool(state.get("workspace_ephemeral", False))
         if (
             was_preempted
             or sandbox_id is None
             or sandbox_id not in deps.sandbox_manager._active_sessions
+            or not ws_path
+            or not Path(ws_path).exists()
         ):
-            sandbox_id, ws_path = _provision_fresh_sandbox(state)
+            sandbox_id, ws_path, ws_ephemeral = _provision_fresh_sandbox(state)
 
         try:
             if circuit_breaker is not None:
@@ -621,7 +699,16 @@ def build_workflow_graph(
                     thread_id=state["thread_id"],
                 )
         except CircuitBreakerTrippedError as exc:
-            return _trip_breaker({**state, "sandbox_id": sandbox_id}, exc, "IMPLEMENT")
+            return _trip_breaker(
+                {
+                    **state,
+                    "sandbox_id": sandbox_id,
+                    "workspace_path": ws_path,
+                    "workspace_ephemeral": ws_ephemeral,
+                },
+                exc,
+                "IMPLEMENT",
+            )
 
         annotations = list(state.get("session_annotations") or [])
         for insight in patch_result.discovered_insights:
@@ -638,6 +725,7 @@ def build_workflow_graph(
             update={
                 "sandbox_id": sandbox_id,
                 "workspace_path": ws_path,
+                "workspace_ephemeral": ws_ephemeral,
                 "patch_result": patch_result.model_dump(),
                 "session_annotations": annotations,
                 "status": "IMPLEMENTING",
@@ -683,23 +771,31 @@ def build_workflow_graph(
         next_target: Literal[
             "publish_draft_pr",
             "run_peer_review",
+            "post_patch_policy_gate",
             "retry_same_rank",
             "step_up_next_rank",
             "hitl_escalation",
-        ] = (
-            "run_peer_review"
-            if (route == "publish_draft_pr" and flags.enable_peer_review)
-            else route
-        )
+        ]
+        if route == "publish_draft_pr":
+            if flags.enable_peer_review:
+                next_target = "run_peer_review"
+            elif flags.enable_post_patch_policy:
+                next_target = "post_patch_policy_gate"
+            else:
+                next_target = "publish_draft_pr"
+        else:
+            next_target = route
         hitl_stage = "VERIFICATION" if next_target == "hitl_escalation" else None
-        return Command(
-            goto=next_target,
-            update={
-                "verification_report": report_dict,
-                "hitl_stage": hitl_stage,
-                "status": "VERIFYING",
-            },
-        )
+        ver_update: dict[str, Any] = {
+            "verification_report": report_dict,
+            "hitl_stage": hitl_stage,
+            "status": "VERIFYING",
+        }
+        if next_target == "hitl_escalation":
+            diff_sha, preview_diff = _snapshot_workspace_diff(state)
+            ver_update["pending_diff_sha256"] = diff_sha
+            ver_update["latest_git_diff"] = preview_diff
+        return Command(goto=next_target, update=ver_update)
 
     def retry_same_rank(state: BatutaWorkflowState) -> dict[str, Any]:
         update = apply_retry_transition(
@@ -719,18 +815,78 @@ def build_workflow_graph(
     def run_peer_review(state: BatutaWorkflowState) -> Command[Any]:
         assert reviewer is not None
         was_preempted = _check_preemption(state, "run_peer_review")
-        if was_preempted:
+        sandbox_id = state.get("sandbox_id")
+        ws_path = state.get("workspace_path")
+        sandbox_missing = (
+            sandbox_id is None
+            or sandbox_id not in deps.sandbox_manager._active_sessions
+            or not ws_path
+            or not Path(ws_path).exists()
+        )
+        if was_preempted or sandbox_missing:
             return Command(
                 goto="provision_sandbox",
-                update={"sandbox_id": None, "status": "SPEC_APPROVED"},
+                update={
+                    "sandbox_id": None,
+                    "workspace_path": None,
+                    "workspace_ephemeral": False,
+                    "status": "SPEC_APPROVED",
+                },
             )
+        assert ws_path is not None
 
         task = state["task"]
         spec_dict = state.get("implementation_spec")
         tp_dict = state.get("test_plan")
-        assert spec_dict is not None and tp_dict is not None
-        spec = ImplementationSpec(**spec_dict)
-        test_plan = TestPlan(**tp_dict)
+        if spec_dict is None or tp_dict is None:
+            patch_routing = (state.get("patch_result") or {}).get("model_routing")
+            if patch_routing:
+                fallback_routing = ModelBindingMetadata(**patch_routing)
+            else:
+                cand = deps.model_registry.get_candidates(state["current_rank"])[0]
+                fallback_routing = ModelBindingMetadata(
+                    requested_rank=state["current_rank"],
+                    resolved_rank=state["current_rank"],
+                    max_configured_rank=deps.model_registry.max_rank,
+                    resolved_provider=cand.provider,
+                    resolved_model=cand.model,
+                )
+            if spec_dict is None:
+                spec = ImplementationSpec(
+                    model_routing=fallback_routing,
+                    spec_id=f"fastpath-spec-{task['ticket_id']}",
+                    ticket_id=task["ticket_id"],
+                    architectural_summary=task["title"],
+                    file_plans=[
+                        FileModificationPlan(
+                            file_path=fp,
+                            action="MODIFY",
+                            responsibilities=task["description"],
+                        )
+                        for fp in (task.get("target_files") or [])
+                    ],
+                    step_by_step_instructions=[task["description"]],
+                    modularity_and_complexity_notes="Deliberation disabled; reviewing direct patch.",
+                    consensus_status="FINALIZED",
+                )
+            else:
+                spec = ImplementationSpec(**spec_dict)
+            if tp_dict is None:
+                test_plan = TestPlan(
+                    model_routing=fallback_routing,
+                    plan_id=f"fastpath-plan-{task['ticket_id']}",
+                    ticket_id=task["ticket_id"],
+                    acceptance_criteria=[task["description"]],
+                    test_cases=[],
+                    required_commands=list(task.get("test_commands") or ["pytest -q"]),
+                    minimum_coverage_expectations="All targeted verification gates pass.",
+                    qa_sign_off="APPROVED",
+                )
+            else:
+                test_plan = TestPlan(**tp_dict)
+        else:
+            spec = ImplementationSpec(**spec_dict)
+            test_plan = TestPlan(**tp_dict)
 
         try:
             if circuit_breaker is not None:
@@ -738,7 +894,7 @@ def build_workflow_graph(
             with _tel_ctx(state, "CODE_REVIEW"):
                 review = reviewer.review_patch(
                     ticket_id=task["ticket_id"],
-                    workspace_path=state.get("workspace_path") or ".",
+                    workspace_path=ws_path,
                     spec=spec,
                     test_plan=test_plan,
                     patch_result=state.get("patch_result") or {},
@@ -782,10 +938,7 @@ def build_workflow_graph(
             if (route == "publish_draft_pr" and flags.enable_post_patch_policy)
             else route
         )
-        ws_path = state.get("workspace_path")
-        latest_diff = (
-            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000) if ws_path else ""
-        ) or state.get("latest_git_diff")
+        diff_sha, latest_diff = _snapshot_workspace_diff(state)
         return Command(
             goto=next_target,
             update={
@@ -793,6 +946,7 @@ def build_workflow_graph(
                 "peer_review_rejections": rejections,
                 "hitl_stage": None if review.approved else "PEER_REVIEW",
                 "session_annotations": annotations,
+                "pending_diff_sha256": diff_sha,
                 "latest_git_diff": latest_diff,
                 "status": "PEER_APPROVED" if review.approved else "CODE_REVIEW",
             },
@@ -820,12 +974,6 @@ def build_workflow_graph(
             "status": "IMPLEMENTING",
         }
 
-    def _truncate_diff_preview(diff_text: str, max_chars: int = 24000) -> str:
-        if len(diff_text) <= max_chars:
-            return diff_text
-        marker = "\n... [DIFF TRUNCATED]"
-        return diff_text[: max_chars - len(marker)] + marker
-
     def post_patch_policy_gate(
         state: BatutaWorkflowState,
     ) -> Command[Literal["publish_draft_pr", "hitl_escalation"]]:
@@ -849,6 +997,11 @@ def build_workflow_graph(
             or state.get("latest_git_diff")
             or ""
         )
+        diff_sha = (
+            hashlib.sha256(full_git_diff.encode("utf-8")).hexdigest()
+            if full_git_diff
+            else state.get("pending_diff_sha256")
+        )
         preview_diff = _truncate_diff_preview(full_git_diff)
         assert governance_policy is not None
         triggers = governance_policy.evaluate_post_patch_diff(all_changed_files, full_git_diff)
@@ -858,10 +1011,14 @@ def build_workflow_graph(
                 update={
                     "hitl_stage": "POST_PATCH_POLICY",
                     "failure_diagnostics": triggers,
+                    "pending_diff_sha256": diff_sha,
                     "latest_git_diff": preview_diff,
                 },
             )
-        return Command(goto="publish_draft_pr", update={"latest_git_diff": preview_diff})
+        return Command(
+            goto="publish_draft_pr",
+            update={"pending_diff_sha256": diff_sha, "latest_git_diff": preview_diff},
+        )
 
     def publish_draft_pr(state: BatutaWorkflowState) -> dict[str, Any]:
         task = state["task"]
@@ -883,10 +1040,11 @@ def build_workflow_graph(
             peer_review_result=state.get("peer_review_result"),
             dry_run=deps.dry_run_vcs,
         )
-        if state.get("sandbox_id"):
-            deps.sandbox_manager.destroy(state["sandbox_id"])  # type: ignore[arg-type]
+        _cleanup_workspace_if_deferred(state)
 
         return {
+            "sandbox_id": None,
+            "workspace_ephemeral": False,
             "pr_url": pr_url,
             "status": "PR_CREATED",
         }
@@ -901,18 +1059,37 @@ def build_workflow_graph(
             for g in gate_results
         )
 
+        is_resuming = _is_resuming_interrupt()
+        dedup_key = _interrupt_dedup_key(state, stage)
         ws_path = state.get("workspace_path")
-        full_diff_text = (
-            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None) if ws_path else "")
-            or state.get("latest_git_diff")
-            or ""
-        )
-        diff_sha256 = (
-            hashlib.sha256(full_diff_text.encode("utf-8")).hexdigest() if full_diff_text else ""
-        )
-        diff_text = _truncate_diff_preview(full_diff_text)
 
-        if state.get("sandbox_id"):
+        preset_sha = state.get("pending_diff_sha256")
+        if preset_sha:
+            diff_sha256 = preset_sha
+            diff_text = state.get("latest_git_diff") or _truncate_diff_preview(
+                DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
+                if ws_path and Path(ws_path).exists()
+                else ""
+            )
+        elif dedup_key in snapshotted_diffs:
+            diff_sha256, diff_text = snapshotted_diffs[dedup_key]
+        else:
+            full_diff_text = (
+                (
+                    DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
+                    if ws_path and Path(ws_path).exists()
+                    else ""
+                )
+                or state.get("latest_git_diff")
+                or ""
+            )
+            diff_sha256 = (
+                hashlib.sha256(full_diff_text.encode("utf-8")).hexdigest() if full_diff_text else ""
+            )
+            diff_text = _truncate_diff_preview(full_diff_text)
+            snapshotted_diffs[dedup_key] = (diff_sha256, diff_text)
+
+        if not is_resuming and state.get("sandbox_id"):
             deps.sandbox_manager.destroy(
                 state["sandbox_id"],  # type: ignore[arg-type]
                 cleanup_workspace=(stage != "POST_PATCH_POLICY"),
@@ -994,10 +1171,17 @@ def build_workflow_graph(
             security_verdict_summary=security_summary,
             diff_stat_summary=f"Modified {len(mod_files)} file(s): {', '.join(mod_files)}",
         )
-        if notifier is not None:
-            notifier.notify_interrupt(payload.model_dump())
+        if not is_resuming and dedup_key not in notified_interrupts:
+            notified_interrupts.add(dedup_key)
+            if notifier is not None:
+                notifier.notify_interrupt(payload.model_dump())
+            _record_node_span(
+                state, phase=stage, agent_role="hitl_escalation", status="HITL_PAUSED"
+            )
 
         raw_decision = interrupt(payload.model_dump())
+        notified_interrupts.discard(dedup_key)
+        snapshotted_diffs.pop(dedup_key, None)
         decision = HumanApprovalDecision(**raw_decision)
 
         attestations = list(state.get("attestation_records") or [])
@@ -1016,12 +1200,26 @@ def build_workflow_graph(
         base_update: dict[str, Any] = {
             "hitl_decision": decision.model_dump(),
             "latest_git_diff": diff_text,
+            "pending_diff_sha256": None,
+            "sandbox_id": None,
         }
+        if stage != "POST_PATCH_POLICY":
+            base_update["workspace_path"] = None
+            base_update["workspace_ephemeral"] = False
         if flags.enable_telemetry_and_breakers:
             base_update["attestation_records"] = attestations
 
         if decision.decision == "ABORT":
-            return Command(goto="run_retrospective", update={**base_update, "status": "FAILED"})
+            _cleanup_workspace_if_deferred(state)
+            return Command(
+                goto="run_retrospective",
+                update={
+                    **base_update,
+                    "workspace_path": None,
+                    "workspace_ephemeral": False,
+                    "status": "FAILED",
+                },
+            )
 
         if (
             flags.enable_deliberation
@@ -1050,7 +1248,7 @@ def build_workflow_graph(
 
         if (
             flags.enable_deliberation
-            and stage == "DEBATE_DEADLOCK"
+            and stage in ("DEBATE_DEADLOCK", "BREAKING_CHANGE")
             and decision.decision == "REVISE"
         ):
             return Command(
@@ -1068,13 +1266,19 @@ def build_workflow_graph(
             and decision.decision == "REVISE"
             and not gitleaks_failed
         ):
+            _cleanup_workspace_if_deferred(state)
             if circuit_breaker is not None:
-                circuit_breaker.start_ticket_timer(task["ticket_id"], reset=True)
+                if stage == "CIRCUIT_BREAKER":
+                    circuit_breaker.reset_ticket_budget_window(task["ticket_id"])
+                else:
+                    circuit_breaker.start_ticket_timer(task["ticket_id"], reset=True)
             new_diags = list(state.get("failure_diagnostics") or [])
             if decision.revision_instructions:
                 new_diags.append(f"[HITL_REVISION]: {decision.revision_instructions}")
             rev_update: dict[str, Any] = {
                 **base_update,
+                "workspace_path": None,
+                "workspace_ephemeral": False,
                 "failure_diagnostics": new_diags,
                 "attempt_number": 1,
                 "status": "IMPLEMENTING",
@@ -1082,13 +1286,29 @@ def build_workflow_graph(
             if flags.enable_deliberation:
                 rev_update["peer_review_rejections"] = 0
                 rev_update["hitl_stage"] = None
+            if flags.enable_post_patch_policy:
+                rev_update["policy_gate_approved"] = False
             if flags.enable_telemetry_and_breakers:
                 rev_update["circuit_breaker_error"] = None
+            if (
+                stage == "CIRCUIT_BREAKER"
+                and flags.enable_deliberation
+                and not state.get("implementation_spec")
+            ):
+                rev_update["human_debate_guidance"] = decision.revision_instructions
+                rev_update["status"] = "DEBATING"
+                return Command(goto="run_deliberation", update=rev_update)
             return Command(goto="provision_sandbox", update=rev_update)
 
+        _cleanup_workspace_if_deferred(state)
         return Command(
             goto="run_retrospective",
-            update={**base_update, "status": "ESCALATED_HITL"},
+            update={
+                **base_update,
+                "workspace_path": None,
+                "workspace_ephemeral": False,
+                "status": "ESCALATED_HITL",
+            },
         )
 
     def run_retrospective(state: BatutaWorkflowState) -> dict[str, Any]:
@@ -1133,7 +1353,12 @@ def build_workflow_graph(
             failure_diags = list(report.get("actionable_fix_diagnostics") or [])
 
         if curator_agent is not None:
-            repo_candidate = state.get("workspace_path") or task.get("repo_url")
+            ws_candidate = state.get("workspace_path")
+            repo_candidate = (
+                ws_candidate
+                if (ws_candidate and Path(ws_candidate).exists())
+                else task.get("repo_url")
+            )
             retro_report = curator_agent.curate_post_run(
                 ticket_id=ticket_id,
                 repo_path=repo_candidate,

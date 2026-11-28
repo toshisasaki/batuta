@@ -105,6 +105,8 @@ class BatutaWorkflowState(TypedDict):
     circuit_breaker_error: NotRequired[str | None]
     attestation_records: NotRequired[list[dict]]
     latest_git_diff: NotRequired[str | None]
+    pending_diff_sha256: NotRequired[str | None]
+    workspace_ephemeral: NotRequired[bool]
 
 
 __all__ = [

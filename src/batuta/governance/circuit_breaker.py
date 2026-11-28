@@ -38,6 +38,8 @@ class TicketCircuitBreaker:
         self.config = config
         self.telemetry_store = telemetry_store
         self._ticket_started_at: dict[str, float] = {}
+        self._ticket_token_offsets: dict[str, int] = {}
+        self._ticket_cost_offsets: dict[str, float] = {}
 
     def start_ticket_timer(self, ticket_id: str, *, reset: bool = False) -> None:
         if reset or ticket_id not in self._ticket_started_at:
@@ -45,6 +47,15 @@ class TicketCircuitBreaker:
 
     def clear_ticket_timer(self, ticket_id: str) -> None:
         self._ticket_started_at.pop(ticket_id, None)
+        self._ticket_token_offsets.pop(ticket_id, None)
+        self._ticket_cost_offsets.pop(ticket_id, None)
+
+    def reset_ticket_budget_window(self, ticket_id: str) -> None:
+        """Grants a fresh per-ticket token/cost/wall-time window after human HITL REVISE."""
+        self.start_ticket_timer(ticket_id, reset=True)
+        usage = self.telemetry_store.get_ticket_usage(ticket_id)
+        self._ticket_token_offsets[ticket_id] = usage.total_tokens
+        self._ticket_cost_offsets[ticket_id] = usage.total_cost_usd
 
     def check_before_step(self, ticket_id: str) -> None:
         started = self._ticket_started_at.get(ticket_id)
@@ -62,18 +73,22 @@ class TicketCircuitBreaker:
             )
 
         usage = self.telemetry_store.get_ticket_usage(ticket_id)
-        if usage.total_tokens >= self.config.max_tokens_per_ticket:
+        effective_tokens = max(0, usage.total_tokens - self._ticket_token_offsets.get(ticket_id, 0))
+        if effective_tokens >= self.config.max_tokens_per_ticket:
             raise CircuitBreakerTrippedError(
                 ticket_id=ticket_id,
                 reason="MAX_TOKENS",
-                observed_value=float(usage.total_tokens),
+                observed_value=float(effective_tokens),
                 limit_value=float(self.config.max_tokens_per_ticket),
             )
-        if usage.total_cost_usd >= self.config.max_cost_usd_per_ticket:
+        effective_cost = max(
+            0.0, usage.total_cost_usd - self._ticket_cost_offsets.get(ticket_id, 0.0)
+        )
+        if effective_cost >= self.config.max_cost_usd_per_ticket:
             raise CircuitBreakerTrippedError(
                 ticket_id=ticket_id,
                 reason="MAX_COST_USD",
-                observed_value=usage.total_cost_usd,
+                observed_value=effective_cost,
                 limit_value=self.config.max_cost_usd_per_ticket,
             )
 

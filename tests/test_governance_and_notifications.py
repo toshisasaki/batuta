@@ -204,3 +204,135 @@ def test_large_diff_beyond_24kb_still_triggers_policy_and_hashes_full_diff(tmp_p
     assert len(events) == 1
     assert events[0].diff_sha256 == expected_full_sha
     assert len(resumed.get("latest_git_diff") or "") <= 24000
+
+
+def test_hitl_resume_is_idempotent_cleans_deferred_workspace_and_fastpath_enforces_policy(
+    tmp_path,
+) -> None:
+    import subprocess
+    from pathlib import Path
+
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Command
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.audit_log import GovernanceAuditLog
+    from batuta.governance.config import HitlPoliciesConfig
+    from batuta.governance.notifications import InterruptNotifier
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.graph.workflow import WorkflowDependencies, WorkflowOptions, build_workflow_graph
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.sandbox.manager import SandboxManager
+    from batuta.vcs.pr_publisher import DraftPRPublisher
+    from batuta.verification.gate_runner import VerificationGateRunner
+    from batuta.workers.coding_harness import HeadlessCodingHarness
+
+    ws = tmp_path / "ephemeral_ws"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(ws)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.name", "T"], check=True)
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(ws), "commit", "-m", "init"], check=True)
+    (ws / "app.py").write_text("SQL = 'DROP TABLE sessions;'\n", encoding="utf-8")
+
+    registry = ModelRegistry("config/models.yaml")
+    audit = GovernanceAuditLog(tmp_path / "audit_idem.db")
+    notifier = InterruptNotifier()
+    sandbox_mgr = SandboxManager("config/sandbox.yaml", dry_run=True)
+    orig_provision = sandbox_mgr.provision
+
+    def _provision_ephemeral(ticket_id, workspace_path, branch_name, **kwargs):
+        del workspace_path
+        kwargs["ephemeral_workspace"] = True
+        return orig_provision(ticket_id, str(ws), branch_name, **kwargs)
+
+    sandbox_mgr.provision = _provision_ephemeral  # type: ignore[method-assign]
+
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=KnowledgeStore(tmp_path / "k_idem"),
+        sandbox_manager=sandbox_mgr,
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        governance_policy=GovernancePolicyEngine(HitlPoliciesConfig()),
+        audit_log=audit,
+        notifier=notifier,
+    )
+    # Fast-path disables deliberation & peer review, but keeps triage & post-patch policy active
+    fast_opts = WorkflowOptions(
+        enable_deliberation=False,
+        enable_peer_review=False,
+        enable_triage_governance=True,
+        enable_post_patch_policy=True,
+    )
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver(), options=fast_opts)
+    cfg = {"configurable": {"thread_id": "batuta-IDEM-1"}}
+    state = {
+        "task": {
+            "ticket_id": "IDEM-1",
+            "repo_url": str(tmp_path),
+            "base_branch": "main",
+            "title": "Touch auth and drop table",
+            "description": "Fast-path governance check",
+            "target_files": ["src/auth/tokens.py", "app.py"],
+            "initial_rank": 1,
+            "max_attempts": 1,
+        },
+        "thread_id": "batuta-IDEM-1",
+        "sandbox_id": None,
+        "branch_name": "batuta/IDEM-1",
+        "current_rank": 1,
+        "attempt_number": 1,
+        "hydrated_context": None,
+        "patch_result": None,
+        "verification_report": None,
+        "failure_diagnostics": [],
+        "session_annotations": [],
+        "retrospective_report": None,
+        "status": "INGESTED",
+        "pr_url": None,
+    }
+
+    # 1. Triage governance interrupt (with deliberation disabled!)
+    out1 = graph.invoke(state, config=cfg)
+    assert "__interrupt__" in out1
+    assert len(notifier.list_recent_notifications()) == 1
+
+    # 2. Resume triage -> routes to provision_sandbox (not missing run_deliberation) -> hits POST_PATCH_POLICY
+    out2 = graph.invoke(
+        Command(
+            resume={
+                "thread_id": "batuta-IDEM-1",
+                "decision": "APPROVE",
+                "reviewer_identity": "lead@corp",
+                "revision_instructions": "Keep rollback SQL ready",
+            }
+        ),
+        config=cfg,
+    )
+    assert "__interrupt__" in out2
+    assert out2["hitl_stage"] == "POST_PATCH_POLICY"
+    assert out2.get("human_debate_guidance") == "Keep rollback SQL ready"
+    # Triage resume did NOT double-notify; only 1 new alert for POST_PATCH_POLICY => total 2
+    assert len(notifier.list_recent_notifications()) == 2
+    assert Path(ws).exists()
+
+    # 3. Approve POST_PATCH_POLICY -> publishes PR, does NOT double-notify, and cleans up ephemeral ws
+    out3 = graph.invoke(
+        Command(
+            resume={
+                "thread_id": "batuta-IDEM-1",
+                "decision": "APPROVE",
+                "reviewer_identity": "sec@corp",
+            }
+        ),
+        config=cfg,
+    )
+    assert out3.get("pr_url") is not None
+    assert len(notifier.list_recent_notifications()) == 2
+    assert not Path(ws).exists()
