@@ -309,37 +309,6 @@ class ModelGatewayProxy:
                     pass
 
     @staticmethod
-    async def _send_sse_completion(
-        writer: asyncio.StreamWriter, response_json: dict[str, Any]
-    ) -> None:
-        choices = response_json.get("choices") or []
-        first = choices[0] if choices else {}
-        message = first.get("message") or {}
-        content = message.get("content", "")
-        chunk = {
-            "id": response_json.get("id", "chatcmpl-batuta"),
-            "object": "chat.completion.chunk",
-            "model": response_json.get("model", ""),
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": content},
-                    "finish_reason": first.get("finish_reason", "stop"),
-                }
-            ],
-        }
-        sse_body = (f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n").encode()
-        head = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            f"Content-Length: {len(sse_body)}\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("latin-1")
-        writer.write(head + sse_body)
-        await writer.drain()
-
-    @staticmethod
     async def _send_json(
         writer: asyncio.StreamWriter, status_code: int, body: dict[str, Any]
     ) -> None:
@@ -368,9 +337,7 @@ class ModelGatewayProxy:
         await writer.drain()
 
 
-def parse_proxy_url(
-    socket_path: Path | None = None, tcp_port: int | None = None
-) -> tuple[str, str]:
+def parse_proxy_url(tcp_port: int | None = None) -> tuple[str, str]:
     """Returns (inside_container_url, host_tcp_url) for proxy configuration."""
     container_url = "http://127.0.0.1:18080/v1"
     host_url = f"http://127.0.0.1:{tcp_port}/v1" if tcp_port else container_url

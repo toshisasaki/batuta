@@ -109,19 +109,77 @@ _RESOURCE_TEMPLATES: list[dict[str, Any]] = [
 ]
 
 
+def _rpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _rpc_err(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _format_tool_result(tool_out: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(tool_out)}],
+        "structuredContent": tool_out,
+        "isError": False,
+    }
+
+
+def _format_resource_result(uri: str, data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": json.dumps(data),
+            }
+        ]
+    }
+
+
+def _format_prompt_result(formatted_summary: str) -> dict[str, Any]:
+    return {
+        "description": "Batuta HITL Interrupt Review Prompt",
+        "messages": [
+            {
+                "role": "system",
+                "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
+            },
+            {
+                "role": "user",
+                "content": {"type": "text", "text": formatted_summary},
+            },
+        ],
+    }
+
+
 class McpJsonRpcHandler:
     """JSON-RPC 2.0 Model Context Protocol handler for stdio and Streamable HTTP transports."""
 
     def __init__(self, service: BatutaControlService) -> None:
         self.service = service
 
-    def handle_message(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        req_id = request.get("id")
+    @staticmethod
+    def _validate_request(request: Any) -> tuple[Any, str, dict[str, Any]] | dict[str, Any] | None:
+        if not isinstance(request, dict):
+            return _rpc_err(None, -32600, "Invalid Request: JSON-RPC payload must be an object")
         method = str(request.get("method") or "")
-        params = request.get("params") or {}
-
-        if method == "notifications/initialized":
+        if not method:
+            return _rpc_err(request.get("id"), -32600, "Invalid Request: missing method")
+        if method.startswith("notifications/") or "id" not in request:
             return None
+        params = request.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            return _rpc_err(request.get("id"), -32602, "Invalid params: must be an object")
+        return request.get("id"), method, params
+
+    def handle_message(self, request: Any) -> dict[str, Any] | None:
+        validated = self._validate_request(request)
+        if validated is None or isinstance(validated, dict):
+            return validated
+        req_id, method, params = validated
 
         try:
             if method == "initialize":
@@ -137,28 +195,14 @@ class McpJsonRpcHandler:
             elif method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = dict(params.get("arguments") or {})
-                tool_out = self.service.call_tool(tool_name, arguments)
-                result = {
-                    "content": [{"type": "text", "text": json.dumps(tool_out)}],
-                    "structuredContent": tool_out,
-                    "isError": False,
-                }
+                result = _format_tool_result(self.service.call_tool(tool_name, arguments))
             elif method == "resources/list":
                 result = {"resources": _RESOURCE_DEFINITIONS}
             elif method == "resources/templates/list":
                 result = {"resourceTemplates": _RESOURCE_TEMPLATES}
             elif method == "resources/read":
                 uri = str(params.get("uri") or "")
-                data = self.service.read_resource(uri)
-                result = {
-                    "contents": [
-                        {
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": json.dumps(data),
-                        }
-                    ]
-                }
+                result = _format_resource_result(uri, self.service.read_resource(uri))
             elif method == "prompts/list":
                 result = {
                     "prompts": [
@@ -184,68 +228,30 @@ class McpJsonRpcHandler:
                         "modality": p_args.get("modality", "cli"),
                     },
                 )
-                result = {
-                    "description": "Batuta HITL Interrupt Review Prompt",
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
-                        },
-                        {
-                            "role": "user",
-                            "content": {"type": "text", "text": ctx["formatted_summary"]},
-                        },
-                    ],
-                }
+                result = _format_prompt_result(ctx["formatted_summary"])
             else:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+                return _rpc_err(req_id, -32601, f"Method not found: {method}")
+            return _rpc_ok(req_id, result)
         except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
-            }
+            return _rpc_err(req_id, -32000, str(exc))
 
-    async def ahandle_message(self, request: dict[str, Any]) -> dict[str, Any] | None:
+    async def ahandle_message(self, request: Any) -> dict[str, Any] | None:
         """Async JSON-RPC dispatcher supporting async-only checkpointers and non-blocking tools."""
-        req_id = request.get("id")
-        method = str(request.get("method") or "")
-        params = request.get("params") or {}
+        validated = self._validate_request(request)
+        if validated is None or isinstance(validated, dict):
+            return validated
+        req_id, method, params = validated
+
         try:
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = dict(params.get("arguments") or {})
                 tool_out = await self.service.acall_tool(tool_name, arguments)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(tool_out)}],
-                        "structuredContent": tool_out,
-                        "isError": False,
-                    },
-                }
+                return _rpc_ok(req_id, _format_tool_result(tool_out))
             if method == "resources/read":
                 uri = str(params.get("uri") or "")
                 data = await self.service.aread_resource(uri)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "contents": [
-                            {
-                                "uri": uri,
-                                "mimeType": "application/json",
-                                "text": json.dumps(data),
-                            }
-                        ]
-                    },
-                }
+                return _rpc_ok(req_id, _format_resource_result(uri, data))
             if method == "prompts/get":
                 prompt_name = str(params.get("name") or "")
                 p_args = dict(params.get("arguments") or {})
@@ -258,29 +264,9 @@ class McpJsonRpcHandler:
                         "modality": p_args.get("modality", "cli"),
                     },
                 )
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "description": "Batuta HITL Interrupt Review Prompt",
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
-                            },
-                            {
-                                "role": "user",
-                                "content": {"type": "text", "text": ctx["formatted_summary"]},
-                            },
-                        ],
-                    },
-                }
+                return _rpc_ok(req_id, _format_prompt_result(ctx["formatted_summary"]))
         except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
-            }
+            return _rpc_err(req_id, -32000, str(exc))
         return self.handle_message(request)
 
 
@@ -293,12 +279,7 @@ def run_stdio_server(handler: McpJsonRpcHandler) -> None:
         try:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
-            err = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.write(json.dumps(_rpc_err(None, -32700, f"Parse error: {exc}")) + "\n")
             sys.stdout.flush()
             continue
 
@@ -326,12 +307,7 @@ async def arun_stdio_server(
         try:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
-            err = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            out_stream.write(json.dumps(err) + "\n")
+            out_stream.write(json.dumps(_rpc_err(None, -32700, f"Parse error: {exc}")) + "\n")
             out_stream.flush()
             continue
 
@@ -370,6 +346,38 @@ def build_fastmcp_server(service: BatutaControlService) -> Any:
                 "action": action,
                 "reviewer_identity": reviewer_identity,
                 "feedback": feedback,
+            },
+        )
+
+    @server.tool()
+    def inject_priority_feature(
+        title: str, spec: str, target_files: list[str], priority: int = 90
+    ) -> dict[str, Any]:
+        return service.call_tool(
+            "inject_priority_feature",
+            {
+                "title": title,
+                "spec": spec,
+                "target_files": target_files,
+                "priority": priority,
+            },
+        )
+
+    @server.tool()
+    def pause_or_preempt_worker(thread_id: str | None = None) -> dict[str, Any]:
+        args: dict[str, Any] = {"thread_id": thread_id} if thread_id is not None else {}
+        return service.call_tool("pause_or_preempt_worker", args)
+
+    @server.tool()
+    def review_knowledge_entry(
+        entry_id: str, action: str, reviewer_identity: str
+    ) -> dict[str, Any]:
+        return service.call_tool(
+            "review_knowledge_entry",
+            {
+                "entry_id": entry_id,
+                "action": action,
+                "reviewer_identity": reviewer_identity,
             },
         )
 

@@ -292,6 +292,68 @@ class BatutaControlHttpServer:
             return self._verify_supplied_token(cookie_tok)
         return False, None
 
+    @staticmethod
+    def _build_session_cookie_header(
+        headers: dict[str, str], token: str = "", *, clear: bool = False
+    ) -> str:
+        is_https = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        secure_attr = "; Secure" if is_https else ""
+        if clear:
+            return f"batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
+        return f"batuta_session={token}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
+
+    async def _parse_json_or_400(
+        self, writer: asyncio.StreamWriter, body_bytes: bytes
+    ) -> dict[str, Any] | None:
+        try:
+            return self._parse_json_object(body_bytes)
+        except (ValueError, TypeError) as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+            return None
+
+    async def _handle_webhook(
+        self,
+        writer: asyncio.StreamWriter,
+        provider: Literal["github", "gitlab", "forgejo"],
+        headers: dict[str, str],
+        body_bytes: bytes,
+    ) -> None:
+        if provider == "github":
+            sig_ok = verify_github_signature(
+                body_bytes, headers.get("x-hub-signature-256"), self.github_webhook_secret
+            )
+            err_msg = "Invalid GitHub signature"
+            unavail_msg = "GitHub sync not configured"
+            event_type = headers.get("x-github-event", "issues")
+        elif provider == "gitlab":
+            sig_ok = verify_gitlab_token(headers.get("x-gitlab-token"), self.gitlab_webhook_secret)
+            err_msg = "Invalid GitLab token"
+            unavail_msg = "VCS sync not configured"
+            event_type = headers.get("x-gitlab-event", "Issue Hook")
+        else:
+            fj_sig = headers.get("x-forgejo-signature") or headers.get("x-gitea-signature")
+            sig_ok = verify_forgejo_signature(body_bytes, fj_sig, self.forgejo_webhook_secret)
+            err_msg = "Invalid Forgejo signature"
+            unavail_msg = "VCS sync not configured"
+            event_type = headers.get("x-forgejo-event") or headers.get("x-gitea-event") or "issues"
+
+        if not sig_ok:
+            await self._send_json(writer, 401, {"error": err_msg})
+            return
+        if self.github_sync is None:
+            await self._send_json(writer, 503, {"error": unavail_msg})
+            return
+        payload = await self._parse_json_or_400(writer, body_bytes)
+        if payload is None:
+            return
+        dispatch = {
+            "github": self.github_sync.handle_webhook_event,
+            "gitlab": self.github_sync.handle_gitlab_webhook_event,
+            "forgejo": self.github_sync.handle_forgejo_webhook_event,
+        }[provider]
+        res = await asyncio.to_thread(dispatch, event_type, payload)
+        await self._send_json(writer, 200, res)
+
     def _is_authorized(self, headers: dict[str, str]) -> bool:
         ok, _ = self._authenticate_request(headers)
         return ok
@@ -317,16 +379,13 @@ class BatutaControlHttpServer:
             client_ip = self._resolve_client_ip(headers, writer)
 
             # Public PWA shell, favicon & health routes
-            if method == "GET" and path == "/":
-                data, ctype = load_static_asset("index.html")
-                await self._send_bytes(writer, 200, data, ctype)
-                return
-            if method == "GET" and path == "/manifest.webmanifest":
-                data, ctype = load_static_asset("manifest.webmanifest")
-                await self._send_bytes(writer, 200, data, ctype)
-                return
-            if method == "GET" and path == "/sw.js":
-                data, ctype = load_static_asset("sw.js")
+            static_assets = {
+                "/": "index.html",
+                "/manifest.webmanifest": "manifest.webmanifest",
+                "/sw.js": "sw.js",
+            }
+            if method == "GET" and path in static_assets:
+                data, ctype = load_static_asset(static_assets[path])
                 await self._send_bytes(writer, 200, data, ctype)
                 return
             if method == "GET" and path == "/favicon.ico":
@@ -346,10 +405,8 @@ class BatutaControlHttpServer:
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                try:
-                    body = self._parse_json_object(body_bytes)
-                except (ValueError, TypeError) as exc:
-                    await self._send_json(writer, 400, {"error": str(exc)})
+                body = await self._parse_json_or_400(writer, body_bytes)
+                if body is None:
                     return
                 supplied_tok = str(body.get("token") or "").strip()
                 ok, session_claims = await asyncio.to_thread(
@@ -360,10 +417,6 @@ class BatutaControlHttpServer:
                     await self._send_json(writer, 401, {"error": "Invalid credentials"})
                     return
                 self._auth_rate_limiter.reset(client_ip)
-                is_https = (
-                    headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
-                )
-                secure_attr = "; Secure" if is_https else ""
                 await self._send_json(
                     writer,
                     200,
@@ -373,9 +426,7 @@ class BatutaControlHttpServer:
                         "role": session_claims.role if session_claims else "admin",
                     },
                     extra_headers={
-                        "Set-Cookie": (
-                            f"batuta_session={supplied_tok}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
-                        )
+                        "Set-Cookie": self._build_session_cookie_header(headers, supplied_tok)
                     },
                 )
                 return
@@ -386,73 +437,23 @@ class BatutaControlHttpServer:
                 ):
                     await self._send_json(writer, 403, {"error": "Cross-site logout rejected"})
                     return
-                is_https = (
-                    headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
-                )
-                secure_attr = "; Secure" if is_https else ""
                 await self._send_json(
                     writer,
                     200,
                     {"authenticated": False},
                     extra_headers={
-                        "Set-Cookie": (
-                            f"batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
-                        )
+                        "Set-Cookie": self._build_session_cookie_header(headers, clear=True)
                     },
                 )
                 return
 
-            # GitHub Webhook route (HMAC-SHA256 authenticated)
-            if method == "POST" and path == "/webhooks/github":
-                sig = headers.get("x-hub-signature-256")
-                if not verify_github_signature(body_bytes, sig, self.github_webhook_secret):
-                    await self._send_json(writer, 401, {"error": "Invalid GitHub signature"})
-                    return
-                if self.github_sync is None:
-                    await self._send_json(writer, 503, {"error": "GitHub sync not configured"})
-                    return
-                event_type = headers.get("x-github-event", "issues")
-                payload = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = await asyncio.to_thread(
-                    self.github_sync.handle_webhook_event, event_type, payload
-                )
-                await self._send_json(writer, 200, res)
-                return
-
-            # GitLab Webhook route (X-Gitlab-Token authenticated)
-            if method == "POST" and path == "/webhooks/gitlab":
-                gl_tok = headers.get("x-gitlab-token")
-                if not verify_gitlab_token(gl_tok, self.gitlab_webhook_secret):
-                    await self._send_json(writer, 401, {"error": "Invalid GitLab token"})
-                    return
-                if self.github_sync is None:
-                    await self._send_json(writer, 503, {"error": "VCS sync not configured"})
-                    return
-                event_type = headers.get("x-gitlab-event", "Issue Hook")
-                payload = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = await asyncio.to_thread(
-                    self.github_sync.handle_gitlab_webhook_event, event_type, payload
-                )
-                await self._send_json(writer, 200, res)
-                return
-
-            # Forgejo / Gitea Webhook route (HMAC-SHA256 authenticated)
-            if method == "POST" and path == "/webhooks/forgejo":
-                fj_sig = headers.get("x-forgejo-signature") or headers.get("x-gitea-signature")
-                if not verify_forgejo_signature(body_bytes, fj_sig, self.forgejo_webhook_secret):
-                    await self._send_json(writer, 401, {"error": "Invalid Forgejo signature"})
-                    return
-                if self.github_sync is None:
-                    await self._send_json(writer, 503, {"error": "VCS sync not configured"})
-                    return
-                event_type = (
-                    headers.get("x-forgejo-event") or headers.get("x-gitea-event") or "issues"
-                )
-                payload = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = await asyncio.to_thread(
-                    self.github_sync.handle_forgejo_webhook_event, event_type, payload
-                )
-                await self._send_json(writer, 200, res)
+            webhook_providers: dict[str, Literal["github", "gitlab", "forgejo"]] = {
+                "/webhooks/github": "github",
+                "/webhooks/gitlab": "gitlab",
+                "/webhooks/forgejo": "forgejo",
+            }
+            if method == "POST" and path in webhook_providers:
+                await self._handle_webhook(writer, webhook_providers[path], headers, body_bytes)
                 return
 
             # All MCP, SSE, and /api/v1/* routes require Bearer token or HttpOnly session cookie
@@ -644,10 +645,8 @@ class BatutaControlHttpServer:
                         {"error": "Insufficient token role: reviewer or admin required"},
                     )
                     return
-                try:
-                    body = self._parse_json_object(body_bytes)
-                except (ValueError, TypeError) as exc:
-                    await self._send_json(writer, 400, {"error": str(exc)})
+                body = await self._parse_json_or_400(writer, body_bytes)
+                if body is None:
                     return
                 body["thread_id"] = decide_thread_id
                 if claims is not None:
@@ -659,34 +658,29 @@ class BatutaControlHttpServer:
                     await self._send_json(writer, 400, {"error": str(exc)})
                 return
 
-            if method == "POST" and path == "/api/v1/features":
+            if method == "POST" and path in ("/api/v1/features", "/api/v1/workers/preempt"):
+                tool_name = (
+                    "inject_priority_feature"
+                    if path == "/api/v1/features"
+                    else "pause_or_preempt_worker"
+                )
+                body = await self._parse_json_or_400(writer, body_bytes)
+                if body is None:
+                    return
                 try:
-                    body = self._parse_json_object(body_bytes)
-                    res = await self.service.acall_tool("inject_priority_feature", body)
+                    res = await self.service.acall_tool(tool_name, body)
                     await self._send_json(writer, 200, res)
                 except (ValueError, TypeError) as exc:
                     await self._send_json(writer, 400, {"error": str(exc)})
                 return
 
-            if method == "POST" and path == "/api/v1/workers/preempt":
-                try:
-                    body = self._parse_json_object(body_bytes)
-                    res = await self.service.acall_tool("pause_or_preempt_worker", body)
-                    await self._send_json(writer, 200, res)
-                except (ValueError, TypeError) as exc:
-                    await self._send_json(writer, 400, {"error": str(exc)})
-                return
-
-            if method == "GET" and path == "/api/v1/backlog":
-                await self._send_json(
-                    writer, 200, await self.service.aread_resource("workflow://backlog/queue")
+            if method == "GET" and path in ("/api/v1/backlog", "/api/v1/knowledge/status"):
+                res_uri = (
+                    "workflow://backlog/queue"
+                    if path == "/api/v1/backlog"
+                    else "knowledge://store/status"
                 )
-                return
-
-            if method == "GET" and path == "/api/v1/knowledge/status":
-                await self._send_json(
-                    writer, 200, await self.service.aread_resource("knowledge://store/status")
-                )
+                await self._send_json(writer, 200, await self.service.aread_resource(res_uri))
                 return
 
             review_entry_id = (
@@ -695,10 +689,8 @@ class BatutaControlHttpServer:
                 else None
             )
             if review_entry_id is not None:
-                try:
-                    body = self._parse_json_object(body_bytes)
-                except (ValueError, TypeError) as exc:
-                    await self._send_json(writer, 400, {"error": str(exc)})
+                body = await self._parse_json_or_400(writer, body_bytes)
+                if body is None:
                     return
                 req_k_role: Literal["reviewer", "admin"] = (
                     "admin" if str(body.get("action") or "") == "PRUNE" else "reviewer"

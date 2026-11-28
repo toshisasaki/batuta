@@ -5,6 +5,7 @@ import uuid
 from typing import Any, Literal
 
 from langgraph.types import Command
+from pydantic import ValidationError
 
 from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.backlog.store import BacklogStore
@@ -150,8 +151,96 @@ class BatutaControlService:
             for intr in getattr(task_info, "interrupts", []) or []:
                 val = getattr(intr, "value", intr)
                 if isinstance(val, dict) and "trigger_reason" in val and "risk_level" in val:
-                    return InterruptReviewPayload(**val)
+                    try:
+                        return InterruptReviewPayload(**val)
+                    except (ValidationError, TypeError, ValueError) as exc:
+                        logger.debug("Skipping malformed HITL interrupt payload: %s", exc)
         return None
+
+    @staticmethod
+    def _parse_modality(arguments: dict[str, Any]) -> Literal["cli", "mobile", "voice"]:
+        modality_raw = str(arguments.get("modality") or "cli")
+        if modality_raw == "mobile":
+            return "mobile"
+        if modality_raw == "voice":
+            return "voice"
+        return "cli"
+
+    @staticmethod
+    def _build_audit_bundle(
+        uri: str,
+        ticket_id: str,
+        ticket: Any,
+        values: dict[str, Any],
+        events: list[Any],
+    ) -> dict[str, Any]:
+        return {
+            "uri": uri,
+            "ticket_id": ticket_id,
+            "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
+            "implementation_spec": values.get("implementation_spec"),
+            "test_plan": values.get("test_plan"),
+            "design_audit_verdict": values.get("design_audit_verdict"),
+            "peer_review_result": values.get("peer_review_result"),
+            "verification_report": values.get("verification_report"),
+            "git_diff": values.get("latest_git_diff"),
+            "pr_url": values.get("pr_url"),
+            "attestations": [r.model_dump() for r in events],
+        }
+
+    @staticmethod
+    def _validate_and_build_decision(
+        arguments: dict[str, Any],
+    ) -> tuple[str, HumanApprovalDecision]:
+        thread_id = str(arguments.get("thread_id") or "")
+        action = str(arguments.get("action") or "")
+        reviewer = str(arguments.get("reviewer_identity") or "").strip()
+        feedback = arguments.get("feedback")
+
+        if not reviewer:
+            raise ValueError("reviewer_identity is required and must be non-empty.")
+        if action not in ("APPROVE", "REVISE", "ABORT"):
+            raise ValueError(f"Invalid action: {action}")
+        if action == "REVISE" and not (feedback and str(feedback).strip()):
+            raise ValueError("feedback is required when action is REVISE.")
+
+        decision = HumanApprovalDecision(
+            thread_id=thread_id,
+            decision=action,  # type: ignore[arg-type]
+            reviewer_identity=reviewer,
+            revision_instructions=str(feedback) if feedback is not None else None,
+        )
+        return thread_id, decision
+
+    def _finalize_human_decision(self, thread_id: str, resumed: dict[str, Any]) -> dict[str, Any]:
+        ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
+            "batuta-"
+        )
+        if self.backlog_store.get_ticket(ticket_id) is not None:
+            resumed_status = resumed.get("status")
+            if "__interrupt__" in resumed or resumed_status in (
+                "ESCALATED_HITL",
+                "CIRCUIT_BREAKER_TRIPPED",
+            ):
+                self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
+            elif resumed.get("pr_url"):
+                self.backlog_store.update_status(ticket_id, "PR_READY", pr_url=resumed["pr_url"])
+            elif resumed_status == "FAILED":
+                self.backlog_store.update_status(ticket_id, "FAILED")
+            elif resumed_status == "RETROSPECTIVE_COMPLETE":
+                self.backlog_store.update_status(ticket_id, "PR_READY")
+
+        attestations = resumed.get("attestation_records") or []
+        latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
+        out = {
+            "thread_id": thread_id,
+            "ticket_id": ticket_id,
+            "status": resumed.get("status"),
+            "pr_url": resumed.get("pr_url"),
+            "attestation_sha256": latest_hash,
+        }
+        self.publish_event("decision_submitted", out)
+        return out
 
     async def _aall_known_thread_ids(self) -> list[str]:
         ids = set(await asyncio.to_thread(self._all_known_thread_ids))
@@ -209,20 +298,7 @@ class BatutaControlService:
                 except Exception:
                     pass
             events = await asyncio.to_thread(self.audit_log.list_events, ticket_id)
-            attestations = [r.model_dump() for r in events]
-            return {
-                "uri": uri,
-                "ticket_id": ticket_id,
-                "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
-                "implementation_spec": values.get("implementation_spec"),
-                "test_plan": values.get("test_plan"),
-                "design_audit_verdict": values.get("design_audit_verdict"),
-                "peer_review_result": values.get("peer_review_result"),
-                "verification_report": values.get("verification_report"),
-                "git_diff": values.get("latest_git_diff"),
-                "pr_url": values.get("pr_url"),
-                "attestations": attestations,
-            }
+            return self._build_audit_bundle(uri, ticket_id, ticket, values, events)
 
         return await asyncio.to_thread(self.read_resource, uri)
 
@@ -264,20 +340,8 @@ class BatutaControlService:
                     values = dict(snap.values)
             except Exception as exc:
                 logger.debug("Async checkpointer alist() failed: %s", exc)
-            attestations = [r.model_dump() for r in self.audit_log.list_events(ticket_id)]
-            return {
-                "uri": uri,
-                "ticket_id": ticket_id,
-                "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
-                "implementation_spec": values.get("implementation_spec"),
-                "test_plan": values.get("test_plan"),
-                "design_audit_verdict": values.get("design_audit_verdict"),
-                "peer_review_result": values.get("peer_review_result"),
-                "verification_report": values.get("verification_report"),
-                "git_diff": values.get("latest_git_diff"),
-                "pr_url": values.get("pr_url"),
-                "attestations": attestations,
-            }
+            events = self.audit_log.list_events(ticket_id)
+            return self._build_audit_bundle(uri, ticket_id, ticket, values, events)
 
         if uri == "knowledge://store/status":
             active = [
@@ -324,10 +388,7 @@ class BatutaControlService:
 
         if name == "get_interrupt_context":
             thread_id = str(arguments.get("thread_id") or "")
-            modality_raw = str(arguments.get("modality") or "cli")
-            modality: Literal["cli", "mobile", "voice"] = (
-                modality_raw if modality_raw in ("cli", "mobile", "voice") else "cli"  # type: ignore[assignment]
-            )
+            modality = self._parse_modality(arguments)
             payload = await self._aextract_interrupt_payload(thread_id)
             if payload is None:
                 raise KeyError(f"No pending HITL interrupt found for thread_id={thread_id}")
@@ -337,24 +398,7 @@ class BatutaControlService:
             }
 
         if name == "submit_human_decision":
-            thread_id = str(arguments.get("thread_id") or "")
-            action = str(arguments.get("action") or "")
-            reviewer = str(arguments.get("reviewer_identity") or "").strip()
-            feedback = arguments.get("feedback")
-
-            if not reviewer:
-                raise ValueError("reviewer_identity is required and must be non-empty.")
-            if action not in ("APPROVE", "REVISE", "ABORT"):
-                raise ValueError(f"Invalid action: {action}")
-            if action == "REVISE" and not (feedback and str(feedback).strip()):
-                raise ValueError("feedback is required when action is REVISE.")
-
-            decision = HumanApprovalDecision(
-                thread_id=thread_id,
-                decision=action,  # type: ignore[arg-type]
-                reviewer_identity=reviewer,
-                revision_instructions=str(feedback) if feedback is not None else None,
-            )
+            thread_id, decision = self._validate_and_build_decision(arguments)
             self.register_thread(thread_id)
             if hasattr(self.graph, "ainvoke"):
                 resumed: dict[str, Any] = await self.graph.ainvoke(
@@ -367,40 +411,7 @@ class BatutaControlService:
                     Command(resume=decision.model_dump()),
                     {"configurable": {"thread_id": thread_id}},
                 )
-
-            ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
-                "batuta-"
-            )
-            if await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id) is not None:
-                if "__interrupt__" in resumed:
-                    await asyncio.to_thread(
-                        self.backlog_store.update_status, ticket_id, "ESCALATED_HITL"
-                    )
-                elif resumed.get("pr_url"):
-                    await asyncio.to_thread(
-                        self.backlog_store.update_status,
-                        ticket_id,
-                        "PR_READY",
-                        resumed["pr_url"],
-                    )
-                elif resumed.get("status") == "FAILED":
-                    await asyncio.to_thread(self.backlog_store.update_status, ticket_id, "FAILED")
-                else:
-                    await asyncio.to_thread(
-                        self.backlog_store.update_status, ticket_id, "ESCALATED_HITL"
-                    )
-
-            attestations = resumed.get("attestation_records") or []
-            latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
-            out = {
-                "thread_id": thread_id,
-                "ticket_id": ticket_id,
-                "status": resumed.get("status"),
-                "pr_url": resumed.get("pr_url"),
-                "attestation_sha256": latest_hash,
-            }
-            self.publish_event("decision_submitted", out)
-            return out
+            return await asyncio.to_thread(self._finalize_human_decision, thread_id, resumed)
 
         return await asyncio.to_thread(self.call_tool, name, arguments)
 
@@ -412,10 +423,7 @@ class BatutaControlService:
 
         if name == "get_interrupt_context":
             thread_id = str(arguments.get("thread_id") or "")
-            modality_raw = str(arguments.get("modality") or "cli")
-            modality: Literal["cli", "mobile", "voice"] = (
-                modality_raw if modality_raw in ("cli", "mobile", "voice") else "cli"  # type: ignore[assignment]
-            )
+            modality = self._parse_modality(arguments)
             payload = self._extract_interrupt_payload(thread_id)
             if payload is None:
                 raise KeyError(f"No pending HITL interrupt found for thread_id={thread_id}")
@@ -425,56 +433,13 @@ class BatutaControlService:
             }
 
         if name == "submit_human_decision":
-            thread_id = str(arguments.get("thread_id") or "")
-            action = str(arguments.get("action") or "")
-            reviewer = str(arguments.get("reviewer_identity") or "").strip()
-            feedback = arguments.get("feedback")
-
-            if not reviewer:
-                raise ValueError("reviewer_identity is required and must be non-empty.")
-            if action not in ("APPROVE", "REVISE", "ABORT"):
-                raise ValueError(f"Invalid action: {action}")
-            if action == "REVISE" and not (feedback and str(feedback).strip()):
-                raise ValueError("feedback is required when action is REVISE.")
-
-            decision = HumanApprovalDecision(
-                thread_id=thread_id,
-                decision=action,  # type: ignore[arg-type]
-                reviewer_identity=reviewer,
-                revision_instructions=str(feedback) if feedback is not None else None,
-            )
+            thread_id, decision = self._validate_and_build_decision(arguments)
             self.register_thread(thread_id)
             resumed: dict[str, Any] = self.graph.invoke(
                 Command(resume=decision.model_dump()),
                 config={"configurable": {"thread_id": thread_id}},
             )
-
-            ticket_id = (resumed.get("task") or {}).get("ticket_id") or thread_id.removeprefix(
-                "batuta-"
-            )
-            if self.backlog_store.get_ticket(ticket_id) is not None:
-                if "__interrupt__" in resumed:
-                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
-                elif resumed.get("pr_url"):
-                    self.backlog_store.update_status(
-                        ticket_id, "PR_READY", pr_url=resumed["pr_url"]
-                    )
-                elif resumed.get("status") == "FAILED":
-                    self.backlog_store.update_status(ticket_id, "FAILED")
-                else:
-                    self.backlog_store.update_status(ticket_id, "ESCALATED_HITL")
-
-            attestations = resumed.get("attestation_records") or []
-            latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
-            out = {
-                "thread_id": thread_id,
-                "ticket_id": ticket_id,
-                "status": resumed.get("status"),
-                "pr_url": resumed.get("pr_url"),
-                "attestation_sha256": latest_hash,
-            }
-            self.publish_event("decision_submitted", out)
-            return out
+            return self._finalize_human_decision(thread_id, resumed)
 
         if name == "inject_priority_feature":
             title = str(arguments.get("title") or "").strip()

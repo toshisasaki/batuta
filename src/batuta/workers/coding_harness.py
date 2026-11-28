@@ -294,9 +294,7 @@ class HeadlessCodingHarness:
                 thread_id=thread_id or f"batuta-{ticket_id}",
             )
             session.proxy_token = token
-            container_url, host_url = parse_proxy_url(
-                socket_path=proxy.socket_path, tcp_port=proxy.bound_tcp_port
-            )
+            container_url, host_url = parse_proxy_url(tcp_port=proxy.bound_tcp_port)
             has_unix_socket = proxy.socket_path is not None and proxy.socket_path.exists()
             if (
                 not sandbox_manager.dry_run
