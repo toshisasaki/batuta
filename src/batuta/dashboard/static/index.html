@@ -559,8 +559,16 @@
         const criteria = (tp.acceptance_criteria || [])
           .map(c => `<li>${esc(c)}</li>`)
           .join("");
+        const blockers = (b.unresolved_blockers || []).filter(Boolean);
+        const diags = (b.failure_diagnostics || []).filter(Boolean).slice(-6);
+        const blockersHtml = blockers.length
+          ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--danger);background:rgba(248,113,113,0.08);"><strong>Coding Worker / Security Blockers</strong><ul style="margin:6px 0 0 18px;">${blockers.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
+          : "";
+        const diagsHtml = diags.length
+          ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--warn);background:rgba(251,191,36,0.08);"><strong>Recent Verification / Revision Diagnostics</strong><ul style="margin:6px 0 0 18px;">${diags.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
+          : "";
         drawer.innerHTML = `
-          ${gateHtml}${reviewHtml}
+          ${gateHtml}${reviewHtml}${blockersHtml}${diagsHtml}
           <div class="diff-toolbar">
             <strong>Unified Git Diff</strong>
             <button type="button" class="btn-secondary btn-sm" data-copy-ticket="${esc(ticketId)}" onclick="copyDiffText(this.dataset.copyTicket)">Copy Diff</button>
@@ -686,12 +694,30 @@
       const origLabel = btnEl ? btnEl.textContent : "";
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Submitting..."; }
       try {
-        await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
+        const res = await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
           method: "POST",
           body: JSON.stringify({ action, reviewer_identity: reviewer, feedback })
         });
-        showToast(`Decision ${action} submitted`, action === "ABORT" ? "warn" : "ok");
-        await Promise.all([loadApprovals(), loadOverviewBadges()]);
+        if (res && res.re_interrupted) {
+          const reason = res.trigger_reason || res.status || "see Inspect Diff & Spec";
+          showToast(`Resumed (${action}) and paused again: ${reason}`, "warn");
+          await Promise.all([loadApprovals(), loadOverviewBadges()]);
+          const updatedErr = Array.from(document.querySelectorAll("[data-decision-err]")).find(
+            node => node.dataset.decisionErr === threadId
+          );
+          if (updatedErr) {
+            updatedErr.textContent = `Re-run paused again: ${reason} — open "Inspect Diff & Spec" for diagnostics.`;
+          }
+        } else if (res && res.pr_url) {
+          showToast(`Decision ${action} complete — PR ready`, "ok");
+          await Promise.all([loadApprovals(), loadOverviewBadges()]);
+        } else {
+          showToast(
+            `Decision ${action} complete (${(res && res.status) || "done"})`,
+            action === "ABORT" ? "warn" : "ok"
+          );
+          await Promise.all([loadApprovals(), loadOverviewBadges()]);
+        }
       } catch (err) {
         if (errEl) errEl.textContent = `Decision failed: ${err.message}`;
         showToast(`Decision failed: ${err.message}`, "error");
@@ -712,7 +738,12 @@
 
     function renderBacklogView() {
       const el = document.getElementById("panel-backlog");
-      const { activeWorkers, queue, query, trackFilter } = cachedBacklogState;
+      const { activeWorkers, queue, query, trackFilter, workerPool } = cachedBacklogState;
+      const wp = workerPool || { enabled: false, concurrency: 0 };
+      const idleSlots = Math.max(0, (wp.concurrency || 0) - activeWorkers.length);
+      const poolBadge = wp.enabled
+        ? `<span class="badge gate-pass">Worker Pool: Online (${esc(wp.concurrency)} slots &middot; ${activeWorkers.length} busy, ${idleSlots} idle)</span>`
+        : `<span class="badge">Worker Pool: Disabled (start with --with-worker)</span>`;
       const q = (query || "").trim().toLowerCase();
       const filtered = queue.filter(t => {
         if (trackFilter !== "ALL" && t.track !== trackFilter) return false;
@@ -723,7 +754,10 @@
       const workersCard = `
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <strong>Active Workers (${activeWorkers.length} running) &middot; Queue (${queue.length} waiting)</strong>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>Active Workers (${activeWorkers.length} running) &middot; Queue (${queue.length} waiting)</strong>
+              ${poolBadge}
+            </div>
             <button class="btn-warn btn-sm" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
           </div>
           <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
@@ -732,7 +766,7 @@
               <div><strong>${esc(w.ticket_id)}</strong>: ${esc(w.title)} <span class="muted">(${esc(w.claimed_by || "worker")})</span></div>
               <span class="badge track-${esc(w.track)}">${esc(w.track)}</span>
             </div>
-          `).join("") : '<div class="muted" style="margin-top:6px;">No active workers executing right now.</div>'}
+          `).join("") : `<div class="muted" style="margin-top:6px;">${wp.enabled ? "Worker pool is online and polling for QUEUED tickets." : "No active workers executing right now."}</div>`}
         </div>
       `;
 
@@ -770,6 +804,7 @@
         const [data, ov] = await Promise.all([api("/api/v1/backlog"), loadOverviewBadges()]);
         cachedBacklogState.queue = data.queue || [];
         cachedBacklogState.activeWorkers = (ov && ov.active_workers) || [];
+        cachedBacklogState.workerPool = (ov && ov.worker_pool) || { enabled: false, concurrency: 0 };
         renderBacklogView();
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;

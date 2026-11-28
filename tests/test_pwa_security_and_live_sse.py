@@ -171,6 +171,10 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
         "backlogSearch",
         "knowledgeSearch",
         "active_workers",
+        "worker_pool",
+        "unresolved_blockers",
+        "failure_diagnostics",
+        "re_interrupted",
         "/api/v1/overview",
         "/icon.svg",
     ):

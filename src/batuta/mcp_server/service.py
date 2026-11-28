@@ -34,6 +34,8 @@ class BatutaControlService:
         telemetry_store: TelemetryStore,
         audit_log: GovernanceAuditLog,
         notifier: InterruptNotifier | None = None,
+        worker_enabled: bool = False,
+        worker_concurrency: int = 0,
     ) -> None:
         self.graph = graph
         self.backlog_store = backlog_store
@@ -42,8 +44,15 @@ class BatutaControlService:
         self.telemetry_store = telemetry_store
         self.audit_log = audit_log
         self.notifier = notifier
+        self.worker_enabled = bool(worker_enabled)
+        self.worker_concurrency = max(0, int(worker_concurrency))
         self._tracked_threads: set[str] = set()
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def set_worker_pool_status(self, *, enabled: bool, concurrency: int) -> None:
+        """Records embedded background worker pool configuration for dashboard visibility."""
+        self.worker_enabled = bool(enabled)
+        self.worker_concurrency = max(0, int(concurrency)) if enabled else 0
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         """Registers an async queue to receive live control-plane events for SSE streaming."""
@@ -175,6 +184,10 @@ class BatutaControlService:
         values: dict[str, Any],
         events: list[Any],
     ) -> dict[str, Any]:
+        patch_res = values.get("patch_result") or {}
+        unresolved_blockers = (
+            list(patch_res.get("unresolved_blockers") or []) if isinstance(patch_res, dict) else []
+        )
         return {
             "uri": uri,
             "ticket_id": ticket_id,
@@ -184,6 +197,8 @@ class BatutaControlService:
             "design_audit_verdict": values.get("design_audit_verdict"),
             "peer_review_result": values.get("peer_review_result"),
             "verification_report": values.get("verification_report"),
+            "unresolved_blockers": unresolved_blockers,
+            "failure_diagnostics": list(values.get("failure_diagnostics") or []),
             "git_diff": values.get("latest_git_diff"),
             "pr_url": values.get("pr_url"),
             "attestations": [r.model_dump() for r in events],
@@ -233,11 +248,23 @@ class BatutaControlService:
 
         attestations = resumed.get("attestation_records") or []
         latest_hash = attestations[-1]["attestation_sha256"] if attestations else None
+        re_interrupted = "__interrupt__" in resumed
+        trigger_reason: str | None = None
+        if re_interrupted:
+            raw_intrs = resumed.get("__interrupt__")
+            intr_list = raw_intrs if isinstance(raw_intrs, (list, tuple)) else [raw_intrs]
+            for intr in intr_list:
+                val = getattr(intr, "value", intr)
+                if isinstance(val, dict) and val.get("trigger_reason"):
+                    trigger_reason = str(val["trigger_reason"])
+                    break
         out = {
             "thread_id": thread_id,
             "ticket_id": ticket_id,
             "status": resumed.get("status"),
             "pr_url": resumed.get("pr_url"),
+            "re_interrupted": re_interrupted,
+            "trigger_reason": trigger_reason,
             "attestation_sha256": latest_hash,
         }
         self.publish_event("decision_submitted", out)
@@ -304,6 +331,10 @@ class BatutaControlService:
         return {
             "server_version": BATUTA_VERSION,
             "pending_approvals_count": len(pending),
+            "worker_pool": {
+                "enabled": self.worker_enabled,
+                "concurrency": self.worker_concurrency,
+            },
             **summary,
         }
 

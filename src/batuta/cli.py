@@ -842,6 +842,10 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
             effective_concurrency = (
                 args.concurrency if args.concurrency is not None else default_worker_concurrency()
             )
+            service.set_worker_pool_status(
+                enabled=bool(args.with_worker),
+                concurrency=effective_concurrency if args.with_worker else 0,
+            )
             if args.with_worker:
                 worker_task = asyncio.create_task(
                     run_worker_loop(

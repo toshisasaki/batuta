@@ -1,3 +1,4 @@
+import logging
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,9 +19,12 @@ from batuta.vcs.git_safe import (
 from batuta.workers.adapters import (
     AiderWorkerAdapter,
     CodingWorkerAdapter,
+    NativePatchWorkerAdapter,
     WorkerExecutionContext,
     resolve_coding_worker_adapter,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class PatchExecutionResult(BaseModel):
@@ -242,8 +246,13 @@ class HeadlessCodingHarness:
         effective_target_files = list(dict.fromkeys([*target_files, *planned_non_delete]))
         allowed_scope_files = list(dict.fromkeys([*effective_target_files, *planned_all]))
 
+        effective_mode = (
+            (self.worker_mode or str(sandbox_manager.config.get("coding_worker", "auto")))
+            .strip()
+            .lower()
+        )
         active_adapter = self.adapter or resolve_coding_worker_adapter(
-            mode=self.worker_mode or str(sandbox_manager.config.get("coding_worker", "auto")),
+            mode=effective_mode,
             driver=session.driver,
             dry_run=sandbox_manager.dry_run,
             custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
@@ -305,6 +314,21 @@ class HeadlessCodingHarness:
 
         before_git_meta = snapshot_git_metadata(session.workspace_path)
         run_outcome = active_adapter.run(worker_ctx)
+        if (
+            self.adapter is None
+            and effective_mode == "auto"
+            and run_outcome.adapter_name == "aider"
+            and run_outcome.exit_code != 0
+            and not sandbox_manager.dry_run
+        ):
+            pre_fb_tracked, pre_fb_untracked = self._collect_git_changes(session.workspace_path)
+            if not pre_fb_tracked and not pre_fb_untracked:
+                logger.warning(
+                    "Coding worker 'aider' exited with code %s and made no changes; "
+                    "falling back to native_patch adapter.",
+                    run_outcome.exit_code,
+                )
+                run_outcome = NativePatchWorkerAdapter().run(worker_ctx)
         git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
 
         checklist: list[str] = []

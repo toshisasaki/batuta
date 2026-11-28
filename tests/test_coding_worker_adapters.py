@@ -350,3 +350,94 @@ def test_native_patch_nested_indent_deletion_crlf_on_disk_and_empty_ops(
     assert HeadlessCodingHarness.validate_diff_scope(
         ["src/contest_manager.py", "tests/test_app.py"], ["src/app.py"]
     ) == ["src/contest_manager.py"]
+
+
+def test_aider_command_disables_git_and_network_for_readonly_sandbox() -> None:
+    cmd = AiderWorkerAdapter.build_command(["src/app.py"], "Fix bug", model_name="gpt-4o")
+    for flag in (
+        "--yes-always",
+        "--no-git",
+        "--no-auto-commits",
+        "--no-check-update",
+        "--analytics-disable",
+        "--no-show-release-notes",
+        "--no-show-model-warnings",
+        "--chat-history-file",
+        "/home/batuta/.aider.chat.history.md",
+        "--input-history-file",
+        "/home/batuta/.aider.input.history",
+    ):
+        assert flag in cmd
+
+
+def test_auto_mode_falls_back_to_native_patch_when_aider_crashes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "fallback_ws"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=ws, check=True)
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    registry = ModelRegistry("src/batuta/defaults/models.yaml")
+    mgr = SandboxManager("config/sandbox.yaml", dry_run=False)
+    mgr.config["coding_worker"] = "auto"
+    session = mgr.provision("AUTO-FB-1", str(ws), "batuta/AUTO-FB-1", driver="docker")
+
+    # Simulate aider crashing with exit code 1 without modifying any files
+    from batuta.sandbox.manager import CommandResult
+
+    monkeypatch.setattr(
+        mgr,
+        "exec_in_sandbox",
+        lambda sid, cmd, env=None: CommandResult(
+            command=cmd, exit_code=1, stdout="", stderr="aider crash"
+        ),
+    )
+
+    routing = ModelBindingMetadata(
+        requested_rank=2,
+        resolved_rank=2,
+        max_configured_rank=4,
+        resolved_provider="google",
+        resolved_model="gemini-2.5-flash",
+    )
+    patch_payload = {
+        "operations": [
+            {
+                "action": "PATCH",
+                "file_path": "calc.py",
+                "search": "return a - b",
+                "replace": "return a + b",
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        registry,
+        "chat_completion",
+        lambda **kwargs: (
+            {"choices": [{"message": {"content": json.dumps(patch_payload)}}]},
+            routing,
+        ),
+    )
+
+    harness = HeadlessCodingHarness()
+    result = harness.execute_patch(
+        ticket_id="AUTO-FB-1",
+        title="Fix add",
+        description="Return sum",
+        target_files=["calc.py"],
+        current_rank=2,
+        attempt_number=1,
+        sandbox_manager=mgr,
+        session_id=session.sandbox_id,
+        model_registry=registry,
+        proxy=None,
+    )
+    assert result.worker_adapter == "native_patch"
+    assert result.ready_for_verification is True
+    assert "calc.py" in result.modified_files
+    assert "return a + b" in (ws / "calc.py").read_text(encoding="utf-8")

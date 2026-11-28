@@ -81,7 +81,16 @@ class AiderWorkerAdapter:
         cmd = [
             "aider",
             "--yes-always",
+            "--no-git",
             "--no-auto-commits",
+            "--no-check-update",
+            "--analytics-disable",
+            "--no-show-release-notes",
+            "--no-show-model-warnings",
+            "--chat-history-file",
+            "/home/batuta/.aider.chat.history.md",
+            "--input-history-file",
+            "/home/batuta/.aider.input.history",
             "--map-tokens",
             "2048",
         ]
