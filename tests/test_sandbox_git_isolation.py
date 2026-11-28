@@ -160,3 +160,15 @@ def test_docker_sandbox_sets_gotmpdir_and_supports_host_uid_mapping(tmp_path: Pa
             f"--tmpfs=/home/batuta:rw,nosuid,size=512m,uid={expected_uid},gid={expected_gid}"
             in host_cmd
         )
+
+
+def test_zero_unsanitized_host_git_c_invocations_in_source() -> None:
+    src_root = Path(__file__).resolve().parent.parent / "src" / "batuta"
+    offenders: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        if py_file.name == "git_safe.py":
+            continue
+        text = py_file.read_text(encoding="utf-8")
+        if '["git", "-C"' in text or '["git", "remote"' in text:
+            offenders.append(py_file.relative_to(src_root).as_posix())
+    assert offenders == [], f"Unsanitized host git calls found in: {offenders}"

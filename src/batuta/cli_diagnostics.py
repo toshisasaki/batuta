@@ -18,6 +18,7 @@ from batuta.storage import (
     create_knowledge_store,
     create_telemetry_store,
 )
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 
 def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
@@ -106,7 +107,7 @@ def run_doctor(
 
     # 1. Git repository check
     git_proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+        safe_host_git_cmd(repo, "rev-parse", "--is-inside-work-tree"),
         capture_output=True,
         text=True,
         timeout=5,
@@ -114,7 +115,7 @@ def run_doctor(
     )
     if git_proc.returncode == 0 and git_proc.stdout.strip() == "true":
         status_proc = subprocess.run(
-            ["git", "-C", str(repo), "status", "--porcelain"],
+            safe_host_git_cmd(repo, "status", "--porcelain"),
             capture_output=True,
             text=True,
             timeout=5,

@@ -18,6 +18,7 @@ from batuta.knowledge.schemas import (
     RetrospectiveAction,
     SessionAnnotation,
 )
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 
 @contextlib.contextmanager
@@ -134,7 +135,7 @@ class KnowledgeStore:
 
         for rel_path in target_files:
             proc = subprocess.run(
-                ["git", "-C", str(root), "rev-parse", f"HEAD:{rel_path}"],
+                safe_host_git_cmd(root, "rev-parse", f"HEAD:{rel_path}"),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -146,7 +147,7 @@ class KnowledgeStore:
             full_file = root / rel_path
             if full_file.is_file():
                 hash_proc = subprocess.run(
-                    ["git", "-C", str(root), "hash-object", str(full_file)],
+                    safe_host_git_cmd(root, "hash-object", str(full_file)),
                     capture_output=True,
                     text=True,
                     check=False,

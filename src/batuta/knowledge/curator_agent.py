@@ -12,6 +12,7 @@ from batuta.knowledge.schemas import (
     RetrospectiveReport,
 )
 from batuta.knowledge.store import KnowledgeStore
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 _CURATOR_FAILURE_PROMPT = """\
 You are Batuta's Retrospective & Knowledge Curator Agent (Rank 1).
@@ -128,16 +129,14 @@ class RetrospectiveCuratorAgent:
         if not (repo_path / ".git").exists():
             return [], [], []
         proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_path),
+            safe_host_git_cmd(
+                repo_path,
                 "diff-tree",
                 "--no-commit-id",
                 "--name-status",
                 "-r",
                 merge_commit_sha,
-            ],
+            ),
             capture_output=True,
             text=True,
             check=False,

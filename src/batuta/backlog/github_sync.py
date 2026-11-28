@@ -9,6 +9,7 @@ from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.scanner.schemas import FindingReport
 from batuta.triage.schemas import IncomingWorkItem
+from batuta.vcs.git_safe import safe_host_git_cmd
 from batuta.vcs.rest_clients import create_issue_via_rest
 
 _BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
@@ -275,7 +276,7 @@ class GitHubIssueSync:
         remote_or_slug = repo_slug
         if not remote_or_slug:
             remote_proc = subprocess.run(
-                ["git", "remote", "get-url", "origin"],
+                safe_host_git_cmd(".", "remote", "get-url", "origin"),
                 capture_output=True,
                 text=True,
                 check=False,

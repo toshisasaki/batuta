@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
+from batuta.vcs.git_safe import safe_host_git_cmd
 
 _SKIP_DIRS = frozenset(
     {
@@ -30,7 +31,7 @@ _SYMBOL_RE = re.compile(
 def _list_candidate_files(repo: Path) -> list[str]:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo), "ls-files"],
+            safe_host_git_cmd(repo, "ls-files"),
             capture_output=True,
             text=True,
             timeout=10,

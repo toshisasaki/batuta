@@ -4,6 +4,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from batuta.vcs.git_safe import safe_host_git_cmd
+
 _IGNORED_PARTS = {".venv", "venv", "__pycache__", ".git", "node_modules", ".pytest_cache"}
 _POLYGLOT_EXTS = {".ts", ".tsx", ".js", ".jsx", ".rs", ".go"}
 
@@ -70,7 +72,7 @@ class RepoContextExtractor:
     def _list_repo_files(root: Path, limit: int = 80) -> list[str]:
         if (root / ".git").exists():
             proc = subprocess.run(
-                ["git", "-C", str(root), "ls-files"],
+                safe_host_git_cmd(root, "ls-files"),
                 capture_output=True,
                 text=True,
                 check=False,
