@@ -156,3 +156,98 @@ def test_generic_cli_adapter_and_custom_plugin_registration(tmp_path: Path, monk
     register_worker_adapter("my_future_agent", _DummyPlugin)
     resolved = resolve_coding_worker_adapter("my_future_agent")
     assert resolved.name == "my_future_agent"
+
+
+def test_native_patch_fuzzy_matching_ambiguity_rejection_and_self_repair(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+
+    # 1. CRLF file patched with LF search block preserves CRLF line endings
+    crlf_src = "def greet():\r\n    return 'old'\r\n"
+    patched_crlf = NativePatchWorkerAdapter._apply_patch_operation(
+        crlf_src, "def greet():\n    return 'old'", "def greet():\n    return 'new'", "app.py"
+    )
+    assert patched_crlf == "def greet():\r\n    return 'new'\r\n"
+
+    # 2. Whitespace/indentation-drifted unique line block succeeds via fuzzy matching
+    indented_src = "class Svc:\n    def run(self):\n        x = 1\n        return x\n"
+    patched_fuzzy = NativePatchWorkerAdapter._apply_patch_operation(
+        indented_src,
+        "  x = 1  \n  return x",
+        "  x = 2\n  return x * 10",
+        "svc.py",
+    )
+    assert "        x = 2\n        return x * 10\n" in patched_fuzzy
+
+    # 3. Ambiguous repeated search blocks are rejected rather than silently mis-patched
+    dup_src = "def a():\n    return 1\n\ndef b():\n    return 1\n"
+    with pytest.raises(ValueError, match="Ambiguous"):
+        NativePatchWorkerAdapter._apply_patch_operation(dup_src, "return 1", "return 2", "dup.py")
+
+    # 4. Two-attempt inline self-repair feeds anchor/JSON error back to the LLM and succeeds
+    ws = tmp_path / "repair_ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+    registry = ModelRegistry("config/models.yaml")
+    mgr = SandboxManager("config/sandbox.yaml", dry_run=False)
+    routing = ModelBindingMetadata(
+        requested_rank=2,
+        resolved_rank=2,
+        max_configured_rank=4,
+        resolved_provider="google",
+        resolved_model="gemini-2.5-flash",
+    )
+    call_count = 0
+
+    def fake_chat_with_repair(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # First attempt uses a missing SEARCH anchor
+            bad = {
+                "operations": [
+                    {
+                        "action": "PATCH",
+                        "file_path": "calc.py",
+                        "search": "return a * b",
+                        "replace": "return a + b",
+                    }
+                ]
+            }
+            return {"choices": [{"message": {"content": json.dumps(bad)}}]}, routing
+        # Second attempt receives the error message and returns the corrected anchor
+        last_user_msg = kwargs["messages"][-1]["content"]
+        assert "SEARCH block not found" in last_user_msg
+        good = {
+            "operations": [
+                {
+                    "action": "PATCH",
+                    "file_path": "calc.py",
+                    "search": "return a - b",
+                    "replace": "return a + b",
+                }
+            ]
+        }
+        return {"choices": [{"message": {"content": json.dumps(good)}}]}, routing
+
+    monkeypatch.setattr(registry, "chat_completion", fake_chat_with_repair)
+    adapter = NativePatchWorkerAdapter()
+    ctx = WorkerExecutionContext(
+        ticket_id="REP-1",
+        session_id="sess-rep",
+        workspace_path=str(ws),
+        driver="arapuca_process",
+        target_files=["calc.py"],
+        prompt="Fix add() to sum a and b",
+        current_rank=2,
+        escalated_from_rank=None,
+        primary_model=registry.get_candidates(2)[0],
+        model_registry=registry,
+        sandbox_manager=mgr,
+    )
+    outcome = adapter.run(ctx)
+    assert outcome.exit_code == 0
+    assert call_count == 2
+    assert "return a + b" in (ws / "calc.py").read_text(encoding="utf-8")

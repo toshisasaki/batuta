@@ -121,6 +121,90 @@ class NativePatchWorkerAdapter:
             raise ValueError(f"Path escapes workspace root: {rel_path}")
         return candidate
 
+    @staticmethod
+    def _leading_ws(line: str) -> str:
+        return line[: len(line) - len(line.lstrip(" \t"))]
+
+    @classmethod
+    def _apply_patch_operation(
+        cls,
+        current: str,
+        search: str,
+        replace: str,
+        rel_path: str,
+    ) -> str:
+        if not search:
+            raise ValueError(f"Empty SEARCH block for {rel_path}")
+
+        # 1. Exact substring match (rejecting ambiguous multi-matches)
+        exact_count = current.count(search)
+        if exact_count == 1:
+            return current.replace(search, replace, 1)
+        if exact_count > 1:
+            raise ValueError(
+                f"Ambiguous SEARCH block in {rel_path}: matched {exact_count} locations"
+            )
+
+        # 2. CRLF/LF normalized match
+        uses_crlf = "\r\n" in current
+        norm_current = current.replace("\r\n", "\n")
+        norm_search = search.replace("\r\n", "\n")
+        norm_replace = replace.replace("\r\n", "\n")
+
+        norm_count = norm_current.count(norm_search)
+        if norm_count == 1:
+            updated = norm_current.replace(norm_search, norm_replace, 1)
+            return updated.replace("\n", "\r\n") if uses_crlf else updated
+        if norm_count > 1:
+            raise ValueError(
+                f"Ambiguous SEARCH block in {rel_path}: matched {norm_count} locations"
+            )
+
+        # 3. Whitespace-stripped unique line-block match
+        cur_lines = norm_current.splitlines(keepends=True)
+        search_lines = norm_search.splitlines()
+        if not search_lines:
+            raise ValueError(f"SEARCH block not found in {rel_path}")
+        stripped_search = [ln.strip() for ln in search_lines]
+        n = len(stripped_search)
+        matches: list[int] = []
+        for idx in range(len(cur_lines) - n + 1):
+            window = [cur_lines[idx + off].strip() for off in range(n)]
+            if window == stripped_search:
+                matches.append(idx)
+
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous fuzzy SEARCH block in {rel_path}: matched {len(matches)} blocks"
+            )
+        if len(matches) == 1:
+            start = matches[0]
+            orig_first = next((ln for ln in cur_lines[start : start + n] if ln.strip()), "")
+            search_first = next((ln for ln in search_lines if ln.strip()), "")
+            orig_indent = cls._leading_ws(orig_first)
+            search_indent = cls._leading_ws(search_first)
+
+            rep_lines = norm_replace.splitlines()
+            if orig_indent != search_indent:
+                adjusted: list[str] = []
+                for rln in rep_lines:
+                    if not rln.strip():
+                        adjusted.append(rln)
+                    elif search_indent and rln.startswith(search_indent):
+                        adjusted.append(orig_indent + rln[len(search_indent) :])
+                    else:
+                        adjusted.append(orig_indent + rln.lstrip(" \t"))
+                rep_lines = adjusted
+
+            had_trailing_nl = cur_lines[start + n - 1].endswith("\n")
+            replacement_block = "\n".join(rep_lines) + ("\n" if had_trailing_nl else "")
+            updated = (
+                "".join(cur_lines[:start]) + replacement_block + "".join(cur_lines[start + n :])
+            )
+            return updated.replace("\n", "\r\n") if uses_crlf else updated
+
+        raise ValueError(f"SEARCH block not found in {rel_path}")
+
     def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
         if ctx.sandbox_manager.dry_run:
             return WorkerRunOutcome(
@@ -145,64 +229,110 @@ class NativePatchWorkerAdapter:
                 file_sections
             )
 
-        try:
-            resp, routing = ctx.model_registry.chat_completion(
-                requested_rank=ctx.current_rank,
-                messages=[
-                    {"role": "system", "content": _NATIVE_PATCH_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_msg},
-                ],
-                agent_name="implementer_coder",
-                escalated_from_rank=ctx.escalated_from_rank,
-                temperature=0.0,
-            )
-            choices = resp.get("choices") or []
-            raw_text = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
-            payload = extract_json_object(raw_text)
-            operations = payload.get("operations") or []
-            if not isinstance(operations, list):
-                raise TypeError("Missing operations list in native_patch response")
+        convo: list[dict[str, Any]] = [
+            {"role": "system", "content": _NATIVE_PATCH_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ]
 
-            applied: list[str] = []
-            for op in operations:
-                if not isinstance(op, dict):
+        last_err: Exception | None = None
+        for attempt in range(2):
+            raw_text = ""
+            try:
+                resp, routing = ctx.model_registry.chat_completion(
+                    requested_rank=ctx.current_rank,
+                    messages=convo,
+                    agent_name="implementer_coder",
+                    escalated_from_rank=ctx.escalated_from_rank,
+                    temperature=0.0,
+                )
+                choices = resp.get("choices") or []
+                raw_text = (
+                    str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+                )
+                payload = extract_json_object(raw_text)
+                operations = payload.get("operations") or []
+                if not isinstance(operations, list):
+                    raise TypeError("Missing operations list in native_patch response")
+
+                # Stage all edits in memory before flushing so failed attempts leave workspace clean
+                staged: dict[Path, str | None] = {}
+                applied: list[str] = []
+                for op in operations:
+                    if not isinstance(op, dict):
+                        continue
+                    action = str(op.get("action") or "PATCH").upper()
+                    rel_path = str(op.get("file_path") or "")
+                    target = self._safe_resolve(ws, rel_path)
+                    if action == "CREATE":
+                        staged[target] = str(op.get("content") or "")
+                        applied.append(f"CREATE {rel_path}")
+                    elif action == "DELETE":
+                        staged[target] = None
+                        applied.append(f"DELETE {rel_path}")
+                    elif action == "PATCH":
+                        if target in staged:
+                            current_opt = staged[target]
+                            if current_opt is None:
+                                raise FileNotFoundError(f"PATCH target deleted: {rel_path}")
+                            current = current_opt
+                        else:
+                            if not target.is_file():
+                                raise FileNotFoundError(f"PATCH target not found: {rel_path}")
+                            current = target.read_text(encoding="utf-8", errors="replace")
+                        search = str(op.get("search") or "")
+                        replace = str(op.get("replace") or "")
+                        staged[target] = self._apply_patch_operation(
+                            current, search, replace, rel_path
+                        )
+                        applied.append(f"PATCH {rel_path}")
+                    else:
+                        raise ValueError(f"Unsupported native_patch action: {action}")
+
+                for target_path, new_content in staged.items():
+                    if new_content is None:
+                        target_path.unlink(missing_ok=True)
+                    else:
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        with target_path.open("w", encoding="utf-8", newline="") as handle:
+                            handle.write(new_content)
+
+                return WorkerRunOutcome(
+                    adapter_name=self.name,
+                    exit_code=0,
+                    stdout="\n".join(applied),
+                    model_routing=routing,
+                )
+            except (ValueError, TypeError, FileNotFoundError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    convo.append({"role": "assistant", "content": raw_text})
+                    convo.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Patch application error: {exc}. Fix the JSON or SEARCH anchor "
+                                "so it uniquely matches the target file and return ONLY the corrected JSON."
+                            ),
+                        }
+                    )
                     continue
-                action = str(op.get("action") or "PATCH").upper()
-                rel_path = str(op.get("file_path") or "")
-                target = self._safe_resolve(ws, rel_path)
-                if action == "CREATE":
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(str(op.get("content") or ""), encoding="utf-8")
-                    applied.append(f"CREATE {rel_path}")
-                elif action == "DELETE":
-                    target.unlink(missing_ok=True)
-                    applied.append(f"DELETE {rel_path}")
-                elif action == "PATCH":
-                    if not target.is_file():
-                        raise FileNotFoundError(f"PATCH target not found: {rel_path}")
-                    current = target.read_text(encoding="utf-8", errors="replace")
-                    search = str(op.get("search") or "")
-                    replace = str(op.get("replace") or "")
-                    if not search or search not in current:
-                        raise ValueError(f"SEARCH block not found in {rel_path}")
-                    updated = current.replace(search, replace, 1)
-                    target.write_text(updated, encoding="utf-8")
-                    applied.append(f"PATCH {rel_path}")
-                else:
-                    raise ValueError(f"Unsupported native_patch action: {action}")
+                return WorkerRunOutcome(
+                    adapter_name=self.name,
+                    exit_code=1,
+                    stderr=f"NativePatchWorkerAdapter failed: {exc}",
+                )
+            except Exception as exc:
+                return WorkerRunOutcome(
+                    adapter_name=self.name,
+                    exit_code=1,
+                    stderr=f"NativePatchWorkerAdapter failed: {exc}",
+                )
 
-            return WorkerRunOutcome(
-                adapter_name=self.name,
-                exit_code=0,
-                stdout="\n".join(applied),
-                model_routing=routing,
-            )
-        except Exception as exc:
-            return WorkerRunOutcome(
-                adapter_name=self.name,
-                exit_code=1,
-                stderr=f"NativePatchWorkerAdapter failed: {exc}",
-            )
+        return WorkerRunOutcome(
+            adapter_name=self.name,
+            exit_code=1,
+            stderr=f"NativePatchWorkerAdapter failed: {last_err}",
+        )
 
 
 class GenericCliWorkerAdapter:
