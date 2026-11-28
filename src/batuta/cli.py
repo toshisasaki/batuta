@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import yaml
 from langgraph.types import Command
 
 from batuta import __version__ as BATUTA_VERSION
@@ -38,6 +39,7 @@ from batuta.cli_diagnostics import (
     run_interactive_init,
     run_status,
 )
+from batuta.cli_style import format_friendly_error, heading, status_badge
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.env_loader import load_dotenv_files
@@ -473,21 +475,29 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             else:
                 queued_count += 1
 
-        print(
-            json.dumps(
-                {
-                    "event": "scan_complete",
-                    "repo": args.repo,
-                    "scanned_files_count": summary.scanned_files_count,
-                    "raw_findings_count": summary.raw_findings_count,
-                    "vetted_findings_count": len(summary.vetted_findings),
-                    "queued_count": queued_count,
-                    "duplicate_count": duplicate_count,
-                    "published_issues": published_issues,
-                },
-                indent=2,
+        payload = {
+            "event": "scan_complete",
+            "repo": args.repo,
+            "scanned_files_count": summary.scanned_files_count,
+            "raw_findings_count": summary.raw_findings_count,
+            "vetted_findings_count": len(summary.vetted_findings),
+            "queued_count": queued_count,
+            "duplicate_count": duplicate_count,
+            "published_issues": published_issues,
+        }
+        if getattr(args, "format", "json") == "text":
+            print(heading(f"Batuta Scan ({args.repo})"))
+            print(
+                f"  Files scanned: {payload['scanned_files_count']} | "
+                f"Raw findings: {payload['raw_findings_count']} | "
+                f"Vetted: {payload['vetted_findings_count']}"
             )
-        )
+            print(
+                f"  Queued: {payload['queued_count']} | Duplicates: {payload['duplicate_count']} | "
+                f"Published issues: {len(published_issues)}"
+            )
+        else:
+            print(json.dumps(payload, indent=2))
         return 0
     finally:
         _close_runtime_resources(telemetry_store)
@@ -523,16 +533,21 @@ def _cmd_inject_feature(args: argparse.Namespace) -> int:
             labels=["type:feature"],
         )
         ticket, decision = scheduler.submit_work_item(item)
-        print(
-            json.dumps(
-                {
-                    "event": "feature_injected",
-                    "ticket": ticket.model_dump(exclude={"embedding"}),
-                    "preempt_active_track_b": decision.preempt_active_track_b,
-                },
-                indent=2,
+        payload = {
+            "event": "feature_injected",
+            "ticket": ticket.model_dump(exclude={"embedding"}),
+            "preempt_active_track_b": decision.preempt_active_track_b,
+        }
+        if getattr(args, "format", "json") == "text":
+            print(
+                f"{heading('Feature Injected:')} {ticket.ticket_id} "
+                f"[{ticket.track}] P{ticket.priority_score} ({ticket.status})"
             )
-        )
+            print(f"  Title: {ticket.title}")
+            if decision.preempt_active_track_b:
+                print("  Preemption: Track B preemption signal dispatched.")
+        else:
+            print(json.dumps(payload, indent=2))
         return 0
     finally:
         _close_runtime_resources(telemetry_store)
@@ -599,7 +614,16 @@ def _cmd_post_merge(args: argparse.Namespace) -> int:
         merge_commit_sha=args.merge_sha,
         persist=not args.dry_run,
     )
-    print(json.dumps(report.model_dump(), indent=2))
+    if getattr(args, "format", "json") == "text":
+        data = report.model_dump()
+        print(heading(f"Post-Merge Memory Sync ({args.ticket_id})"))
+        print(
+            f"  Created: {len(data.get('created_entries', []))} | "
+            f"Updated: {len(data.get('updated_entries', []))} | "
+            f"Suspect: {len(data.get('flagged_suspect', []))}"
+        )
+    else:
+        print(json.dumps(report.model_dump(), indent=2))
     return 0
 
 
@@ -611,7 +635,23 @@ def _cmd_telemetry(args: argparse.Namespace) -> int:
         exported = store.export_to_jsonl(args.export_jsonl)
         out["exported_jsonl_spans"] = exported
         out["exported_jsonl_path"] = args.export_jsonl
-    print(json.dumps(out, indent=2))
+    if getattr(args, "format", "json") == "text":
+        print(heading("Batuta Telemetry Summary"))
+        print(
+            f"  Tickets: {out['total_tickets_tracked']} | Tokens: {out['total_tokens']} | "
+            f"Saved by hydration: {out['estimated_tokens_saved_by_hydration']}"
+        )
+        print(
+            f"  Daily cost: ${out['daily_cost_usd']:.4f} | "
+            f"Total cost: ${out['total_cost_usd']:.4f} | "
+            f"Pass rate: {out['verification_pass_rate'] * 100:.1f}%"
+        )
+        if out.get("exported_jsonl_path"):
+            print(
+                f"  Exported: {out['exported_jsonl_spans']} spans -> {out['exported_jsonl_path']}"
+            )
+    else:
+        print(json.dumps(out, indent=2))
     return 0
 
 
@@ -629,8 +669,6 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     else:
         report = runner.run(args.benchmarks_config)
         if args.write_overrides:
-            import yaml
-
             out_path = Path(args.write_overrides)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(
@@ -640,7 +678,18 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                 ),
                 encoding="utf-8",
             )
-    print(json.dumps(report.model_dump(), indent=2))
+    if getattr(args, "format", "json") == "text":
+        print(heading("Batuta Routing Benchmark Report"))
+        print(f"  Recommended profile: {report.recommended_profile}")
+        for prof in report.evaluated_profiles:
+            print(
+                f"  - {prof.profile_name}: resolution={prof.resolution_rate * 100:.1f}% "
+                f"({prof.cases_resolved}/{prof.cases_total}) | "
+                f"cost=${prof.total_estimated_cost_usd:.4f} | tokens={prof.total_tokens}"
+            )
+        print(f"  Rationale: {report.rationale}")
+    else:
+        print(json.dumps(report.model_dump(), indent=2))
     return 0
 
 
@@ -1129,7 +1178,20 @@ def _cmd_sandbox(args: argparse.Namespace) -> int:
         )
         return 0 if res.exit_code == 0 else res.exit_code
     if args.sandbox_command == "inspect":
-        print(json.dumps(inspect_sandbox_config(args.sandbox_config), indent=2))
+        info = inspect_sandbox_config(args.sandbox_config)
+        if getattr(args, "format", "json") == "text":
+            img_status = status_badge("PASS" if info["image_present"] else "WARN")
+            print(heading("Batuta Sandbox Configuration"))
+            print(f"  Config  : {info['config_path']}")
+            print(
+                f"  Runtime : driver={info['default_driver']} | engine={info['container_engine']} | "
+                f"gvisor={info['gvisor_enabled']} | reuse={info['reuse_container']}"
+            )
+            print(
+                f"  Image   : {img_status} {info['docker_image']} (profile={info['docker_profile']})"
+            )
+        else:
+            print(json.dumps(info, indent=2))
         return 0
     return 1
 
@@ -1312,6 +1374,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--max-files", type=_positive_int, default=200)
     scan_p.add_argument("--publish-github-issues", action="store_true")
     scan_p.add_argument("--dry-run", action="store_true")
+    scan_p.add_argument("--format", choices=["json", "text"], default="json")
 
     inj_p = _add_cmd(
         "inject-feature", "Inject a priority Track A feature request", _cmd_inject_feature
@@ -1324,6 +1387,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_args(inj_p, models=True, governance=True)
     _add_storage_args(inj_p, backlog=True, telemetry=True, knowledge=True)
     inj_p.add_argument("--dry-run", action="store_true")
+    inj_p.add_argument("--format", choices=["json", "text"], default="json")
 
     wrk_p = _add_cmd(
         "worker-once", "Claim and execute the highest-priority queued item", _cmd_worker_once
@@ -1348,10 +1412,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_args(pm_p, models=True)
     _add_storage_args(pm_p, backlog=True, knowledge=True)
     pm_p.add_argument("--dry-run", action="store_true")
+    pm_p.add_argument("--format", choices=["json", "text"], default="json")
 
     tel_p = _add_cmd("telemetry", "Print telemetry dashboard metrics", _cmd_telemetry)
     _add_storage_args(tel_p, telemetry=True)
     tel_p.add_argument("--export-jsonl", default=None)
+    tel_p.add_argument("--format", choices=["json", "text"], default="json")
 
     bench_p = _add_cmd(
         "benchmark", "Run N-tier routing benchmark optimization suite", _cmd_benchmark
@@ -1361,6 +1427,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--live", action="store_true")
     bench_p.add_argument("--dry-run", action="store_true")
     bench_p.add_argument("--write-overrides", default=None)
+    bench_p.add_argument("--format", choices=["json", "text"], default="json")
 
     mcp_p = _add_cmd("mcp-stdio", "Run MCP Control Server over stdin/stdout", _cmd_mcp_stdio)
     _add_workflow_args(mcp_p, backlog=True)
@@ -1484,6 +1551,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb_insp = sb_sub.add_parser("inspect", help="Inspect active sandbox configuration & image")
     _add_verbosity_args(sb_insp)
     _add_config_args(sb_insp, sandbox=True)
+    sb_insp.add_argument("--format", choices=["json", "text"], default="json")
 
     gc_p = _add_cmd(
         "gc",
@@ -1502,17 +1570,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     load_dotenv_files(getattr(args, "repo", "."))
+    verbose = bool(getattr(args, "verbose", False))
     configure_logging(
-        verbose=bool(getattr(args, "verbose", False)),
+        verbose=verbose,
         quiet=bool(getattr(args, "quiet", False)),
     )
     handler = getattr(args, "handler", None)
     if handler is None:
         return 1
-    result = handler(args)
-    if inspect.iscoroutine(result):
-        return int(asyncio.run(result))
-    return int(result)
+    try:
+        result = handler(args)
+        if inspect.iscoroutine(result):
+            return int(asyncio.run(result))
+        return int(result)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except (FileNotFoundError, yaml.YAMLError, ValueError, RuntimeError) as exc:
+        if verbose:
+            raise
+        print(format_friendly_error(exc, stream=sys.stderr), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

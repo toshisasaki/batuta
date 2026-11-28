@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from batuta.cli_style import dim, heading, status_badge
 from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.env_loader import write_dotenv_file
 from batuta.gateway.model_registry import ModelRegistry
@@ -789,11 +790,14 @@ def run_doctor(
 
 
 def format_doctor_text(report: dict[str, Any]) -> str:
-    lines = [f"Batuta Doctor ({report['repo']}) — Overall: {report['overall_status']}"]
+    overall = status_badge(str(report["overall_status"]), brackets=False)
+    title = heading(f"Batuta Doctor ({report['repo']})")
+    lines = [f"{title} — Overall: {overall}"]
     for chk in report["checks"]:
-        lines.append(f"  [{chk['status']}] {chk['name']}: {chk['detail']}")
+        badge = status_badge(str(chk["status"]))
+        lines.append(f"  {badge} {chk['name']}: {chk['detail']}")
         if chk.get("fix"):
-            lines.append(f"         Fix: {chk['fix']}")
+            lines.append(f"         {dim('Fix:')} {chk['fix']}")
     return "\n".join(lines)
 
 
@@ -1017,14 +1021,14 @@ def run_config_show(
 
 
 def format_config_show_text(report: dict[str, Any]) -> str:
-    lines = [f"Batuta Active Configuration ({report['repo']})"]
-    lines.append("\nConfig Files:")
+    lines = [heading(f"Batuta Active Configuration ({report['repo']})")]
+    lines.append(f"\n{heading('Config Files:')}")
     for name, info in report["files"].items():
         lines.append(f"  {name:<11} [{info['source']}] {info['path']}")
 
     models = report["models"]
     lines.append(
-        f"\nModel Gateway (max_rank={models['max_rank']}, "
+        f"\n{heading('Model Gateway')} (max_rank={models['max_rank']}, "
         f"step_up={models['step_up_on_failure']}, timeout={models['request_timeout_seconds']}s):"
     )
     for tier in models["tiers"]:
@@ -1033,7 +1037,7 @@ def format_config_show_text(report: dict[str, Any]) -> str:
 
     sb = report["sandbox"]
     lines.append(
-        f"\nSandbox & Coding Worker:\n"
+        f"\n{heading('Sandbox & Coding Worker:')}\n"
         f"  driver={sb['default_driver']} | runtime={sb['container_runtime']} | "
         f"coding_worker={sb['coding_worker']} | profile={sb['docker_profile']} | "
         f"image={sb['docker_image']}"
@@ -1041,7 +1045,7 @@ def format_config_show_text(report: dict[str, Any]) -> str:
 
     gov = report["governance"]
     lines.append(
-        f"\nGovernance & Circuit Breakers:\n"
+        f"\n{heading('Governance & Circuit Breakers:')}\n"
         f"  ticket_limits: {gov['max_tokens_per_ticket']} tokens, "
         f"${gov['max_cost_usd_per_ticket']:.2f}/ticket, "
         f"${gov['max_daily_cost_usd']:.2f}/day, "
@@ -1156,28 +1160,29 @@ def run_status(
 
 
 def format_status_text(report: dict[str, Any]) -> str:
-    lines = [f"Batuta Status ({report['repo']})"]
+    lines = [heading(f"Batuta Status ({report['repo']})")]
     interrupts = report["pending_interrupts"]
-    lines.append(f"\nPending HITL Interrupts ({len(interrupts)}):")
+    lines.append(f"\n{heading(f'Pending HITL Interrupts ({len(interrupts)}):')}")
     if not interrupts:
         lines.append("  None")
     else:
         for item in interrupts:
-            lines.append(
-                f"  - [{item['risk_level']}] {item['thread_id']}: {item['trigger_reason']}"
-            )
-            lines.append(f"    Resume: {item['resume_command']}")
+            risk = status_badge(str(item["risk_level"]))
+            lines.append(f"  - {risk} {item['thread_id']}: {item['trigger_reason']}")
+            lines.append(f"    {dim('Resume:')} {item['resume_command']}")
 
     bl = report["backlog"]
-    lines.append(
-        f"\nBacklog Queue (Track A: {bl['track_a_count']}, Track B: {bl['track_b_count']}):"
+    bl_heading = heading(
+        f"Backlog Queue (Track A: {bl['track_a_count']}, Track B: {bl['track_b_count']}):"
     )
+    lines.append(f"\n{bl_heading}")
     if not bl["top_items"]:
         lines.append("  Queue empty")
     else:
         for t in bl["top_items"]:
+            st = status_badge(str(t["status"]), brackets=False)
             lines.append(
-                f"  - [{t['track']}] P{t['priority_score']} ({t['status']}) {t['ticket_id']}: {t['title']}"
+                f"  - [{t['track']}] P{t['priority_score']} ({st}) {t['ticket_id']}: {t['title']}"
             )
 
     tel = report["telemetry"]

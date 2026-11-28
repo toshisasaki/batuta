@@ -148,3 +148,68 @@ async def test_interactive_approve_displays_diff_and_resumes_abort(tmp_path: Pat
     combined = "\n".join(outputs)
     assert "batuta-SEC-42" in combined
     assert "ABORT submitted" in combined
+
+
+def test_cli_style_respects_no_color_and_force_color(monkeypatch) -> None:
+    from batuta.cli_style import colors_enabled, format_friendly_error, status_badge
+
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert colors_enabled() is False
+    assert status_badge("PASS") == "[PASS]"
+    assert "\033[" not in format_friendly_error(FileNotFoundError("missing.yaml"))
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert colors_enabled() is True
+    assert "\033[" in status_badge("PASS")
+    assert "\033[" in status_badge("FAIL")
+
+
+def test_format_text_parity_across_cli_commands(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    _init_git_repo(tmp_path)
+
+    rc_tel = main(["telemetry", "--telemetry-db", str(tmp_path / "tel.db"), "--format", "text"])
+    assert rc_tel == 0
+    assert "Batuta Telemetry Summary" in capsys.readouterr().out
+
+    rc_sb = main(["sandbox", "inspect", "--format", "text"])
+    assert rc_sb == 0
+    assert "Batuta Sandbox Configuration" in capsys.readouterr().out
+
+    rc_bm = main(["benchmark", "--format", "text"])
+    assert rc_bm == 0
+    assert "Batuta Routing Benchmark Report" in capsys.readouterr().out
+
+    rc_sc = main(
+        [
+            "scan",
+            "--repo",
+            str(tmp_path),
+            "--backlog-db",
+            str(tmp_path / "backlog.db"),
+            "--telemetry-db",
+            str(tmp_path / "tel.db"),
+            "--knowledge-dir",
+            str(tmp_path / "knowledge"),
+            "--dry-run",
+            "--format",
+            "text",
+        ]
+    )
+    assert rc_sc == 0
+    assert "Batuta Scan" in capsys.readouterr().out
+
+
+def test_friendly_error_panel_hides_traceback_unless_verbose(tmp_path: Path, capsys) -> None:
+    missing_task = tmp_path / "does_not_exist.json"
+    rc = main(["run", "--task-file", str(missing_task), "--dry-run"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Error:" in err
+    assert "Fix:" in err
+    assert "Traceback" not in err
+
+    with pytest.raises(FileNotFoundError):
+        main(["-v", "run", "--task-file", str(missing_task), "--dry-run"])
