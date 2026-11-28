@@ -3,111 +3,277 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#1e293b" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <title>Batuta HITL Control</title>
   <style>
     :root {
-      --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc;
-      --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+      --bg: #0b1120; --surface: #131c31; --card: #182238; --card-2: #0f172a;
+      --border: #2c3b57; --text: #f8fafc; --muted: #94a3b8;
+      --accent: #38bdf8; --accent-ink: #082f49;
+      --ok: #22c55e; --ok-ink: #052e16;
+      --warn: #f59e0b; --warn-ink: #451a03;
+      --danger: #ef4444; --danger-ink: #ffffff;
+      --code-bg: #050a14; --shadow: 0 10px 30px rgba(2, 6, 23, 0.35);
+    }
+    [data-theme="light"] {
+      --bg: #f1f5f9; --surface: #ffffff; --card: #ffffff; --card-2: #f8fafc;
+      --border: #cbd5e1; --text: #0f172a; --muted: #475569;
+      --accent: #0284c7; --accent-ink: #ffffff;
+      --ok: #16a34a; --ok-ink: #ffffff;
+      --warn: #d97706; --warn-ink: #ffffff;
+      --danger: #dc2626; --danger-ink: #ffffff;
+      --code-bg: #0f172a; --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
     }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-    header { padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
-    header h1 { margin: 0; font-size: 1.1rem; display: flex; align-items: center; gap: 8px; }
-    .auth-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    input, textarea, select { background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
-    button { border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
-    .btn-primary { background: var(--accent); color: #082f49; }
-    .btn-secondary { background: #0b1220; color: var(--text); border: 1px solid var(--border); }
-    .btn-ok { background: var(--ok); color: #052e16; }
-    .btn-warn { background: var(--warn); color: #451a03; }
-    .btn-danger { background: var(--danger); color: #fff; }
-    nav { display: flex; gap: 6px; padding: 10px 16px; background: #131c31; border-bottom: 1px solid var(--border); overflow-x: auto; }
-    nav button { background: transparent; color: var(--muted); border: 1px solid var(--border); }
-    nav button.active { background: var(--accent); color: #082f49; border-color: var(--accent); }
-    main { max-width: 920px; margin: 0 auto; padding: 16px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+      min-height: 100vh; padding-bottom: 32px;
+    }
+    header {
+      position: sticky; top: 0; z-index: 30;
+      padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+    header h1 { margin: 0; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+    .header-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .user-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+      border-radius: 999px; background: var(--card-2); border: 1px solid var(--border);
+      font-size: 0.82rem; color: var(--muted);
+    }
+    input, textarea, select {
+      background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 11px; font-size: 0.92rem; font-family: inherit;
+    }
+    input:focus, textarea:focus, select:focus {
+      outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent);
+    }
+    button {
+      border: 0; border-radius: 8px; padding: 8px 13px; font-weight: 600; cursor: pointer;
+      font-size: 0.88rem; transition: opacity 0.15s ease, transform 0.08s ease;
+    }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: var(--accent-ink); }
+    .btn-secondary { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
+    .btn-ok { background: var(--ok); color: var(--ok-ink); }
+    .btn-warn { background: var(--warn); color: var(--warn-ink); }
+    .btn-danger { background: var(--danger); color: var(--danger-ink); }
+    .btn-sm { padding: 5px 10px; font-size: 0.8rem; }
+    nav.tabs {
+      display: flex; gap: 6px; padding: 10px 16px; background: var(--surface);
+      border-bottom: 1px solid var(--border); overflow-x: auto;
+    }
+    nav.tabs button {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    }
+    nav.tabs button.active {
+      background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+    }
+    .tab-count {
+      display: inline-flex; align-items: center; justify-content: center; min-width: 20px;
+      height: 20px; padding: 0 6px; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+      background: rgba(148, 163, 184, 0.22); color: inherit;
+    }
+    .tab-count.has-items { background: var(--danger); color: #fff; }
+    main { max-width: 960px; margin: 0 auto; padding: 16px; }
+    .auth-gate {
+      max-width: 440px; margin: 48px auto; background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 24px; box-shadow: var(--shadow);
+    }
+    .auth-gate h2 { margin: 0 0 6px; font-size: 1.25rem; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+    .field-group label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
+    .token-row { display: flex; gap: 6px; }
+    .token-row input { flex: 1; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 15px; margin-bottom: 14px; box-shadow: var(--shadow);
+    }
     .card-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
-    .sse-connected { background: var(--ok); color: #052e16; }
-    .sse-reconnecting { background: var(--warn); color: #451a03; }
+    .badge {
+      display: inline-block; padding: 2px 9px; border-radius: 999px;
+      font-size: 0.74rem; font-weight: 700;
+    }
+    .sse-connected { background: var(--ok); color: var(--ok-ink); }
+    .sse-reconnecting { background: var(--warn); color: var(--warn-ink); }
     .sse-disconnected { background: #475569; color: #f8fafc; }
     .risk-CRITICAL { background: var(--danger); color: #fff; }
-    .risk-HIGH { background: var(--warn); color: #451a03; }
-    .risk-MEDIUM { background: var(--accent); color: #082f49; }
-    .risk-LOW { background: var(--ok); color: #052e16; }
-    .track-TRACK_A_FEATURE { background: var(--accent); color: #082f49; }
+    .risk-HIGH { background: var(--warn); color: var(--warn-ink); }
+    .risk-MEDIUM { background: var(--accent); color: var(--accent-ink); }
+    .risk-LOW { background: var(--ok); color: var(--ok-ink); }
+    .track-TRACK_A_FEATURE { background: var(--accent); color: var(--accent-ink); }
     .track-TRACK_B_BUG { background: #475569; color: #f8fafc; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
-    .metric { background: #0b1220; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
+    .metric {
+      background: var(--card-2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px;
+    }
     .metric .label { font-size: 0.78rem; color: var(--muted); }
     .metric .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
-    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-    .hidden { display: none; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
+    .hidden { display: none !important; }
     .muted { color: var(--muted); font-size: 0.88rem; }
-    .drawer { margin-top: 10px; padding: 12px; background: #0b1220; border: 1px solid var(--border); border-radius: 8px; }
-    .diff-pre { margin: 8px 0 0; padding: 10px; background: #050a14; border-radius: 6px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; line-height: 1.45; }
+    .drawer {
+      margin-top: 10px; padding: 12px; background: var(--card-2);
+      border: 1px solid var(--border); border-radius: 8px;
+    }
+    .diff-pre {
+      margin: 8px 0 0; padding: 10px; background: var(--code-bg); color: #cbd5e1;
+      border-radius: 6px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem; line-height: 1.45; max-height: 460px; overflow-y: auto;
+    }
     .diff-add { color: #4ade80; display: block; }
     .diff-del { color: #f87171; display: block; }
     .diff-hunk { color: #38bdf8; display: block; }
     .diff-ctx { color: #cbd5e1; display: block; }
+    .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.86rem; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
+    .toast-host {
+      position: fixed; right: 16px; bottom: 20px; z-index: 60;
+      display: flex; flex-direction: column; gap: 8px; max-width: 360px;
+    }
+    .toast {
+      padding: 10px 14px; border-radius: 10px; font-size: 0.86rem; font-weight: 600;
+      box-shadow: var(--shadow); border: 1px solid var(--border); background: var(--card);
+    }
+    .toast-ok { border-left: 4px solid var(--ok); }
+    .toast-warn { border-left: 4px solid var(--warn); }
+    .toast-error { border-left: 4px solid var(--danger); }
+    .kbd-hint { font-size: 0.76rem; color: var(--muted); text-align: center; margin-top: 16px; }
+    .kbd-hint kbd {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 4px;
+      padding: 1px 5px; font-family: ui-monospace, monospace; font-size: 0.74rem;
+    }
+    @media (max-width: 680px) {
+      body { padding-bottom: 76px; }
+      nav.tabs {
+        position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
+        border-top: 1px solid var(--border); border-bottom: 0;
+        justify-content: space-around; padding: 8px 6px;
+      }
+      nav.tabs button { flex-direction: column; gap: 2px; font-size: 0.72rem; padding: 6px 8px; }
+      .toast-host { bottom: 76px; left: 12px; right: 12px; max-width: none; }
+      .kbd-hint { display: none; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <h1>
-      Batuta HITL Control
-      <span id="sseStatus" class="badge sse-disconnected">Disconnected</span>
-    </h1>
-    <div class="auth-bar">
-      <input id="tokenInput" type="password" placeholder="Control Bearer Token" autocomplete="off" />
-      <input id="reviewerInput" type="text" placeholder="Reviewer ID (e.g. dev@org)" />
-      <button class="btn-primary" onclick="saveSession()">Connect</button>
-      <button class="btn-secondary" onclick="logoutSession()">Disconnect</button>
-      <span id="authStatus" class="muted"></span>
+    <div class="brand">
+      <img src="/icon.svg" alt="Batuta" />
+      <h1>
+        Batuta HITL Control
+        <span id="sseStatus" class="badge sse-disconnected">Disconnected</span>
+      </h1>
+    </div>
+    <div class="header-actions">
+      <button id="themeBtn" class="btn-secondary btn-sm" onclick="toggleTheme()" title="Toggle Light/Dark theme">Theme</button>
+      <button id="refreshBtn" class="btn-secondary btn-sm hidden" onclick="refreshAll()" title="Refresh (r)">Refresh</button>
+      <span id="authStatus" class="user-pill hidden"></span>
+      <button id="logoutBtn" class="btn-secondary btn-sm hidden" onclick="logoutSession()">Disconnect</button>
     </div>
   </header>
 
-  <nav>
-    <button id="tab-approvals" class="active" onclick="showTab('approvals')">Pending Approvals</button>
-    <button id="tab-backlog" onclick="showTab('backlog')">Backlog &amp; Workers</button>
-    <button id="tab-telemetry" onclick="showTab('telemetry')">Telemetry &amp; Budget</button>
-    <button id="tab-knowledge" onclick="showTab('knowledge')">Knowledge Hygiene</button>
-    <button id="tab-inject" onclick="showTab('inject')">Inject Feature</button>
+  <section id="authGate" class="auth-gate">
+    <h2>Sign in to Batuta Control</h2>
+    <p class="muted" style="margin-top:0;">
+      Connect using your control Bearer token or signed reviewer token (<code>btk.*</code>).
+    </p>
+    <form onsubmit="event.preventDefault(); saveSession();">
+      <div class="field-group">
+        <label for="tokenInput">Control Token</label>
+        <div class="token-row">
+          <input id="tokenInput" type="password" placeholder="Paste BATUTA_CONTROL_TOKEN or btk.*" autocomplete="off" required />
+          <button type="button" class="btn-secondary btn-sm" id="toggleTokBtn" onclick="toggleTokenVisibility()">Show</button>
+        </div>
+      </div>
+      <div class="field-group">
+        <label for="reviewerInput">Reviewer Identity</label>
+        <input id="reviewerInput" type="text" placeholder="e.g. alice@org.com" />
+      </div>
+      <button id="connectBtn" type="submit" class="btn-primary" style="width:100%;">Connect</button>
+      <div id="authError" class="muted" style="margin-top:10px;color:var(--danger);"></div>
+    </form>
+    <p class="muted" style="margin-top:14px;font-size:0.8rem;">
+      Tip: Run <code>batuta serve --with-worker --open</code> locally to auto-generate a ready-to-paste token.
+    </p>
+  </section>
+
+  <nav id="mainNav" class="tabs hidden" role="tablist">
+    <button id="tab-approvals" class="active" onclick="showTab('approvals')">
+      <span>Pending Approvals</span>
+      <span id="badge-approvals" class="tab-count hidden">0</span>
+    </button>
+    <button id="tab-backlog" onclick="showTab('backlog')">
+      <span>Backlog &amp; Workers</span>
+      <span id="badge-backlog" class="tab-count hidden">0</span>
+    </button>
+    <button id="tab-telemetry" onclick="showTab('telemetry')">
+      <span>Telemetry &amp; Budget</span>
+    </button>
+    <button id="tab-knowledge" onclick="showTab('knowledge')">
+      <span>Knowledge Hygiene</span>
+      <span id="badge-knowledge" class="tab-count hidden">0</span>
+    </button>
+    <button id="tab-inject" onclick="showTab('inject')">
+      <span>Inject Feature</span>
+    </button>
   </nav>
 
-  <main>
+  <main id="appMain" class="hidden">
     <section id="panel-approvals"></section>
     <section id="panel-backlog" class="hidden"></section>
     <section id="panel-telemetry" class="hidden"></section>
     <section id="panel-knowledge" class="hidden"></section>
     <section id="panel-inject" class="hidden">
       <div class="card">
-        <h3>Inject Priority Track A Feature</h3>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <input id="featTitle" placeholder="Feature title" />
-          <textarea id="featSpec" rows="3" placeholder="Technical specification"></textarea>
-          <input id="featFiles" placeholder="Target files (comma-separated, e.g. src/app.py)" />
-          <input id="featPrio" type="number" min="80" max="100" value="90" />
-          <button class="btn-primary" onclick="injectFeature()">Submit Priority Feature</button>
-        </div>
-        <pre id="featOut" class="muted"></pre>
+        <h3 style="margin-top:0;">Inject Priority Track A Feature</h3>
+        <form onsubmit="event.preventDefault(); injectFeature();" style="display:flex;flex-direction:column;gap:10px;">
+          <input id="featTitle" placeholder="Feature title (e.g. Add webhook retry metric)" required />
+          <textarea id="featSpec" rows="3" placeholder="Technical specification &amp; acceptance criteria" required></textarea>
+          <input id="featFiles" placeholder="Target files (comma-separated, e.g. src/app.py, tests/test_app.py)" />
+          <div style="display:flex;align-items:center;gap:10px;">
+            <label for="featPrio" class="muted">Priority (80–100):</label>
+            <input id="featPrio" type="number" min="80" max="100" value="90" style="width:96px;" />
+          </div>
+          <button id="injectBtn" type="submit" class="btn-primary">Submit Priority Feature</button>
+        </form>
+        <pre id="featOut" class="muted" style="white-space:pre-wrap;margin-top:10px;"></pre>
       </div>
     </section>
+    <div class="kbd-hint">
+      Shortcuts: <kbd>1</kbd>–<kbd>5</kbd> switch tabs &middot; <kbd>r</kbd> refresh &middot; <kbd>/</kbd> search &middot; <kbd>Esc</kbd> cancel confirm
+    </div>
   </main>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
   <script>
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
+
     const tokenEl = document.getElementById("tokenInput");
     const reviewerEl = document.getElementById("reviewerInput");
     const authStatusEl = document.getElementById("authStatus");
+    const authErrorEl = document.getElementById("authError");
+    const authGateEl = document.getElementById("authGate");
+    const mainNavEl = document.getElementById("mainNav");
+    const appMainEl = document.getElementById("appMain");
+    const refreshBtnEl = document.getElementById("refreshBtn");
+    const logoutBtnEl = document.getElementById("logoutBtn");
     const sseStatusEl = document.getElementById("sseStatus");
+    const themeBtnEl = document.getElementById("themeBtn");
+
     reviewerEl.value = sessionStorage.getItem("batuta_reviewer") || "";
 
     let sessionConnected = false;
@@ -115,6 +281,59 @@
     let sseRetryDelayMs = 2000;
     let sseRetryTimer = null;
     let activeTab = "approvals";
+    let pendingConfirmKey = null;
+
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      if (themeBtnEl) themeBtnEl.textContent = theme === "light" ? "Dark" : "Light";
+    }
+    (function initTheme() {
+      const saved = localStorage.getItem("batuta_theme");
+      const preferred = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      applyTheme(saved || preferred);
+    })();
+    function toggleTheme() {
+      const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+      localStorage.setItem("batuta_theme", next);
+      applyTheme(next);
+    }
+
+    function toggleTokenVisibility() {
+      const btn = document.getElementById("toggleTokBtn");
+      const isHidden = tokenEl.type === "password";
+      tokenEl.type = isHidden ? "text" : "password";
+      if (btn) btn.textContent = isHidden ? "Hide" : "Show";
+    }
+
+    function showToast(message, kind = "ok") {
+      const host = document.getElementById("toastHost");
+      if (!host) return;
+      const el = document.createElement("div");
+      el.className = `toast toast-${kind}`;
+      el.textContent = message;
+      host.appendChild(el);
+      setTimeout(() => { el.remove(); }, 3800);
+    }
+
+    function setConnectedUi(connected, label = "") {
+      sessionConnected = connected;
+      authGateEl.classList.toggle("hidden", connected);
+      mainNavEl.classList.toggle("hidden", !connected);
+      appMainEl.classList.toggle("hidden", !connected);
+      refreshBtnEl.classList.toggle("hidden", !connected);
+      logoutBtnEl.classList.toggle("hidden", !connected);
+      authStatusEl.classList.toggle("hidden", !connected);
+      if (connected && label) authStatusEl.textContent = label;
+    }
+
+    function setTabBadge(id, count, emphasize = false) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const n = Number(count || 0);
+      el.textContent = String(n);
+      el.classList.toggle("hidden", n <= 0);
+      el.classList.toggle("has-items", emphasize && n > 0);
+    }
 
     function setSseBadge(state) {
       if (!sseStatusEl) return;
@@ -157,14 +376,29 @@
       return `<pre class="diff-pre">${lines}</pre>`;
     }
 
+    async function loadOverviewBadges() {
+      try {
+        const ov = await api("/api/v1/overview");
+        setTabBadge("badge-approvals", ov.pending_approvals_count, true);
+        setTabBadge("badge-backlog", (ov.active_workers_count || 0) + (ov.queued_backlog_count || 0), false);
+        setTabBadge("badge-knowledge", ov.knowledge_review_count, false);
+        return ov;
+      } catch (_) {
+        return null;
+      }
+    }
+
     async function saveSession() {
       const tok = tokenEl.value.trim();
       const reviewer = reviewerEl.value.trim();
+      const connectBtn = document.getElementById("connectBtn");
       sessionStorage.setItem("batuta_reviewer", reviewer);
+      authErrorEl.textContent = "";
       if (!tok) {
-        authStatusEl.textContent = "Enter a control token to connect.";
+        authErrorEl.textContent = "Enter a control token to connect.";
         return;
       }
+      if (connectBtn) { connectBtn.disabled = true; connectBtn.textContent = "Connecting..."; }
       try {
         const res = await fetch("/api/v1/auth/session", {
           method: "POST",
@@ -175,14 +409,17 @@
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         tokenEl.value = "";
-        sessionConnected = true;
-        authStatusEl.textContent = `Signed in (${data.role || "admin"})`;
+        const identity = data.sub && data.sub !== "master" ? `${data.sub} (${data.role || "reviewer"})` : `Signed in (${data.role || "admin"})`;
+        setConnectedUi(true, identity);
+        showToast("Connected to Batuta Control", "ok");
         refreshAll();
         connectLiveSse();
       } catch (err) {
-        sessionConnected = false;
+        setConnectedUi(false);
         setSseBadge("disconnected");
-        authStatusEl.textContent = `Auth failed: ${err.message}`;
+        authErrorEl.textContent = `Auth failed: ${err.message}`;
+      } finally {
+        if (connectBtn) { connectBtn.disabled = false; connectBtn.textContent = "Connect"; }
       }
     }
 
@@ -204,9 +441,8 @@
       } catch (_) {}
       tokenEl.value = "";
       setSseBadge("disconnected");
-      authStatusEl.textContent = "Disconnected";
-      document.getElementById("panel-approvals").innerHTML =
-        '<div class="card muted">Signed out. Enter a token and click Connect.</div>';
+      setConnectedUi(false);
+      showToast("Disconnected", "warn");
     }
 
     async function api(path, opts = {}) {
@@ -225,6 +461,7 @@
 
     function showTab(name) {
       activeTab = name;
+      pendingConfirmKey = null;
       for (const t of ["approvals", "backlog", "telemetry", "knowledge", "inject"]) {
         document.getElementById(`panel-${t}`).classList.toggle("hidden", t !== name);
         document.getElementById(`tab-${t}`).classList.toggle("active", t === name);
@@ -271,12 +508,20 @@
 
     function renderApprovals(items) {
       const el = document.getElementById("panel-approvals");
+      setTabBadge("badge-approvals", items.length, true);
       const savedDrafts = {};
       el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
         if (ta.value) savedDrafts[ta.dataset.revThread] = ta.value;
       });
       if (!items.length) {
-        el.innerHTML = '<div class="card muted">No pending HITL approvals.</div>';
+        el.innerHTML = `
+          <div class="card">
+            <strong>All clear — no pending HITL approvals</strong>
+            <p class="muted" style="margin:6px 0 0;">
+              High-impact diffs, policy triggers, and escalations will appear here in real time.
+            </p>
+          </div>
+        `;
         return;
       }
       el.innerHTML = items.map(p => {
@@ -285,7 +530,7 @@
         const risk = esc(p.risk_level);
         return `
           <div class="card" id="card-${tid}" data-card-thread="${tid}">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <strong>${ticket}</strong>
               <span class="badge risk-${risk}">${risk}</span>
             </div>
@@ -297,13 +542,13 @@
               <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
             </div>
             <div id="drawer-${tid}" class="drawer hidden"></div>
-            <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
+            <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback (required for Request Revision)"></textarea>
             <div class="actions">
-              <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE')">Approve</button>
-              <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE')">Request Revision</button>
-              <button class="btn-danger" data-thread="${tid}" onclick="decide(this.dataset.thread,'ABORT')">Abort</button>
+              <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE',this)">Approve</button>
+              <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE',this)">Request Revision</button>
+              <button class="btn-danger" data-thread="${tid}" data-confirm-key="abort:${tid}" onclick="confirmOrRun('abort:${tid}', this, 'Confirm Abort?', () => decide(this.dataset.thread,'ABORT',this))">Abort</button>
             </div>
-            <div class="muted" data-decision-err="${tid}" style="margin-top:6px;"></div>
+            <div class="muted" data-decision-err="${tid}" style="margin-top:6px;color:var(--danger);"></div>
           </div>
         `;
       }).join("");
@@ -326,6 +571,28 @@
       }
     }
 
+    function clearPendingConfirm() {
+      if (!pendingConfirmKey) return;
+      document.querySelectorAll("[data-confirm-orig]").forEach(btn => {
+        btn.textContent = btn.dataset.confirmOrig;
+        delete btn.dataset.confirmOrig;
+      });
+      pendingConfirmKey = null;
+    }
+
+    function confirmOrRun(key, btn, promptLabel, actionFn) {
+      if (pendingConfirmKey === key) {
+        clearPendingConfirm();
+        actionFn();
+        return;
+      }
+      clearPendingConfirm();
+      pendingConfirmKey = key;
+      btn.dataset.confirmOrig = btn.textContent;
+      btn.textContent = promptLabel;
+      showToast("Tap again to confirm destructive action (Esc to cancel)", "warn");
+    }
+
     async function loadApprovals() {
       const el = document.getElementById("panel-approvals");
       try {
@@ -336,7 +603,7 @@
       }
     }
 
-    async function decide(threadId, action) {
+    async function decide(threadId, action, btnEl) {
       const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "").trim();
       const ta = Array.from(document.querySelectorAll("textarea[data-rev-thread]")).find(
         node => node.dataset.revThread === threadId
@@ -345,14 +612,21 @@
         node => node.dataset.decisionErr === threadId
       );
       const feedback = (ta?.value || "").trim() || null;
+      if (errEl) errEl.textContent = "";
+      const origLabel = btnEl ? btnEl.textContent : "";
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Submitting..."; }
       try {
         await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
           method: "POST",
           body: JSON.stringify({ action, reviewer_identity: reviewer, feedback })
         });
-        loadApprovals();
+        showToast(`Decision ${action} submitted`, action === "ABORT" ? "warn" : "ok");
+        await Promise.all([loadApprovals(), loadOverviewBadges()]);
       } catch (err) {
         if (errEl) errEl.textContent = `Decision failed: ${err.message}`;
+        showToast(`Decision failed: ${err.message}`, "error");
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = origLabel; }
       }
     }
 
@@ -365,7 +639,7 @@
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
               <strong>Dual-Track Backlog Queue (${queue.length} queued)</strong>
-              <button class="btn-warn" onclick="preemptWorker()">Pause / Preempt Active Track B Worker</button>
+              <button class="btn-warn" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
             </div>
             <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
           </div>
@@ -392,16 +666,21 @@
       }
     }
 
-    async function preemptWorker() {
+    async function preemptWorker(btnEl) {
       const st = document.getElementById("preemptStatus");
+      if (btnEl) btnEl.disabled = true;
       try {
         const res = await api("/api/v1/workers/preempt", {
           method: "POST",
           body: JSON.stringify({})
         });
         if (st) st.textContent = res.preempt_requested ? "Preemption signal dispatched." : "";
+        showToast("Track B preemption signal dispatched", "warn");
       } catch (err) {
         if (st) st.textContent = `Preempt failed: ${err.message}`;
+        showToast(`Preempt failed: ${err.message}`, "error");
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     }
 
@@ -414,24 +693,26 @@
         const roleTable = roleKeys.length ? `
           <div class="card" style="margin-top:14px;">
             <strong>Per-Agent Role Breakdown</strong>
-            <table>
-              <thead>
-                <tr><th>Agent Role</th><th>Spans</th><th>Tokens</th><th>Cost (USD)</th><th>OK</th><th>Errors</th></tr>
-              </thead>
-              <tbody>
-                ${roleKeys.map(role => {
-                  const r = byRole[role] || {};
-                  return `<tr>
-                    <td><code>${esc(role)}</code></td>
-                    <td>${esc(r.spans ?? 0)}</td>
-                    <td>${esc(r.tokens ?? 0)}</td>
-                    <td>$${esc(Number(r.cost_usd ?? 0).toFixed(4))}</td>
-                    <td>${esc(r.ok_count ?? 0)}</td>
-                    <td>${esc(r.err_count ?? 0)}</td>
-                  </tr>`;
-                }).join("")}
-              </tbody>
-            </table>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Agent Role</th><th>Spans</th><th>Tokens</th><th>Cost (USD)</th><th>OK</th><th>Errors</th></tr>
+                </thead>
+                <tbody>
+                  ${roleKeys.map(role => {
+                    const r = byRole[role] || {};
+                    return `<tr>
+                      <td><code>${esc(role)}</code></td>
+                      <td>${esc(r.spans ?? 0)}</td>
+                      <td>${esc(r.tokens ?? 0)}</td>
+                      <td>$${esc(Number(r.cost_usd ?? 0).toFixed(4))}</td>
+                      <td>${esc(r.ok_count ?? 0)}</td>
+                      <td>${esc(r.err_count ?? 0)}</td>
+                    </tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
           </div>
         ` : "";
         el.innerHTML = `<div class="grid">
@@ -451,6 +732,7 @@
       try {
         const k = await api("/api/v1/knowledge/status");
         const reviewable = [...(k.suspect || []), ...(k.quarantined || [])];
+        setTabBadge("badge-knowledge", reviewable.length, false);
         if (!reviewable.length) {
           el.innerHTML = '<div class="card muted">All knowledge entries are healthy.</div>';
           return;
@@ -462,9 +744,9 @@
               <strong>${eid}</strong> <span class="badge">${esc(e.state)}</span>
               <p>${esc(e.content)}</p>
               <div class="actions">
-                <button class="btn-ok" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE')">Validate</button>
-                <button class="btn-warn" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE')">Quarantine</button>
-                <button class="btn-danger" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'PRUNE')">Prune</button>
+                <button class="btn-ok" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE',this)">Validate</button>
+                <button class="btn-warn" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE',this)">Quarantine</button>
+                <button class="btn-danger" data-entry="${eid}" data-confirm-key="prune:${eid}" onclick="confirmOrRun('prune:${eid}', this, 'Confirm Prune?', () => reviewKnowledge(this.dataset.entry,'PRUNE',this))">Prune</button>
               </div>
             </div>
           `;
@@ -474,22 +756,28 @@
       }
     }
 
-    async function reviewKnowledge(entryId, action) {
+    async function reviewKnowledge(entryId, action, btnEl) {
       const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "reviewer").trim();
+      if (btnEl) btnEl.disabled = true;
       try {
         await api(`/api/v1/knowledge/${encodeURIComponent(entryId)}/review`, {
           method: "POST",
           body: JSON.stringify({ action, reviewer_identity: reviewer })
         });
-        loadKnowledge();
+        showToast(`Knowledge entry ${action.toLowerCase()}d`, "ok");
+        await Promise.all([loadKnowledge(), loadOverviewBadges()]);
       } catch (err) {
-        authStatusEl.textContent = `Knowledge review failed: ${err.message}`;
+        showToast(`Knowledge review failed: ${err.message}`, "error");
+      } finally {
+        if (btnEl) btnEl.disabled = false;
       }
     }
 
     async function injectFeature() {
       const outEl = document.getElementById("featOut");
+      const btnEl = document.getElementById("injectBtn");
       const files = document.getElementById("featFiles").value.split(",").map(s => s.trim()).filter(Boolean);
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Submitting..."; }
       try {
         const out = await api("/api/v1/features", {
           method: "POST",
@@ -501,8 +789,15 @@
           })
         });
         outEl.textContent = JSON.stringify(out, null, 2);
+        document.getElementById("featTitle").value = "";
+        document.getElementById("featSpec").value = "";
+        showToast("Priority Track A feature injected", "ok");
+        loadOverviewBadges();
       } catch (err) {
         outEl.textContent = `Submit failed: ${err.message}`;
+        showToast(`Submit failed: ${err.message}`, "error");
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = "Submit Priority Feature"; }
       }
     }
 
@@ -522,7 +817,7 @@
           signal: sseController.signal
         });
         if (res.status === 401) {
-          sessionConnected = false;
+          setConnectedUi(false);
           setSseBadge("disconnected");
           return;
         }
@@ -554,12 +849,14 @@
                 } catch (_) {}
               }
               if (!handledInline && activeTab === "approvals") loadApprovals();
+              loadOverviewBadges();
             } else if (
               frame.includes("event: decision_submitted") ||
               frame.includes("event: feature_injected") ||
               frame.includes("event: worker_preempted") ||
               frame.includes("event: worker_cycle_complete")
             ) {
+              loadOverviewBadges();
               if (activeTab === "approvals") loadApprovals();
               else if (activeTab === "backlog") loadBacklog();
               else if (activeTab === "telemetry") loadTelemetry();
@@ -582,22 +879,44 @@
     }
 
     function refreshAll() {
+      loadOverviewBadges();
       if (activeTab === "approvals") loadApprovals();
       else if (activeTab === "backlog") loadBacklog();
       else if (activeTab === "telemetry") loadTelemetry();
       else if (activeTab === "knowledge") loadKnowledge();
     }
 
-    // Resume an active HttpOnly cookie session transparently on reload (single approvals fetch)
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        clearPendingConfirm();
+        return;
+      }
+      if (!sessionConnected) return;
+      const tag = (e.target && e.target.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const tabMap = { "1": "approvals", "2": "backlog", "3": "telemetry", "4": "knowledge", "5": "inject" };
+      if (tabMap[e.key]) {
+        showTab(tabMap[e.key]);
+      } else if (e.key === "r") {
+        refreshAll();
+        showToast("Refreshed", "ok");
+      } else if (e.key === "/") {
+        const searchInput = document.querySelector(`#panel-${activeTab} input[type="search"]`);
+        if (searchInput) {
+          e.preventDefault();
+          searchInput.focus();
+        }
+      }
+    });
+
     (async function bootstrapSession() {
       try {
-        const initial = await api("/api/v1/approvals");
-        sessionConnected = true;
-        authStatusEl.textContent = "Session active";
+        const [initial] = await Promise.all([api("/api/v1/approvals"), loadOverviewBadges()]);
+        setConnectedUi(true, "Session active");
         renderApprovals(initial.pending_approvals || []);
         connectLiveSse();
       } catch (_) {
-        sessionConnected = false;
+        setConnectedUi(false);
         setSseBadge("disconnected");
       }
     })();
