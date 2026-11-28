@@ -1060,6 +1060,57 @@ def _cmd_sandbox(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_gc(args: argparse.Namespace) -> int:
+    from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
+    dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    active_threads: set[str] = set()
+    if dsn or Path(args.backlog_db).exists():
+        backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=dsn)
+        active_threads = {t.thread_id for t in backlog_store.list_active_for_dedup()}
+
+    pruned_threads: list[str] = []
+    if not dsn and Path(args.checkpoints_db).exists():
+        saver = SqliteCheckpointSaver(args.checkpoints_db)
+        pruned_threads = saver.prune_older_than(
+            args.older_than_days,
+            active_thread_ids=active_threads,
+            dry_run=args.dry_run,
+        )
+
+    pruned_spans = 0
+    if dsn or Path(args.telemetry_db).exists():
+        tel_store = create_telemetry_store(args.telemetry_db, postgres_dsn=dsn)
+        pruned_spans = tel_store.prune_spans_older_than(args.older_than_days, dry_run=args.dry_run)
+
+    pruned_tokens = 0
+    if dsn or Path(args.audit_db).exists():
+        audit_log = create_audit_log(args.audit_db, postgres_dsn=dsn)
+        pruned_tokens = audit_log.prune_revoked_tokens_older_than(
+            args.older_than_days, dry_run=args.dry_run
+        )
+
+    report = {
+        "event": "gc_complete",
+        "dry_run": bool(args.dry_run),
+        "older_than_days": int(args.older_than_days),
+        "pruned_checkpoint_threads": pruned_threads,
+        "pruned_telemetry_spans": pruned_spans,
+        "pruned_revoked_tokens": pruned_tokens,
+    }
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        prefix = "[DRY RUN] Would prune" if args.dry_run else "Pruned"
+        print(
+            f"{prefix} (> {args.older_than_days}d): "
+            f"{len(pruned_threads)} checkpoint thread(s), "
+            f"{pruned_spans} telemetry span(s), "
+            f"{pruned_tokens} revoked token(s)."
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batuta", description="Batuta Autonomous Engineering CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1297,6 +1348,18 @@ def build_parser() -> argparse.ArgumentParser:
     sb_insp = sb_sub.add_parser("inspect", help="Inspect active sandbox configuration & image")
     sb_insp.add_argument("--sandbox-config", default="config/sandbox.yaml")
 
+    gc_p = sub.add_parser(
+        "gc", help="Prune completed checkpoints, old telemetry spans, and expired revoked tokens"
+    )
+    gc_p.add_argument("--older-than-days", type=int, default=30)
+    gc_p.add_argument("--checkpoints-db", default=".batuta/checkpoints.db")
+    gc_p.add_argument("--backlog-db", default=".batuta/backlog.db")
+    gc_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
+    gc_p.add_argument("--audit-db", default=".batuta/governance_audit.db")
+    gc_p.add_argument("--postgres-dsn", default=None)
+    gc_p.add_argument("--dry-run", action="store_true")
+    gc_p.add_argument("--format", choices=["text", "json"], default="json")
+
     return parser
 
 
@@ -1337,6 +1400,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_token(args)
     if args.command == "sandbox":
         return _cmd_sandbox(args)
+    if args.command == "gc":
+        return _cmd_gc(args)
     return 1
 
 

@@ -207,3 +207,163 @@ def test_sqlite_checkpointer_persists_hitl_interrupt_and_resumes_in_fresh_instan
     # Verify delete_thread cleans SQLite cleanly
     saver_b.delete_thread(thread_id)
     assert thread_id not in SqliteCheckpointSaver(cp_db).list_thread_ids()
+
+
+def test_sqlite_checkpointer_lru_cache_eviction_and_batuta_gc_retention(
+    tmp_path: Path, capsys
+) -> None:
+    import json
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from batuta.cli import main as cli_main
+    from batuta.telemetry.schemas import SpanRecord
+
+    cp_db = tmp_path / "lru_cp.db"
+    tel_db = tmp_path / "gc_tel.db"
+    aud_db = tmp_path / "gc_aud.db"
+    bl_db = tmp_path / "gc_bl.db"
+
+    saver = SqliteCheckpointSaver(cp_db, max_cached_threads=3)
+    # Write 6 distinct threads -> RAM cache stays bounded to <= 3, SQLite retains all 6
+    for idx in range(6):
+        tid = f"batuta-LRU-{idx}"
+        cfg = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
+        cp = {
+            "v": 1,
+            "id": f"cp-{idx}",
+            "ts": datetime.now(UTC).isoformat(),
+            "channel_values": {"x": idx},
+            "channel_versions": {},
+            "versions_seen": {},
+        }
+        saver.put(cfg, cp, {"source": "input", "step": 0, "parents": {}}, {})
+    assert len(saver.storage) <= 3
+    assert len(saver.list_thread_ids()) == 6
+
+    # Backdate LRU-0 & LRU-1 to 40 days ago, and also add an old HITL-interrupted thread
+    old_ts = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+    deps = _make_deps(tmp_path)
+    graph = build_workflow_graph(deps, checkpointer=saver)
+    hitl_tid = "batuta-OLD-HITL"
+    graph.invoke(
+        {
+            "task": {
+                "ticket_id": "OLD-HITL",
+                "repo_url": str(tmp_path),
+                "base_branch": "main",
+                "title": "Old paused HITL",
+                "description": "Must survive gc",
+                "target_files": ["src/app.py"],
+                "initial_rank": 1,
+                "max_attempts": 3,
+            },
+            "thread_id": hitl_tid,
+            "sandbox_id": None,
+            "branch_name": "batuta/OLD-HITL",
+            "current_rank": 1,
+            "attempt_number": 1,
+            "hydrated_context": None,
+            "patch_result": None,
+            "verification_report": None,
+            "failure_diagnostics": [],
+            "session_annotations": [],
+            "retrospective_report": None,
+            "status": "INGESTED",
+            "pr_url": None,
+        },
+        config={"configurable": {"thread_id": hitl_tid}},
+    )
+    with sqlite3.connect(str(cp_db)) as conn:
+        conn.execute(
+            "UPDATE lg_checkpoints SET created_at = ? WHERE thread_id IN (?, ?, ?)",
+            (old_ts, "batuta-LRU-0", "batuta-LRU-1", hitl_tid),
+        )
+        conn.commit()
+
+    # Seed old & fresh telemetry spans + old & fresh revoked tokens
+    tel = TelemetryStore(tel_db)
+    tel.record_span(
+        SpanRecord(
+            trace_id="t1",
+            span_id="old-span",
+            ticket_id="OLD-1",
+            thread_id="batuta-OLD-1",
+            agent_role="implementer_coder",
+            phase="IMPLEMENT",
+            started_at=old_ts,
+            ended_at=old_ts,
+        )
+    )
+    now_iso = datetime.now(UTC).isoformat()
+    tel.record_span(
+        SpanRecord(
+            trace_id="t2",
+            span_id="new-span",
+            ticket_id="NEW-1",
+            thread_id="batuta-NEW-1",
+            agent_role="implementer_coder",
+            phase="IMPLEMENT",
+            started_at=now_iso,
+            ended_at=now_iso,
+        )
+    )
+
+    aud = GovernanceAuditLog(aud_db)
+    aud.revoke_token("jti-old", revoked_by="admin", reason="expired")
+    aud.revoke_token("jti-new", revoked_by="admin", reason="active")
+    with sqlite3.connect(str(aud_db)) as conn:
+        conn.execute("UPDATE revoked_tokens SET revoked_at = ? WHERE jti = ?", (old_ts, "jti-old"))
+        conn.commit()
+
+    # Dry-run GC reports counts without mutating storage
+    rc_dry = cli_main(
+        [
+            "gc",
+            "--older-than-days",
+            "14",
+            "--checkpoints-db",
+            str(cp_db),
+            "--backlog-db",
+            str(bl_db),
+            "--telemetry-db",
+            str(tel_db),
+            "--audit-db",
+            str(aud_db),
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert dry_out["pruned_checkpoint_threads"] == ["batuta-LRU-0", "batuta-LRU-1"]
+    assert hitl_tid not in dry_out["pruned_checkpoint_threads"]
+    assert dry_out["pruned_telemetry_spans"] == 1
+    assert dry_out["pruned_revoked_tokens"] == 1
+    assert len(tel.list_spans()) == 2
+
+    # Real GC deletes old completed items while keeping fresh & paused HITL threads intact
+    rc_real = cli_main(
+        [
+            "gc",
+            "--older-than-days",
+            "14",
+            "--checkpoints-db",
+            str(cp_db),
+            "--backlog-db",
+            str(bl_db),
+            "--telemetry-db",
+            str(tel_db),
+            "--audit-db",
+            str(aud_db),
+        ]
+    )
+    assert rc_real == 0
+    real_out = json.loads(capsys.readouterr().out)
+    assert real_out["pruned_checkpoint_threads"] == ["batuta-LRU-0", "batuta-LRU-1"]
+    remaining_threads = SqliteCheckpointSaver(cp_db).list_thread_ids()
+    assert hitl_tid in remaining_threads
+    assert "batuta-LRU-0" not in remaining_threads
+    assert [s.span_id for s in tel.list_spans()] == ["new-span"]
+    assert aud.is_token_revoked("jti-old") is False
+    assert aud.is_token_revoked("jti-new") is True

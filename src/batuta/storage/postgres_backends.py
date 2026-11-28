@@ -855,6 +855,29 @@ class PostgresTelemetryStore(TelemetryStore):
             by_agent_role=by_role,
         )
 
+    def prune_spans_older_than(
+        self,
+        days: int,
+        *,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(days=max(0, int(days)))).isoformat()
+        with self._pg_connect() as conn:
+            if dry_run:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM batuta_telemetry_spans WHERE started_at < %s",
+                    (cutoff,),
+                ).fetchone()
+                return int(row["cnt"]) if row else 0
+            cur = conn.execute(
+                "DELETE FROM batuta_telemetry_spans WHERE started_at < %s",
+                (cutoff,),
+            )
+            conn.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
+
 
 class PostgresGovernanceAuditLog(GovernanceAuditLog):
     """Multi-host PostgreSQL immutable audit log for SHA-256 human approval attestations."""
@@ -1006,6 +1029,29 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                 "SELECT 1 FROM batuta_revoked_tokens WHERE jti = %s", (jti,)
             ).fetchone()
             return row is not None
+
+    def prune_revoked_tokens_older_than(
+        self,
+        days: int,
+        *,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(days=max(0, int(days)))).isoformat()
+        with self._pg_connect() as conn:
+            if dry_run:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM batuta_revoked_tokens WHERE revoked_at < %s",
+                    (cutoff,),
+                ).fetchone()
+                return int(row["cnt"]) if row else 0
+            cur = conn.execute(
+                "DELETE FROM batuta_revoked_tokens WHERE revoked_at < %s",
+                (cutoff,),
+            )
+            conn.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
 
 
 class PostgresKnowledgeStore(KnowledgeStore):

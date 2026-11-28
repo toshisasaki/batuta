@@ -1,6 +1,6 @@
 import sqlite3
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from batuta.telemetry.exporters import JsonlFileExporter, SpanExporter
@@ -290,3 +290,26 @@ class TelemetryStore:
             verification_pass_rate=round(verif_pass_rate, 4),
             by_agent_role=by_role,
         )
+
+    def prune_spans_older_than(
+        self,
+        days: int,
+        *,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        """Deletes (or counts in dry_run) telemetry spans whose started_at is older than `days`."""
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(days=max(0, int(days)))).isoformat()
+        with self._connect() as conn:
+            if dry_run:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM telemetry_spans WHERE started_at < ?",
+                    (cutoff,),
+                ).fetchone()
+                return int(row["cnt"]) if row is not None else 0
+            cur = conn.execute(
+                "DELETE FROM telemetry_spans WHERE started_at < ?",
+                (cutoff,),
+            )
+            return int(cur.rowcount or 0)

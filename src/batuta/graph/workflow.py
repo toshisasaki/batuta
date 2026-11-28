@@ -782,9 +782,9 @@ def build_workflow_graph(
             if (route == "publish_draft_pr" and flags.enable_post_patch_policy)
             else route
         )
-        ws_path = state.get("workspace_path") or "."
-        latest_diff = DiffSpecValidator.extract_workspace_diff(
-            ws_path, max_chars=24000
+        ws_path = state.get("workspace_path")
+        latest_diff = (
+            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=24000) if ws_path else ""
         ) or state.get("latest_git_diff")
         return Command(
             goto=next_target,
@@ -833,19 +833,19 @@ def build_workflow_graph(
             return Command(goto="publish_draft_pr")
 
         patch_result = state.get("patch_result") or {}
-        ws_path = state.get("workspace_path") or "."
+        ws_path = state.get("workspace_path")
         all_changed_files = list(
             dict.fromkeys(
                 [
                     *(patch_result.get("modified_files") or []),
                     *(patch_result.get("added_test_files") or []),
-                    *DiffSpecValidator.list_workspace_changed_files(ws_path),
+                    *(DiffSpecValidator.list_workspace_changed_files(ws_path) if ws_path else []),
                 ]
             )
         )
         # Evaluate policy against the complete untruncated diff so large patches cannot hide DDL
         full_git_diff = (
-            DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
+            (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None) if ws_path else "")
             or state.get("latest_git_diff")
             or ""
         )
@@ -901,7 +901,7 @@ def build_workflow_graph(
             for g in gate_results
         )
 
-        ws_path = state.get("workspace_path") or "."
+        ws_path = state.get("workspace_path")
         full_diff_text = (
             (DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None) if ws_path else "")
             or state.get("latest_git_diff")

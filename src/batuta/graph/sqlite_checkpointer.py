@@ -1,6 +1,8 @@
+import builtins
 import sqlite3
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +41,13 @@ class SqliteCheckpointSaver(InMemorySaver):
         db_path: str | Path = ".batuta/checkpoints.db",
         *,
         serde: SerializerProtocol | None = None,
+        max_cached_threads: int = 64,
     ) -> None:
         super().__init__(serde=serde)
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_cached_threads = max(1, int(max_cached_threads))
+        self._cached_thread_order: OrderedDict[str, None] = OrderedDict()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -63,11 +68,17 @@ class SqliteCheckpointSaver(InMemorySaver):
                     meta_type TEXT NOT NULL,
                     meta_bytes BLOB NOT NULL,
                     parent_checkpoint_id TEXT,
+                    created_at TEXT,
                     created_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     UNIQUE(thread_id, checkpoint_ns, checkpoint_id)
                 )
                 """
             )
+            existing_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(lg_checkpoints)").fetchall()
+            }
+            if "created_at" not in existing_cols:
+                conn.execute("ALTER TABLE lg_checkpoints ADD COLUMN created_at TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS lg_writes (
@@ -100,12 +111,31 @@ class SqliteCheckpointSaver(InMemorySaver):
             )
             conn.commit()
 
+    def _evict_thread_from_memory(self, thread_id: str) -> None:
+        self.storage.pop(thread_id, None)
+        for k in [k for k in self.writes if k[0] == thread_id]:
+            del self.writes[k]
+        for k in [k for k in self.blobs if k[0] == thread_id]:
+            del self.blobs[k]
+        self._cached_thread_order.pop(thread_id, None)
+
+    def _touch_cached_thread(self, thread_id: str) -> None:
+        if thread_id in self._cached_thread_order:
+            self._cached_thread_order.move_to_end(thread_id)
+        else:
+            self._cached_thread_order[thread_id] = None
+        while len(self._cached_thread_order) > self.max_cached_threads:
+            oldest_tid, _ = self._cached_thread_order.popitem(last=False)
+            if oldest_tid != thread_id:
+                self._evict_thread_from_memory(oldest_tid)
+
     def _reload_thread(self, thread_id: str | None = None) -> None:
         with self._connect() as conn:
             if thread_id is None:
                 self.storage.clear()
                 self.writes.clear()
                 self.blobs.clear()
+                self._cached_thread_order.clear()
                 cp_rows = conn.execute(
                     """
                     SELECT thread_id, checkpoint_ns, checkpoint_id,
@@ -180,6 +210,9 @@ class SqliteCheckpointSaver(InMemorySaver):
         for tid, ns, channel, ver_t, ver_s, blob_t, blob_b in bl_rows:
             ver = _decode_version(ver_t, ver_s)
             self.blobs[(tid, ns, channel, ver)] = (blob_t, bytes(blob_b))
+
+        if thread_id is not None and thread_id in self.storage:
+            self._touch_cached_thread(thread_id)
 
     def list_thread_ids(self) -> list[str]:
         """Returns all known thread IDs ordered by most recently checkpointed first."""
@@ -256,12 +289,13 @@ class SqliteCheckpointSaver(InMemorySaver):
                     """,
                     blob_rows,
                 )
+            now_iso = datetime.now(UTC).isoformat()
             conn.execute(
                 """
                 INSERT OR REPLACE INTO lg_checkpoints
                 (thread_id, checkpoint_ns, checkpoint_id, cp_type, cp_bytes,
-                 meta_type, meta_bytes, parent_checkpoint_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 meta_type, meta_bytes, parent_checkpoint_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     thread_id,
@@ -272,6 +306,7 @@ class SqliteCheckpointSaver(InMemorySaver):
                     meta_t,
                     bytes(meta_b),
                     parent_id,
+                    now_iso,
                 ),
             )
             conn.commit()
@@ -280,6 +315,7 @@ class SqliteCheckpointSaver(InMemorySaver):
             raise
         finally:
             conn.close()
+        self._touch_cached_thread(thread_id)
         return out
 
     def put_writes(
@@ -332,9 +368,11 @@ class SqliteCheckpointSaver(InMemorySaver):
             raise
         finally:
             conn.close()
+        self._touch_cached_thread(thread_id)
 
     def delete_thread(self, thread_id: str) -> None:
         super().delete_thread(thread_id)
+        self._cached_thread_order.pop(thread_id, None)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -347,3 +385,49 @@ class SqliteCheckpointSaver(InMemorySaver):
             raise
         finally:
             conn.close()
+
+    def _has_pending_interrupt(self, thread_id: str) -> bool:
+        tup = self.get_tuple({"configurable": {"thread_id": thread_id}})
+        if tup is None:
+            return False
+        writes = getattr(tup, "pending_writes", None) or []
+        return any(channel == "__interrupt__" and val for _, channel, val in writes)
+
+    def prune_older_than(
+        self,
+        days: int,
+        *,
+        active_thread_ids: set[str] | None = None,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> builtins.list[str]:
+        """Prunes completed checkpoint threads older than `days`, preserving active/interrupted ones."""
+        ref_time = now or datetime.now(UTC)
+        cutoff = (ref_time - timedelta(days=max(0, int(days)))).isoformat()
+        protected = set(active_thread_ids or ())
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT thread_id, MAX(created_at) AS latest_at
+                FROM lg_checkpoints
+                GROUP BY thread_id
+                """
+            ).fetchall()
+
+        eligible: list[str] = []
+        for tid_raw, latest_at in rows:
+            tid = str(tid_raw)
+            if tid in protected or not latest_at or str(latest_at) >= cutoff:
+                continue
+            if self._has_pending_interrupt(tid):
+                continue
+            eligible.append(tid)
+
+        eligible.sort()
+        if not dry_run and eligible:
+            for tid in eligible:
+                self.delete_thread(tid)
+            with self._connect() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return eligible
