@@ -1,4 +1,4 @@
-# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.2.0`)
+# Batuta: Autonomous Multi-Agent Software Engineering Platform (`v2.3.0`)
 
 Batuta separates exploratory multi-agent architectural debate from deterministic, sandboxed code execution, testing, and security enforcement—backed by a pluggable coding worker layer (`auto`/`aider`/fuzzy self-repairing `native_patch`/`custom_cli`), living codebase memory with polyglot post-merge indexing + `PostgresKnowledgeStore` and configurable dense embeddings, a parallel multi-ticket worker pool (`--concurrency`, default `min(N/2, 4)`) with exponential backoff retries & heartbeat leases, zero-setup LRU-bounded SQLite + `batuta gc` retention + pooled multi-host PostgreSQL (`psycopg_pool` + `AsyncPostgresSaver` + `LISTEN/NOTIFY` verified in live `postgres:16` CI), full-diff enterprise governance + async batched OTLP/Langfuse telemetry, GitHub/GitLab/Forgejo webhooks & REST publishing, per-IP rate-limited MCP Control Server, and an `HttpOnly` cookie-authenticated Mobile PWA dashboard.
 
@@ -9,12 +9,12 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 - **[Architecture, Execution Flow & Threat Model](docs/architecture.md)** — Vision, goals, 6-plane architecture, tech stack, Mermaid flow/sequence diagrams, and STRIDE threat model
 - **[Complete User Guide](docs/user-guide.md)** — Step-by-step installation, zero-config onboarding (`init`, `doctor`, `fix`, `status`), sandbox profiles, live & dry-run workflows, HITL resume, MCP & Mobile PWA setup
 - **[Configuration Reference](docs/configuration.md)** — Exhaustive schemas for `models.yaml`, `sandbox.yaml`, `governance.yaml`, `benchmarks.yaml`, task JSON, env vars, storage backends, and API/MCP endpoints
-- **[Current Limitations](docs/limitations.md)** — Known `v2.2.0` constraints and workarounds
+- **[Current Limitations](docs/limitations.md)** — Known `v2.3.0` constraints and workarounds
 - **[CLI Manpage (`batuta(1)`)](docs/man/batuta.1)** — View locally with `man docs/man/batuta.1`
 
 ---
 
-## Core Capabilities (`v2.2.0`)
+## Core Capabilities (`v2.3.0`)
 
 ### 1. Provider-Agnostic N-Tier Model Gateway & Metered Streaming Proxy
 - **N-Tier Model Registry** (`src/batuta/gateway/model_registry.py`, `config/models.yaml`):
@@ -76,7 +76,7 @@ batuta/
 │   ├── architecture.md           # Vision, architecture, Mermaid diagrams & threat model
 │   ├── user-guide.md             # Step-by-step installation & operations guide
 │   ├── configuration.md          # Complete YAML, env var, storage & endpoint reference
-│   ├── limitations.md            # Known v2.0.0 limitations & workarounds
+│   ├── limitations.md            # Known v2.3.0 limitations & workarounds
 │   ├── quick-guide.html          # Self-contained HTML landing page quick guide
 │   └── man/batuta.1              # UNIX manpage for the `batuta` CLI binary
 ├── src/batuta/

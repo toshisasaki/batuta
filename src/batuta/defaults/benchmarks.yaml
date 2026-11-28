@@ -1,0 +1,59 @@
+cases:
+  - case_id: SIMPLE_LINT_BUG
+    title: Fix unused import and type annotation warning
+    complexity: LOW
+    min_capable_rank: 1
+    simulated_tokens_per_attempt: 2200
+    target_files:
+      - src/batuta/vcs/pr_publisher.py
+
+  - case_id: SINGLE_FILE_LOGIC_BUG
+    title: Fix off-by-one boundary error in retry counter
+    complexity: MEDIUM
+    min_capable_rank: 2
+    simulated_tokens_per_attempt: 3500
+    target_files:
+      - src/batuta/verification/gate_runner.py
+
+  - case_id: MULTI_MODULE_CONCURRENCY_BUG
+    title: Resolve race condition in async proxy session cleanup
+    complexity: HIGH
+    min_capable_rank: 3
+    simulated_tokens_per_attempt: 5800
+    target_files:
+      - src/batuta/gateway/proxy.py
+      - src/batuta/sandbox/manager.py
+
+  - case_id: SECURITY_INJECTION_FIX
+    title: Harden command allowlist against shell metacharacters
+    complexity: CRITICAL
+    min_capable_rank: 3
+    simulated_tokens_per_attempt: 5000
+    target_files:
+      - src/batuta/verification/diff_validator.py
+
+  - case_id: CROSS_CUTTING_FEATURE
+    title: Implement distributed tracing spans across gateway and graph
+    complexity: CRITICAL
+    min_capable_rank: 4
+    simulated_tokens_per_attempt: 7200
+    target_files:
+      - src/batuta/gateway/model_registry.py
+      - src/batuta/graph/workflow.py
+      - src/batuta/cli.py
+
+profiles:
+  - profile_name: local_first_step_up
+    initial_implementer_rank: 1
+    step_up_on_first_failure: true
+    max_attempts: 4
+
+  - profile_name: mid_tier_baseline
+    initial_implementer_rank: 2
+    step_up_on_first_failure: true
+    max_attempts: 3
+
+  - profile_name: top_rank_only
+    initial_implementer_rank: 4
+    step_up_on_first_failure: false
+    max_attempts: 3

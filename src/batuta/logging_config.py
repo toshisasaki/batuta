@@ -22,6 +22,20 @@ def resolve_log_level(*, verbose: bool = False, quiet: bool = False) -> int:
     return _LEVEL_MAP.get(env_raw, logging.WARNING)
 
 
+class _DynamicStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """StreamHandler that tracks the current sys.stderr to avoid stale/closed stream errors."""
+
+    def __init__(self) -> None:
+        super().__init__(sys.stderr)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        current = sys.stderr
+        if current is None or getattr(current, "closed", False):
+            return
+        self.stream = current
+        super().emit(record)
+
+
 def configure_logging(*, verbose: bool = False, quiet: bool = False) -> int:
     """Configures structured stderr logging for the batuta package without duplicating handlers."""
     level = resolve_log_level(verbose=verbose, quiet=quiet)
@@ -30,7 +44,7 @@ def configure_logging(*, verbose: bool = False, quiet: bool = False) -> int:
 
     has_batuta_handler = any(getattr(h, "_batuta_managed", False) for h in pkg_logger.handlers)
     if not has_batuta_handler:
-        handler = logging.StreamHandler(sys.stderr)
+        handler = _DynamicStderrHandler()
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         handler._batuta_managed = True  # type: ignore[attr-defined]
         pkg_logger.addHandler(handler)

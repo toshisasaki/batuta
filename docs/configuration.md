@@ -175,6 +175,7 @@ Validated by `GovernanceConfig` (`src/batuta/governance/config.py`). If the file
 | `port` | `int` | `8765` | Default HTTP/SSE & PWA port |
 | `auth_token_env` | `str` | `"BATUTA_CONTROL_TOKEN"` | Environment variable supplying the master Bearer token / HMAC signing secret |
 | `require_signed_reviewer_tokens` | `bool` | `false` | When `true`, rejects static master tokens and requires HMAC-SHA256 signed `btk.*` tokens (binding `reviewer_identity = claims.sub`) |
+| `trust_proxy_headers` | `bool` | `false` | When `true`, honors `X-Forwarded-For` for per-IP auth rate limiting behind a trusted reverse proxy; defaults to direct peer IP |
 
 ### `telemetry`
 

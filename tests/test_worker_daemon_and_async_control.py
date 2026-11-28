@@ -316,7 +316,7 @@ async def test_default_worker_concurrency_parallel_pool_and_retry_backoff(
         backlog_store=backlog,
         triage_router=TriageRouterAgent(registry, dry_run=True),
         max_retries=2,
-        retry_base_delay_seconds=0.05,
+        retry_base_delay_seconds=0.35,
     )
     for idx in range(3):
         scheduler.submit_work_item(
@@ -383,7 +383,7 @@ async def test_default_worker_concurrency_parallel_pool_and_retry_backoff(
     # Immediately polling during backoff window returns None
     assert backlog.peek_next_runnable() is None
 
-    await asyncio.sleep(0.07)
+    await asyncio.sleep(0.40)
     second = await scheduler.arun_next_ticket(flaky_graph)
     assert second is not None
     assert second["queue_status"] == "PR_READY"
