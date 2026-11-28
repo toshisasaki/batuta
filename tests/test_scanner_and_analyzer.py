@@ -190,3 +190,60 @@ def test_polyglot_scanner_stratified_sampling_and_since_diff(tmp_path):
     assert "POLY-GO-TLS-SKIP" in rule_ids
     assert "POLY-RS-TRANSMUTE" in rule_ids
     assert len(all_files) == 7
+
+
+def test_scanner_records_telemetry_and_enforces_daily_cost_breaker(tmp_path, monkeypatch):
+    import pytest
+
+    from batuta.governance.circuit_breaker import CircuitBreakerTrippedError, TicketCircuitBreaker
+    from batuta.governance.config import CircuitBreakerConfig
+    from batuta.telemetry.store import TelemetryStore
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "danger.py").write_text("def run(x):\n    return eval(x)\n", encoding="utf-8")
+
+    store = TelemetryStore(tmp_path / "tel.db")
+    breaker = TicketCircuitBreaker(CircuitBreakerConfig(max_daily_cost_usd=0.0025), store)
+    registry = ModelRegistry("config/models.yaml")
+    # Route scanner to cloud Rank 2 so real non-zero USD cost accrues in TelemetryStore
+    registry.config.agent_overrides["scanner_analyzer"] = {"min_rank": 2}
+    registry.attach_telemetry(store, breaker)
+
+    payload = {
+        "finding_id": "FIND-0001",
+        "category": "SECURITY",
+        "severity": "CRITICAL",
+        "confidence_score": 0.92,
+        "title": "Confirmed eval injection",
+        "root_cause_analysis": "Direct eval on untrusted input",
+        "reproduction_hypothesis": "Call run('1+1')",
+        "affected_locations": [{"file_path": "src/danger.py", "start_line": 2, "end_line": 2}],
+        "suggested_fix_direction": "Avoid eval",
+        "escalated_to_next_rank": False,
+    }
+
+    def fake_litellm_completion(**kwargs):
+        return {
+            "id": "cmpl-scan-1",
+            "model": kwargs["model"],
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(payload)}}],
+            "usage": {"prompt_tokens": 2000, "completion_tokens": 500, "total_tokens": 2500},
+        }
+
+    monkeypatch.setattr("litellm.completion", fake_litellm_completion)
+    agent = ScannerAnalyzerAgent(registry, dry_run=False)
+    summary = agent.scan_repository(tmp_path)
+    assert len(summary.vetted_findings) == 1
+
+    spans = store.list_spans()
+    assert len(spans) == 1
+    assert spans[0].phase == "SCAN"
+    assert spans[0].agent_role == "scanner_analyzer"
+    assert spans[0].total_tokens == 2500
+
+    # Second scan exceeds max_daily_cost_usd=0.001 and trips circuit breaker
+    with pytest.raises(CircuitBreakerTrippedError) as exc_info:
+        agent.scan_repository(tmp_path)
+    assert exc_info.value.reason == "MAX_DAILY_COST_USD"

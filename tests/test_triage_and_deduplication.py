@@ -205,3 +205,61 @@ def test_track_classification_priority_bounds_and_sensitive_governance_gate():
     )
     assert mig.requires_hitl_gate is True
     assert auth.requires_hitl_gate is True
+
+
+def test_triage_records_telemetry_and_honors_custom_governance_policy_patterns(
+    tmp_path, monkeypatch
+):
+    from batuta.governance.circuit_breaker import TicketCircuitBreaker
+    from batuta.governance.config import CircuitBreakerConfig, HitlPoliciesConfig
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.telemetry.store import TelemetryStore
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    store = TelemetryStore(tmp_path / "tel.db")
+    breaker = TicketCircuitBreaker(CircuitBreakerConfig(max_daily_cost_usd=5.0), store)
+    registry = ModelRegistry("config/models.yaml")
+    registry.attach_telemetry(store, breaker)
+
+    policy = GovernancePolicyEngine(
+        HitlPoliciesConfig(security_module_patterns=["payments/", "auth"])
+    )
+    router = TriageRouterAgent(registry, dry_run=False, policy_engine=policy)
+
+    def fake_litellm_completion(**kwargs):
+        payload = {
+            "ticket_id": "PAY-1",
+            "track": "TRACK_A_FEATURE",
+            "priority_score": 92,
+            "preempt_active_track_b": True,
+            "is_duplicate": False,
+            "assigned_rank": 3,
+            "requires_hitl_gate": False,
+            "routing_rationale": "Payments module feature",
+            "target_modules": ["src/payments/checkout.py"],
+        }
+        return {
+            "id": "cmpl-triage-1",
+            "model": kwargs["model"],
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(payload)}}],
+            "usage": {"prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400},
+        }
+
+    monkeypatch.setattr("litellm.completion", fake_litellm_completion)
+    decision = router.triage(
+        IncomingWorkItem(
+            ticket_id="PAY-1",
+            source="HUMAN_CLI",
+            title="Update checkout retry",
+            description="Adjust Stripe retry logic",
+            target_files=["src/payments/checkout.py"],
+            labels=["type:feature"],
+        )
+    )
+    # Custom governance.yaml pattern forces requires_hitl_gate=True even though LLM returned False
+    assert decision.requires_hitl_gate is True
+    spans = store.list_spans(ticket_id="PAY-1")
+    assert len(spans) == 1
+    assert spans[0].phase == "TRIAGE"
+    assert spans[0].agent_role == "triage_router"
+    assert spans[0].total_tokens == 400

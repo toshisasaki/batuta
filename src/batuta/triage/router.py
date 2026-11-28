@@ -1,9 +1,16 @@
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
 from batuta.deliberation.personas import extract_json_object
-from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
+from batuta.gateway.model_registry import (
+    ModelBindingMetadata,
+    ModelRegistry,
+    active_telemetry_context,
+    get_active_telemetry_context,
+)
+from batuta.governance.policies import GovernancePolicyEngine
 from batuta.triage.deduplicator import DeduplicationMatch
 from batuta.triage.prompts import TRIAGE_ROUTER_SYSTEM_PROMPT, build_triage_prompt
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
@@ -21,8 +28,13 @@ _SENSITIVE_PATH_PATTERNS = (
 )
 
 
-def is_sensitive_governance_target(paths: list[str]) -> bool:
-    """Returns True if any target file touches auth, schema, billing, crypto, or CI/CD."""
+def is_sensitive_governance_target(
+    paths: list[str],
+    policy_engine: GovernancePolicyEngine | None = None,
+) -> bool:
+    """Returns True if any target file matches governance policies or sensitive defaults."""
+    if policy_engine is not None and policy_engine.evaluate_pre_flight_targets(paths):
+        return True
     for raw in paths:
         low = raw.replace("\\", "/").lower()
         if any(pat in low for pat in _SENSITIVE_PATH_PATTERNS):
@@ -35,9 +47,15 @@ class TriageRouterAgent:
 
     agent_name: str = "triage_router"
 
-    def __init__(self, model_registry: ModelRegistry, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        model_registry: ModelRegistry,
+        dry_run: bool = False,
+        policy_engine: GovernancePolicyEngine | None = None,
+    ) -> None:
         self.model_registry = model_registry
         self.dry_run = dry_run
+        self.policy_engine = policy_engine
 
     @staticmethod
     def _classify_track(item: IncomingWorkItem) -> Literal["TRACK_A_FEATURE", "TRACK_B_BUG"]:
@@ -84,7 +102,9 @@ class TriageRouterAgent:
         track = self._classify_track(item)
         default_prio, min_prio, max_prio = self._default_priority_and_bounds(item, track)
         preempt = track == "TRACK_A_FEATURE"
-        sensitive = is_sensitive_governance_target(item.target_files)
+        sensitive = is_sensitive_governance_target(
+            item.target_files, policy_engine=self.policy_engine
+        )
         default_rank = self._default_assigned_rank(item, sensitive)
 
         needs_step_up = bool(
@@ -136,16 +156,26 @@ class TriageRouterAgent:
             dedup_candidate=dedup_payload,
             active_backlog_summaries=active_backlog_summaries,
         )
-        resp, metadata = self.model_registry.chat_completion(
-            requested_rank=requested_rank,
-            messages=[
-                {"role": "system", "content": TRIAGE_ROUTER_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            agent_name=self.agent_name,
-            escalated_from_rank=escalated_from,
-            temperature=0.0,
+        tel_ctx = (
+            nullcontext()
+            if get_active_telemetry_context() is not None
+            else active_telemetry_context(
+                ticket_id=item.ticket_id,
+                thread_id=f"triage-{item.ticket_id}",
+                phase="TRIAGE",
+            )
         )
+        with tel_ctx:
+            resp, metadata = self.model_registry.chat_completion(
+                requested_rank=requested_rank,
+                messages=[
+                    {"role": "system", "content": TRIAGE_ROUTER_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                agent_name=self.agent_name,
+                escalated_from_rank=escalated_from,
+                temperature=0.0,
+            )
         choices = resp.get("choices") or []
         raw_text = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
 

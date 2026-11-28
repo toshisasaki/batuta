@@ -77,6 +77,11 @@ _TELEMETRY_CONTEXT: contextvars.ContextVar[dict[str, str] | None] = contextvars.
 )
 
 
+def get_active_telemetry_context() -> dict[str, str] | None:
+    """Returns the currently bound telemetry context dict, or None if none is active."""
+    return _TELEMETRY_CONTEXT.get()
+
+
 @contextlib.contextmanager
 def active_telemetry_context(
     *, ticket_id: str, thread_id: str, phase: str

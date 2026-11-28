@@ -78,6 +78,7 @@ def _build_deps(
         telemetry_db or ".batuta/telemetry.db", postgres_dsn=postgres_dsn
     )
     circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+    registry.attach_telemetry(telemetry_store, circuit_breaker)
     governance_policy = GovernancePolicyEngine(gov_cfg.hitl_policies)
     audit_log = create_audit_log(
         audit_db or ".batuta/governance_audit.db", postgres_dsn=postgres_dsn
@@ -308,13 +309,22 @@ async def _resume_task(args: argparse.Namespace) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
+    gov_cfg = load_governance_config(getattr(args, "governance_config", "config/governance.yaml"))
+    telemetry_store = create_telemetry_store(
+        getattr(args, "telemetry_db", ".batuta/telemetry.db"),
+        postgres_dsn=getattr(args, "postgres_dsn", None),
+    )
+    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+    registry.attach_telemetry(telemetry_store, circuit_breaker)
+    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+
     knowledge_store = create_knowledge_store(
         args.knowledge_dir, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
     scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
     collector = StaticAnalysisCollector(
         enable_cli_scanners=bool(getattr(args, "enable_cli_scanners", False))
@@ -385,10 +395,19 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _cmd_inject_feature(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_config)
+    gov_cfg = load_governance_config(getattr(args, "governance_config", "config/governance.yaml"))
+    telemetry_store = create_telemetry_store(
+        getattr(args, "telemetry_db", ".batuta/telemetry.db"),
+        postgres_dsn=getattr(args, "postgres_dsn", None),
+    )
+    circuit_breaker = TicketCircuitBreaker(gov_cfg.circuit_breakers, telemetry_store)
+    registry.attach_telemetry(telemetry_store, circuit_breaker)
+    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
     scheduler = DualTrackScheduler(backlog_store=backlog_store, triage_router=triage_router)
 
     ticket_id = args.ticket_id or f"FEAT-{uuid.uuid4().hex[:6].upper()}"
@@ -420,7 +439,9 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    gov_cfg = load_governance_config(args.governance_config)
+    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
@@ -480,7 +501,9 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
-    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run)
+    gov_cfg = load_governance_config(args.governance_config)
+    policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
+    triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
     preemption = PreemptionCoordinator(backlog_store)
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
@@ -613,9 +636,14 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
     preemption = PreemptionCoordinator(backlog_store)
+    policy_engine = GovernancePolicyEngine(
+        load_governance_config(args.governance_config).hitl_policies
+    )
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
-        triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
+        triage_router=TriageRouterAgent(
+            registry, dry_run=args.dry_run, policy_engine=policy_engine
+        ),
         preemption=preemption,
     )
     proxy_base = (
@@ -664,9 +692,14 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
     )
     preemption = PreemptionCoordinator(backlog_store)
+    policy_engine = GovernancePolicyEngine(
+        load_governance_config(args.governance_config).hitl_policies
+    )
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
-        triage_router=TriageRouterAgent(registry, dry_run=args.dry_run),
+        triage_router=TriageRouterAgent(
+            registry, dry_run=args.dry_run, policy_engine=policy_engine
+        ),
         preemption=preemption,
     )
     proxy_base = (
@@ -1064,6 +1097,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--repo", default=".")
     scan_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     scan_p.add_argument("--models-config", default="config/models.yaml")
+    scan_p.add_argument("--governance-config", default="config/governance.yaml")
+    scan_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
     scan_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     scan_p.add_argument("--postgres-dsn", default=None)
     scan_p.add_argument("--enable-cli-scanners", action="store_true")
@@ -1082,6 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
     inj_p.add_argument("--repo", default=".")
     inj_p.add_argument("--backlog-db", default=".batuta/backlog.db")
     inj_p.add_argument("--models-config", default="config/models.yaml")
+    inj_p.add_argument("--governance-config", default="config/governance.yaml")
+    inj_p.add_argument("--telemetry-db", default=".batuta/telemetry.db")
     inj_p.add_argument("--knowledge-dir", default=".batuta/knowledge")
     inj_p.add_argument("--postgres-dsn", default=None)
     inj_p.add_argument("--dry-run", action="store_true")
