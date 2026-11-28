@@ -136,3 +136,92 @@ def test_logging_config_cli_progress_streaming_and_notifier_warning(
             }
         )
     assert any("HITL webhook delivery failed" in rec.message for rec in caplog.records)
+
+
+def test_doctor_checks_configured_image_coding_worker_vcs_tokens_and_postgres_connectivity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import psycopg
+
+    from batuta.cli_diagnostics import run_doctor
+
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-b", "main"], check=True)
+    custom_sb = tmp_path / "sandbox.yaml"
+    custom_sb.write_text(
+        "default_driver: docker\n"
+        "coding_worker: auto\n"
+        "drivers:\n"
+        "  docker:\n"
+        "    profile: polyglot\n"
+        "    image: batuta-sandbox:polyglot\n",
+        encoding="utf-8",
+    )
+
+    inspected_images: list[str] = []
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="27.0.0\n", stderr="")
+        if isinstance(cmd, list) and cmd[:3] == ["docker", "image", "inspect"]:
+            inspected_images.append(cmd[3])
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="No such image")
+        if isinstance(cmd, list) and cmd[:2] == ["gh", "auth"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not logged in")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/bin/docker" if name == "docker" else None
+    )
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-test")
+    monkeypatch.setenv("FORGEJO_TOKEN", "fj-test")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    # 1. Unreachable Postgres DSN -> FAIL
+    def _pg_fail(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(psycopg, "connect", _pg_fail)
+    rep_fail = run_doctor(
+        tmp_path,
+        sandbox_config=str(custom_sb),
+        postgres_dsn="postgresql://user:pass@127.0.0.1:5432/batuta",
+    )
+    by_name = {c["name"]: c for c in rep_fail["checks"]}
+    assert inspected_images == ["batuta-sandbox:polyglot"]
+    assert by_name["sandbox_runtime"]["status"] == "WARN"
+    assert "batuta sandbox build --profile polyglot" in by_name["sandbox_runtime"]["fix"]
+    assert by_name["coding_worker"]["status"] == "PASS"
+    assert by_name["vcs_provider"]["status"] == "PASS"
+    assert "gitlab" in by_name["vcs_provider"]["detail"]
+    assert "forgejo" in by_name["vcs_provider"]["detail"]
+    assert by_name["checkpointer_storage"]["status"] == "FAIL"
+    assert rep_fail["overall_status"] == "FAIL"
+
+    # 2. Reachable Postgres DSN returning SELECT 1 -> PASS
+    class _FakeCur:
+        def fetchone(self):
+            return (1,)
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def execute(self, sql):
+            assert sql == "SELECT 1"
+            return _FakeCur()
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: _FakeConn())
+    rep_ok = run_doctor(
+        tmp_path,
+        sandbox_config=str(custom_sb),
+        postgres_dsn="postgresql://user:pass@127.0.0.1:5432/batuta",
+    )
+    ok_by_name = {c["name"]: c for c in rep_ok["checks"]}
+    assert ok_by_name["checkpointer_storage"]["status"] == "PASS"
+    assert "SELECT 1 OK" in ok_by_name["checkpointer_storage"]["detail"]

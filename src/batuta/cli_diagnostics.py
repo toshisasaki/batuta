@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import yaml
+
 from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.gateway.model_registry import ModelRegistry
 from batuta.governance.config import load_governance_config
@@ -183,10 +185,21 @@ def run_doctor(
             }
         )
 
-    # 3. Sandbox driver readiness
+    # 3. Sandbox driver, configured image & coding_worker readiness
     resolved_sandbox = resolve_config_path(sandbox_config, "sandbox.yaml")
+    sandbox_cfg: dict[str, Any] = {}
+    try:
+        sandbox_cfg = yaml.safe_load(resolved_sandbox.read_text(encoding="utf-8")) or {}
+    except Exception:
+        sandbox_cfg = {}
+    docker_cfg = (sandbox_cfg.get("drivers") or {}).get("docker") or {}
+    configured_image = str(docker_cfg.get("image") or "batuta-sandbox:latest")
+    configured_profile = str(docker_cfg.get("profile") or "python")
+    coding_worker_mode = str(sandbox_cfg.get("coding_worker") or "auto").strip().lower()
+
     docker_bin = shutil.which("docker")
     arapuca_bin = shutil.which("arapuca")
+    docker_reachable = False
     if docker_bin:
         info_proc = subprocess.run(
             ["docker", "info", "--format", "{{.ServerVersion}}"],
@@ -196,8 +209,9 @@ def run_doctor(
             check=False,
         )
         if info_proc.returncode == 0:
+            docker_reachable = True
             img_proc = subprocess.run(
-                ["docker", "image", "inspect", "batuta-sandbox:latest"],
+                ["docker", "image", "inspect", configured_image],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -209,10 +223,10 @@ def run_doctor(
                     "name": "sandbox_runtime",
                     "status": "PASS" if has_img else "WARN",
                     "detail": f"Docker daemon reachable ({info_proc.stdout.strip()}); "
-                    f"batuta-sandbox:latest={'present' if has_img else 'missing'}; config={resolved_sandbox}",
+                    f"{configured_image}={'present' if has_img else 'missing'}; config={resolved_sandbox}",
                     "fix": ""
                     if has_img
-                    else "docker build -f docker/Dockerfile.sandbox -t batuta-sandbox:latest docker/",
+                    else f"batuta sandbox build --profile {configured_profile}",
                 }
             )
         else:
@@ -243,7 +257,60 @@ def run_doctor(
             }
         )
 
-    # 4. VCS readiness
+    aider_bin = shutil.which("aider")
+    if coding_worker_mode == "auto":
+        active_desc = (
+            "aider (Docker/PATH)"
+            if (docker_reachable or aider_bin)
+            else "native_patch (zero-CLI fallback)"
+        )
+        checks.append(
+            {
+                "name": "coding_worker",
+                "status": "PASS",
+                "detail": f"Mode=auto; resolved adapter: {active_desc}",
+                "fix": "",
+            }
+        )
+    elif coding_worker_mode == "native_patch":
+        checks.append(
+            {
+                "name": "coding_worker",
+                "status": "PASS",
+                "detail": "Mode=native_patch (built-in structured patcher ready)",
+                "fix": "",
+            }
+        )
+    elif coding_worker_mode == "aider":
+        aider_ready = docker_reachable or bool(aider_bin)
+        checks.append(
+            {
+                "name": "coding_worker",
+                "status": "PASS" if aider_ready else "WARN",
+                "detail": "Mode=aider ready"
+                if aider_ready
+                else "Mode=aider configured but neither Docker daemon nor host aider CLI is available",
+                "fix": "" if aider_ready else "Install aider-chat or set coding_worker: auto",
+            }
+        )
+    else:
+        custom_cfg = sandbox_cfg.get("custom_cli") or {}
+        cmd_tpl = list(custom_cfg.get("command_template") or [])
+        cli_bin = str(cmd_tpl[0]) if cmd_tpl else ""
+        cli_ready = docker_reachable or bool(cli_bin and shutil.which(cli_bin))
+        checks.append(
+            {
+                "name": "coding_worker",
+                "status": "PASS" if cli_ready else "WARN",
+                "detail": f"Mode={coding_worker_mode} ({cli_bin or 'plugin'})",
+                "fix": ""
+                if cli_ready
+                else f"Install {cli_bin or coding_worker_mode} or start Docker",
+            }
+        )
+
+    # 4. VCS readiness (GitHub, GitLab, Forgejo/Gitea)
+    ready_vcs: list[str] = []
     gh_bin = shutil.which("gh")
     if gh_bin:
         gh_auth = subprocess.run(
@@ -253,38 +320,62 @@ def run_doctor(
             timeout=5,
             check=False,
         )
-        authed = gh_auth.returncode == 0 or bool(os.environ.get("GITHUB_TOKEN"))
+        if gh_auth.returncode == 0 or bool(os.environ.get("GITHUB_TOKEN")):
+            ready_vcs.append("github")
+    elif os.environ.get("GITHUB_TOKEN"):
+        ready_vcs.append("github")
+
+    if os.environ.get("GITLAB_TOKEN"):
+        ready_vcs.append("gitlab")
+    if os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN"):
+        ready_vcs.append("forgejo")
+
+    if ready_vcs:
         checks.append(
             {
-                "name": "vcs_github_cli",
-                "status": "PASS" if authed else "WARN",
-                "detail": "gh CLI authenticated"
-                if authed
-                else "gh CLI found but not authenticated",
-                "fix": "" if authed else "gh auth login",
+                "name": "vcs_provider",
+                "status": "PASS",
+                "detail": f"Ready VCS provider(s): {', '.join(ready_vcs)}",
+                "fix": "",
             }
         )
     else:
         checks.append(
             {
-                "name": "vcs_github_cli",
+                "name": "vcs_provider",
                 "status": "WARN",
-                "detail": "gh CLI not found in PATH (dry-run PR publishing still works)",
-                "fix": "Install GitHub CLI (gh) and run `gh auth login`",
+                "detail": "No authenticated VCS provider detected (dry-run PR publishing still works)",
+                "fix": "Run `gh auth login` or export GITHUB_TOKEN / GITLAB_TOKEN / FORGEJO_TOKEN",
             }
         )
 
-    # 5. Storage & checkpointer write check
+    # 5. Storage & checkpointer write / connectivity check
     dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     if dsn:
-        checks.append(
-            {
-                "name": "checkpointer_storage",
-                "status": "PASS",
-                "detail": "PostgreSQL checkpointer configured via DSN",
-                "fix": "",
-            }
-        )
+        try:
+            import psycopg
+
+            with psycopg.connect(dsn, connect_timeout=3) as pg_conn:
+                row = pg_conn.execute("SELECT 1").fetchone()
+                if not row:
+                    raise RuntimeError("SELECT 1 returned no rows")
+            checks.append(
+                {
+                    "name": "checkpointer_storage",
+                    "status": "PASS",
+                    "detail": "PostgreSQL checkpointer connectivity verified (SELECT 1 OK)",
+                    "fix": "",
+                }
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "name": "checkpointer_storage",
+                    "status": "FAIL",
+                    "detail": f"PostgreSQL checkpointer connection failed: {exc}",
+                    "fix": "Verify BATUTA_POSTGRES_DSN and PostgreSQL server reachability",
+                }
+            )
     else:
         try:
             cp_path = Path(checkpoints_db)
