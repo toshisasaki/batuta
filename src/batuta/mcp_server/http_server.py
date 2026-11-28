@@ -5,7 +5,7 @@ import os
 import time
 from collections import deque
 from typing import Any, Literal, Self
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 from batuta.backlog.github_sync import (
     GitHubIssueSync,
@@ -41,11 +41,17 @@ def _check_role_permission(
 
 
 class _AuthRateLimiter:
-    """In-memory per-IP sliding-window rate limiter for failed authentication attempts."""
+    """Bounded in-memory per-IP sliding-window rate limiter for failed authentication attempts."""
 
-    def __init__(self, max_failures: int = 20, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        max_failures: int = 20,
+        window_seconds: float = 60.0,
+        max_tracked_ips: int = 4096,
+    ) -> None:
         self.max_failures = max(1, int(max_failures))
         self.window_seconds = max(1.0, float(window_seconds))
+        self.max_tracked_ips = max(16, int(max_tracked_ips))
         self._failures: dict[str, deque[float]] = {}
 
     def _prune(self, ip: str, now: float) -> deque[float]:
@@ -59,6 +65,21 @@ class _AuthRateLimiter:
             self._failures.pop(ip, None)
         return q
 
+    def _sweep_expired(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        stale = [ip for ip, q in self._failures.items() if not q or q[-1] <= cutoff]
+        for ip in stale:
+            self._failures.pop(ip, None)
+        if len(self._failures) >= self.max_tracked_ips:
+            # Evict oldest-activity IPs to keep memory strictly bounded
+            ordered = sorted(
+                self._failures.items(),
+                key=lambda item: item[1][-1] if item[1] else 0.0,
+            )
+            excess = len(self._failures) - self.max_tracked_ips + 1
+            for ip, _ in ordered[:excess]:
+                self._failures.pop(ip, None)
+
     def retry_after_seconds(self, ip: str, now: float | None = None) -> int | None:
         ts = time.monotonic() if now is None else now
         q = self._prune(ip, ts)
@@ -68,6 +89,8 @@ class _AuthRateLimiter:
 
     def record_failure(self, ip: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
+        if ip not in self._failures and len(self._failures) >= self.max_tracked_ips:
+            self._sweep_expired(ts)
         q = self._failures.get(ip)
         if q is None:
             q = deque()
@@ -101,6 +124,7 @@ class BatutaControlHttpServer:
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         max_auth_failures: int = 20,
         auth_window_seconds: float = 60.0,
+        trust_proxy_headers: bool = False,
     ) -> None:
         self.service = service
         self.rpc_handler = McpJsonRpcHandler(service)
@@ -124,6 +148,7 @@ class BatutaControlHttpServer:
             "BATUTA_FORGEJO_WEBHOOK_SECRET", ""
         )
         self.require_signed_reviewer_tokens = require_signed_reviewer_tokens
+        self.trust_proxy_headers = trust_proxy_headers
         self.header_timeout_seconds = header_timeout_seconds
         self.max_body_bytes = max_body_bytes
         self._auth_rate_limiter = _AuthRateLimiter(
@@ -184,6 +209,58 @@ class BatutaControlHttpServer:
                     return True, None
         return False, None
 
+    @staticmethod
+    def _is_same_origin_request(headers: dict[str, str]) -> bool:
+        """Validates exact Origin / Referer / Sec-Fetch-Site host match for cookie mutations."""
+        host = headers.get("host", "").strip().lower()
+        origin = headers.get("origin", "").strip()
+        if origin:
+            if not host:
+                return False
+            parsed = urlparse(origin)
+            return bool(parsed.scheme in ("http", "https") and parsed.netloc.lower() == host)
+        sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return False
+        referer = headers.get("referer", "").strip()
+        if referer and host:
+            parsed_ref = urlparse(referer)
+            return bool(
+                parsed_ref.scheme in ("http", "https") and parsed_ref.netloc.lower() == host
+            )
+        return True
+
+    def _resolve_client_ip(self, headers: dict[str, str], writer: asyncio.StreamWriter) -> str:
+        if self.trust_proxy_headers:
+            xff = headers.get("x-forwarded-for", "").strip()
+            if xff:
+                first_hop = xff.split(",")[0].strip()
+                if first_hop:
+                    return first_hop
+        peer = writer.get_extra_info("peername")
+        return str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
+
+    @staticmethod
+    def _parse_json_object(body_bytes: bytes) -> dict[str, Any]:
+        try:
+            parsed = json.loads(body_bytes.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON body: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise TypeError("JSON request body must be an object")
+        return parsed
+
+    @staticmethod
+    def _extract_path_segment(path: str, prefix: str, suffix: str) -> str | None:
+        if not (path.startswith(prefix) and path.endswith(suffix)):
+            return None
+        if len(path) <= len(prefix) + len(suffix):
+            return None
+        inner = path[len(prefix) : len(path) - len(suffix)]
+        if not inner or "/" in inner:
+            return None
+        return unquote(inner)
+
     def _authenticate_request(
         self, headers: dict[str, str], method: str = "GET"
     ) -> tuple[bool, ReviewerClaims | None]:
@@ -195,11 +272,8 @@ class BatutaControlHttpServer:
         cookie_tok = self._extract_session_cookie(headers)
         if cookie_tok:
             # Guard cookie-authenticated mutations against cross-site request forgery
-            if method != "GET":
-                origin = headers.get("origin", "")
-                host = headers.get("host", "")
-                if origin and host and host not in origin:
-                    return False, None
+            if method != "GET" and not self._is_same_origin_request(headers):
+                return False, None
             return self._verify_supplied_token(cookie_tok)
         return False, None
 
@@ -225,10 +299,9 @@ class BatutaControlHttpServer:
             method, raw_target, headers, body_bytes = parsed_req
             path, _, query_str = raw_target.partition("?")
             query_params = parse_qs(query_str)
-            peer = writer.get_extra_info("peername")
-            client_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
+            client_ip = self._resolve_client_ip(headers, writer)
 
-            # Public PWA shell & health routes
+            # Public PWA shell, favicon & health routes
             if method == "GET" and path == "/":
                 data, ctype = load_static_asset("index.html")
                 await self._send_bytes(writer, 200, data, ctype)
@@ -240,6 +313,9 @@ class BatutaControlHttpServer:
             if method == "GET" and path == "/sw.js":
                 data, ctype = load_static_asset("sw.js")
                 await self._send_bytes(writer, 200, data, ctype)
+                return
+            if method == "GET" and path == "/favicon.ico":
+                await self._send_bytes(writer, 204, b"", "image/x-icon")
                 return
             if method == "GET" and path == "/healthz":
                 await self._send_json(writer, 200, {"status": "ok", "service": "batuta-control"})
@@ -255,7 +331,11 @@ class BatutaControlHttpServer:
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
-                body = json.loads(body_bytes.decode("utf-8") or "{}")
+                try:
+                    body = self._parse_json_object(body_bytes)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                    return
                 supplied_tok = str(body.get("token") or "").strip()
                 ok, session_claims = self._verify_supplied_token(supplied_tok)
                 if not ok:
@@ -284,6 +364,11 @@ class BatutaControlHttpServer:
                 return
 
             if method == "POST" and path == "/api/v1/auth/logout":
+                if self._extract_session_cookie(headers) and not self._is_same_origin_request(
+                    headers
+                ):
+                    await self._send_json(writer, 403, {"error": "Cross-site logout rejected"})
+                    return
                 is_https = (
                     headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
                 )
@@ -365,12 +450,30 @@ class BatutaControlHttpServer:
                 return
             authorized, claims = self._authenticate_request(headers, method=method)
             if not authorized:
-                self._auth_rate_limiter.record_failure(client_ip)
+                has_supplied_creds = bool(
+                    headers.get("authorization", "").strip()
+                    or self._extract_session_cookie(headers)
+                )
+                if has_supplied_creds:
+                    self._auth_rate_limiter.record_failure(client_ip)
                 await self._send_json(writer, 401, {"error": "Unauthorized"})
                 return
+            self._auth_rate_limiter.reset(client_ip)
 
             if method == "POST" and path == "/mcp":
-                req_json = json.loads(body_bytes.decode("utf-8") or "{}")
+                try:
+                    req_json = self._parse_json_object(body_bytes)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": str(exc)},
+                        },
+                    )
+                    return
                 if claims is not None and req_json.get("method") == "tools/call":
                     params = req_json.get("params") or {}
                     tool_name = str(params.get("name") or "")
@@ -466,16 +569,14 @@ class BatutaControlHttpServer:
                     self.service.unsubscribe_events(queue)
                 return
 
-            if (
-                method == "GET"
-                and path.startswith("/api/v1/tickets/")
-                and path.endswith("/audit-bundle")
-            ):
-                ticket_id = unquote(
-                    path.removeprefix("/api/v1/tickets/").removesuffix("/audit-bundle")
-                )
+            audit_ticket_id = (
+                self._extract_path_segment(path, "/api/v1/tickets/", "/audit-bundle")
+                if method == "GET"
+                else None
+            )
+            if audit_ticket_id is not None:
                 bundle = await self.service.aread_resource(
-                    f"workflow://tickets/{ticket_id}/audit-bundle"
+                    f"workflow://tickets/{audit_ticket_id}/audit-bundle"
                 )
                 await self._send_json(writer, 200, bundle)
                 return
@@ -488,6 +589,9 @@ class BatutaControlHttpServer:
 
             if method == "GET" and path.startswith("/api/v1/interrupts/"):
                 thread_id = unquote(path.removeprefix("/api/v1/interrupts/"))
+                if not thread_id:
+                    await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
+                    return
                 try:
                     ctx = await self.service.acall_tool(
                         "get_interrupt_context", {"thread_id": thread_id, "modality": "mobile"}
@@ -497,11 +601,12 @@ class BatutaControlHttpServer:
                     await self._send_json(writer, 404, {"error": str(exc)})
                 return
 
-            if (
-                method == "POST"
-                and path.startswith("/api/v1/approvals/")
-                and path.endswith("/decide")
-            ):
+            decide_thread_id = (
+                self._extract_path_segment(path, "/api/v1/approvals/", "/decide")
+                if method == "POST"
+                else None
+            )
+            if decide_thread_id is not None:
                 if not _check_role_permission(claims, "reviewer"):
                     await self._send_json(
                         writer,
@@ -509,9 +614,12 @@ class BatutaControlHttpServer:
                         {"error": "Insufficient token role: reviewer or admin required"},
                     )
                     return
-                thread_id = unquote(path.removeprefix("/api/v1/approvals/").removesuffix("/decide"))
-                body = json.loads(body_bytes.decode("utf-8") or "{}")
-                body["thread_id"] = thread_id
+                try:
+                    body = self._parse_json_object(body_bytes)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                    return
+                body["thread_id"] = decide_thread_id
                 if claims is not None:
                     body["reviewer_identity"] = claims.sub
                 try:
@@ -522,15 +630,21 @@ class BatutaControlHttpServer:
                 return
 
             if method == "POST" and path == "/api/v1/features":
-                body = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = await self.service.acall_tool("inject_priority_feature", body)
-                await self._send_json(writer, 200, res)
+                try:
+                    body = self._parse_json_object(body_bytes)
+                    res = await self.service.acall_tool("inject_priority_feature", body)
+                    await self._send_json(writer, 200, res)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
                 return
 
             if method == "POST" and path == "/api/v1/workers/preempt":
-                body = json.loads(body_bytes.decode("utf-8") or "{}")
-                res = await self.service.acall_tool("pause_or_preempt_worker", body)
-                await self._send_json(writer, 200, res)
+                try:
+                    body = self._parse_json_object(body_bytes)
+                    res = await self.service.acall_tool("pause_or_preempt_worker", body)
+                    await self._send_json(writer, 200, res)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
                 return
 
             if method == "GET" and path == "/api/v1/backlog":
@@ -545,13 +659,17 @@ class BatutaControlHttpServer:
                 )
                 return
 
-            if (
-                method == "POST"
-                and path.startswith("/api/v1/knowledge/")
-                and path.endswith("/review")
-            ):
-                entry_id = unquote(path.removeprefix("/api/v1/knowledge/").removesuffix("/review"))
-                body = json.loads(body_bytes.decode("utf-8") or "{}")
+            review_entry_id = (
+                self._extract_path_segment(path, "/api/v1/knowledge/", "/review")
+                if method == "POST"
+                else None
+            )
+            if review_entry_id is not None:
+                try:
+                    body = self._parse_json_object(body_bytes)
+                except (ValueError, TypeError) as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                    return
                 req_k_role: Literal["reviewer", "admin"] = (
                     "admin" if str(body.get("action") or "") == "PRUNE" else "reviewer"
                 )
@@ -562,11 +680,16 @@ class BatutaControlHttpServer:
                         {"error": f"Insufficient token role: {req_k_role} required"},
                     )
                     return
-                body["entry_id"] = entry_id
+                body["entry_id"] = review_entry_id
                 if claims is not None:
                     body["reviewer_identity"] = claims.sub
-                res = await self.service.acall_tool("review_knowledge_entry", body)
-                await self._send_json(writer, 200, res)
+                try:
+                    res = await self.service.acall_tool("review_knowledge_entry", body)
+                    await self._send_json(writer, 200, res)
+                except KeyError as exc:
+                    await self._send_json(writer, 404, {"error": str(exc)})
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
                 return
 
             if method == "GET" and path == "/api/v1/telemetry/summary":
@@ -597,6 +720,7 @@ class BatutaControlHttpServer:
     ) -> None:
         reasons = {
             200: "OK",
+            204: "No Content",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
@@ -607,6 +731,7 @@ class BatutaControlHttpServer:
             429: "Too Many Requests",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
+            501: "Not Implemented",
             503: "Service Unavailable",
         }
         reason = reasons.get(status_code, "Unknown")

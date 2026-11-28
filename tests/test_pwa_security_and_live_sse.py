@@ -159,10 +159,15 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
     assert "by_agent_role" in html_text
     assert "sseStatus" in html_text
     assert "batuta_token" not in html_text
+    assert "&quot;" in html_text
+    assert "&#39;" in html_text
+    assert "readJsonSafe" in html_text
 
     sw_bytes, _ = load_static_asset("sw.js")
     sw_text = sw_bytes.decode("utf-8")
     assert "batuta-pwa-v2" in sw_text
+    assert "resp && resp.ok" in sw_text
+    assert "url.origin !== self.location.origin" in sw_text
     assert '"/sse"' in sw_text
     assert '"/mcp"' in sw_text
     assert '"/webhooks/"' in sw_text

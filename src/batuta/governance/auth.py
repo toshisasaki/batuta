@@ -48,9 +48,13 @@ class ReviewerTokenManager:
 
     @staticmethod
     def _sign_with_secret(secret: str, payload_b64: str) -> str:
+        try:
+            payload_ascii = payload_b64.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise PermissionError("Malformed signed reviewer token.") from exc
         digest = hmac.new(
             secret.encode("utf-8"),
-            payload_b64.encode("ascii"),
+            payload_ascii,
             hashlib.sha256,
         ).digest()
         return _b64url_encode(digest)
@@ -113,6 +117,9 @@ class ReviewerTokenManager:
         current_ts = int(time.time()) if now_ts is None else int(now_ts)
         if claims.exp <= current_ts:
             raise PermissionError("Reviewer token has expired.")
-        if revoked_check is not None and claims.jti and revoked_check(claims.jti):
-            raise PermissionError("Reviewer token has been revoked.")
+        if revoked_check is not None:
+            if not claims.jti:
+                raise PermissionError("Reviewer token is missing required jti claim.")
+            if revoked_check(claims.jti):
+                raise PermissionError("Reviewer token has been revoked.")
         return claims

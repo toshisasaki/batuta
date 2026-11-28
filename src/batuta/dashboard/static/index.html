@@ -125,9 +125,22 @@
     }
 
     function esc(v) {
-      const d = document.createElement("div");
-      d.textContent = String(v ?? "");
-      return d.innerHTML;
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    async function readJsonSafe(res) {
+      const text = await res.text();
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        return { error: text.slice(0, 200) };
+      }
     }
 
     function renderUnifiedDiff(diffText) {
@@ -159,7 +172,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ token: tok })
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         tokenEl.value = "";
         sessionConnected = true;
@@ -205,7 +218,7 @@
         path,
         Object.assign({ credentials: "same-origin" }, opts, { headers })
       );
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
@@ -258,6 +271,10 @@
 
     async function loadApprovals() {
       const el = document.getElementById("panel-approvals");
+      const savedDrafts = {};
+      el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
+        if (ta.value) savedDrafts[ta.dataset.revThread] = ta.value;
+      });
       try {
         const data = await api("/api/v1/approvals");
         const items = data.pending_approvals || [];
@@ -270,7 +287,7 @@
           const ticket = esc(p.ticket_id);
           const risk = esc(p.risk_level);
           return `
-            <div class="card" id="card-${tid}">
+            <div class="card" id="card-${tid}" data-card-thread="${tid}">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>${ticket}</strong>
                 <span class="badge risk-${risk}">${risk}</span>
@@ -283,20 +300,27 @@
                 <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
               </div>
               <div id="drawer-${tid}" class="drawer hidden"></div>
-              <textarea id="rev-${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
+              <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback"></textarea>
               <div class="actions">
                 <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE')">Approve</button>
                 <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE')">Request Revision</button>
                 <button class="btn-danger" data-thread="${tid}" onclick="decide(this.dataset.thread,'ABORT')">Abort</button>
               </div>
+              <div class="muted" data-decision-err="${tid}" style="margin-top:6px;"></div>
             </div>
           `;
         }).join("");
 
+        el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
+          if (savedDrafts[ta.dataset.revThread]) ta.value = savedDrafts[ta.dataset.revThread];
+        });
+
         const targetThread = new URLSearchParams(window.location.search).get("thread");
         if (targetThread) {
           const matched = items.find(p => p.thread_id === targetThread);
-          const card = document.getElementById(`card-${targetThread}`);
+          const card = Array.from(el.querySelectorAll("[data-card-thread]")).find(
+            node => node.dataset.cardThread === targetThread
+          );
           if (card && matched) {
             card.classList.add("card-highlight");
             card.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -310,12 +334,22 @@
 
     async function decide(threadId, action) {
       const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "").trim();
-      const feedback = (document.getElementById(`rev-${threadId}`)?.value || "").trim() || null;
-      await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
-        method: "POST",
-        body: JSON.stringify({ action, reviewer_identity: reviewer, feedback })
-      });
-      loadApprovals();
+      const ta = Array.from(document.querySelectorAll("textarea[data-rev-thread]")).find(
+        node => node.dataset.revThread === threadId
+      );
+      const errEl = Array.from(document.querySelectorAll("[data-decision-err]")).find(
+        node => node.dataset.decisionErr === threadId
+      );
+      const feedback = (ta?.value || "").trim() || null;
+      try {
+        await api(`/api/v1/approvals/${encodeURIComponent(threadId)}/decide`, {
+          method: "POST",
+          body: JSON.stringify({ action, reviewer_identity: reviewer, feedback })
+        });
+        loadApprovals();
+      } catch (err) {
+        if (errEl) errEl.textContent = `Decision failed: ${err.message}`;
+      }
     }
 
     async function loadBacklog() {
@@ -355,12 +389,16 @@
     }
 
     async function preemptWorker() {
-      const res = await api("/api/v1/workers/preempt", {
-        method: "POST",
-        body: JSON.stringify({})
-      });
       const st = document.getElementById("preemptStatus");
-      if (st) st.textContent = res.preempt_requested ? "Preemption signal dispatched." : "";
+      try {
+        const res = await api("/api/v1/workers/preempt", {
+          method: "POST",
+          body: JSON.stringify({})
+        });
+        if (st) st.textContent = res.preempt_requested ? "Preemption signal dispatched." : "";
+      } catch (err) {
+        if (st) st.textContent = `Preempt failed: ${err.message}`;
+      }
     }
 
     async function loadTelemetry() {
@@ -434,25 +472,34 @@
 
     async function reviewKnowledge(entryId, action) {
       const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "reviewer").trim();
-      await api(`/api/v1/knowledge/${encodeURIComponent(entryId)}/review`, {
-        method: "POST",
-        body: JSON.stringify({ action, reviewer_identity: reviewer })
-      });
-      loadKnowledge();
+      try {
+        await api(`/api/v1/knowledge/${encodeURIComponent(entryId)}/review`, {
+          method: "POST",
+          body: JSON.stringify({ action, reviewer_identity: reviewer })
+        });
+        loadKnowledge();
+      } catch (err) {
+        authStatusEl.textContent = `Knowledge review failed: ${err.message}`;
+      }
     }
 
     async function injectFeature() {
+      const outEl = document.getElementById("featOut");
       const files = document.getElementById("featFiles").value.split(",").map(s => s.trim()).filter(Boolean);
-      const out = await api("/api/v1/features", {
-        method: "POST",
-        body: JSON.stringify({
-          title: document.getElementById("featTitle").value,
-          spec: document.getElementById("featSpec").value,
-          target_files: files,
-          priority: Number(document.getElementById("featPrio").value || 90)
-        })
-      });
-      document.getElementById("featOut").textContent = JSON.stringify(out, null, 2);
+      try {
+        const out = await api("/api/v1/features", {
+          method: "POST",
+          body: JSON.stringify({
+            title: document.getElementById("featTitle").value,
+            spec: document.getElementById("featSpec").value,
+            target_files: files,
+            priority: Number(document.getElementById("featPrio").value || 90)
+          })
+        });
+        outEl.textContent = JSON.stringify(out, null, 2);
+      } catch (err) {
+        outEl.textContent = `Submit failed: ${err.message}`;
+      }
     }
 
     async function connectLiveSse() {
@@ -487,7 +534,7 @@
           const { done, value } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
-          const frames = buf.split("\n\n");
+          const frames = buf.split(/\r?\n\r?\n/);
           buf = frames.pop() || "";
           for (const frame of frames) {
             if (
@@ -518,7 +565,12 @@
       }
     }
 
-    function refreshAll() { loadApprovals(); }
+    function refreshAll() {
+      if (activeTab === "approvals") loadApprovals();
+      else if (activeTab === "backlog") loadBacklog();
+      else if (activeTab === "telemetry") loadTelemetry();
+      else if (activeTab === "knowledge") loadKnowledge();
+    }
 
     // Resume an active HttpOnly cookie session transparently on reload
     (async function bootstrapSession() {

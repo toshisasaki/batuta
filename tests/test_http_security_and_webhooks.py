@@ -313,3 +313,111 @@ async def test_auth_rate_limiter_throttles_brute_force_with_429_and_retry_after(
             )
             assert r_api_limited.status_code == 429
             assert int(r_api_limited.headers.get("retry-after", "0")) >= 1
+
+
+@pytest.mark.asyncio
+async def test_csrf_strict_origin_non_ascii_token_http_framing_and_trust_proxy_headers(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    service = _build_control_service(tmp_path)
+    async with BatutaControlHttpServer(
+        service,
+        host="127.0.0.1",
+        port=0,
+        auth_token="valid-secret",
+        max_auth_failures=2,
+        trust_proxy_headers=True,
+    ) as server:
+        assert server.bound_port is not None
+        base = f"http://127.0.0.1:{server.bound_port}"
+
+        # 1. Duplicate Content-Length -> 400; Transfer-Encoding: chunked -> 501; >64KiB line -> 414
+        r_dup_cl = await _raw_http(
+            server.bound_port,
+            b"POST /api/v1/auth/session HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        assert "400 Bad Request" in r_dup_cl
+
+        r_chunked = await _raw_http(
+            server.bound_port,
+            b"POST /api/v1/auth/session HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        assert "501 Not Implemented" in r_chunked
+
+        r_huge_line = await _raw_http(
+            server.bound_port,
+            b"GET /" + (b"a" * 70000) + b" HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        assert "414 URI Too Long" in r_huge_line
+
+        async with httpx.AsyncClient(base_url=base) as client:
+            # 2. Non-ASCII btk. token returns 401 (never 500) and counts against rate limiter
+            r_non_ascii = await client.post(
+                "/api/v1/auth/session",
+                headers={"X-Forwarded-For": "10.0.0.5"},
+                json={"token": "btk.é.sig"},
+            )
+            assert r_non_ascii.status_code == 401
+
+            # 3. Malformed JSON returns 400 (never 500); /favicon.ico returns 204
+            assert (await client.get("/favicon.ico")).status_code == 204
+            r_bad_json = await client.post(
+                "/api/v1/auth/session",
+                content=b"{not-json",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_bad_json.status_code == 400
+
+            # 4. Cookie login + strict CSRF Origin check blocks substring spoof host.evil.com
+            r_login = await client.post(
+                "/api/v1/auth/session",
+                headers={"X-Forwarded-For": "10.0.0.9"},
+                json={"token": "valid-secret"},
+            )
+            assert r_login.status_code == 200
+            spoof_origin = f"http://127.0.0.1:{server.bound_port}.evil.com"
+            r_csrf = await client.post(
+                "/api/v1/workers/preempt",
+                headers={"Origin": spoof_origin},
+                json={},
+            )
+            assert r_csrf.status_code == 401
+
+            r_logout_csrf = await client.post(
+                "/api/v1/auth/logout",
+                headers={"Origin": spoof_origin},
+            )
+            assert r_logout_csrf.status_code == 403
+
+            # 5. Route prefix/suffix overlap (/api/v1/tickets/audit-bundle) returns 404
+            r_overlap = await client.get(
+                "/api/v1/tickets/audit-bundle",
+                headers={"Authorization": "Bearer valid-secret"},
+            )
+            assert r_overlap.status_code == 404
+
+            # 6. trust_proxy_headers isolates X-Forwarded-For rate-limit buckets per client IP
+            for _ in range(2):
+                assert (
+                    await client.post(
+                        "/api/v1/auth/session",
+                        headers={"X-Forwarded-For": "203.0.113.1"},
+                        json={"token": "bad"},
+                    )
+                ).status_code == 401
+            assert (
+                await client.post(
+                    "/api/v1/auth/session",
+                    headers={"X-Forwarded-For": "203.0.113.1"},
+                    json={"token": "valid-secret"},
+                )
+            ).status_code == 429
+            assert (
+                await client.post(
+                    "/api/v1/auth/session",
+                    headers={"X-Forwarded-For": "203.0.113.2"},
+                    json={"token": "valid-secret"},
+                )
+            ).status_code == 200

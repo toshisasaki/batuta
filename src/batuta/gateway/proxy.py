@@ -72,6 +72,8 @@ class ModelGatewayProxy:
     ) -> str:
         existing = self._sessions_by_id.get(session_id)
         active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
+        if existing is not None and existing.token != active_token:
+            self._sessions_by_token.pop(existing.token, None)
         effective_ticket_id = (
             ticket_id if ticket_id is not None else (existing.ticket_id if existing else None)
         )
@@ -195,9 +197,21 @@ class ModelGatewayProxy:
                 return
 
             if method == "POST" and path == "/v1/chat/completions":
-                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                try:
+                    payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    await self._send_json(writer, 400, {"error": f"Invalid JSON payload: {exc}"})
+                    return
+                if not isinstance(payload, dict):
+                    await self._send_json(writer, 400, {"error": "JSON body must be an object"})
+                    return
                 messages = payload.get("messages", [])
-                temperature = float(payload.get("temperature", 0.0))
+                raw_temp = payload.get("temperature", 0.0)
+                try:
+                    temperature = 0.0 if raw_temp is None else float(raw_temp)
+                except (TypeError, ValueError):
+                    await self._send_json(writer, 400, {"error": "Invalid temperature value"})
+                    return
                 response_format = payload.get("response_format")
                 stream = bool(payload.get("stream", False))
 
@@ -210,6 +224,7 @@ class ModelGatewayProxy:
                     if routing.ticket_id
                     else nullcontext()
                 )
+                sse_headers_sent = False
                 try:
                     with tel_cm:
                         if stream:
@@ -225,6 +240,7 @@ class ModelGatewayProxy:
                                 response_format=response_format,
                             )
                             self._last_metadata[routing.session_id] = metadata
+                            sse_headers_sent = True
                             await self._send_sse_stream(writer, chunk_iter)
                         else:
                             response_json, metadata = await self.model_registry.achat_completion(
@@ -238,7 +254,8 @@ class ModelGatewayProxy:
                             self._last_metadata[routing.session_id] = metadata
                             await self._send_json(writer, 200, response_json)
                 except Exception as exc:
-                    await self._send_json(writer, 502, {"error": str(exc)})
+                    if not sse_headers_sent:
+                        await self._send_json(writer, 502, {"error": str(exc)})
                 return
 
             await self._send_json(writer, 404, {"error": f"Unknown route: {method} {path}"})
@@ -262,21 +279,34 @@ class ModelGatewayProxy:
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n"
         ).encode("latin-1")
-        writer.write(head)
-        await writer.drain()
+        try:
+            writer.write(head)
+            await writer.drain()
+        except (ConnectionError, OSError):
+            return
 
+        client_gone = False
         try:
             async for chunk in chunk_iter:
                 frame = f"data: {json.dumps(chunk)}\n\n".encode()
                 writer.write(frame)
                 await writer.drain()
+        except (ConnectionError, OSError):
+            client_gone = True
         except Exception as exc:
-            err_frame = f"data: {json.dumps({'error': str(exc)})}\n\n".encode()
-            writer.write(err_frame)
-            await writer.drain()
+            try:
+                err_frame = f"data: {json.dumps({'error': str(exc)})}\n\n".encode()
+                writer.write(err_frame)
+                await writer.drain()
+            except (ConnectionError, OSError):
+                client_gone = True
         finally:
-            writer.write(b"data: [DONE]\n\n")
-            await writer.drain()
+            if not client_gone:
+                try:
+                    writer.write(b"data: [DONE]\n\n")
+                    await writer.drain()
+                except (ConnectionError, OSError):
+                    pass
 
     @staticmethod
     async def _send_sse_completion(
@@ -323,6 +353,7 @@ class ModelGatewayProxy:
             414: "URI Too Long",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
+            501: "Not Implemented",
             502: "Bad Gateway",
         }
         reason = reasons.get(status_code, "Unknown")

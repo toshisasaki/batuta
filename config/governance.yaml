@@ -42,6 +42,7 @@ control_server:
   port: 8765
   auth_token_env: "BATUTA_CONTROL_TOKEN"
   require_signed_reviewer_tokens: false
+  trust_proxy_headers: false
 
 telemetry:
   jsonl_path: null

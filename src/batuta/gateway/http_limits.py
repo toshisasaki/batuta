@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 DEFAULT_HEADER_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_BODY_TIMEOUT_SECONDS: float = 30.0
@@ -17,6 +18,24 @@ class HttpRequestLimitError(Exception):
         super().__init__(message)
 
 
+async def _read_line_with_deadline(
+    reader: asyncio.StreamReader,
+    deadline: float,
+    *,
+    overrun_status: int,
+    overrun_message: str,
+) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HttpRequestLimitError(408, "Request header timeout")
+    try:
+        return await asyncio.wait_for(reader.readline(), timeout=remaining)
+    except TimeoutError as exc:
+        raise HttpRequestLimitError(408, "Request header timeout") from exc
+    except ValueError as exc:
+        raise HttpRequestLimitError(overrun_status, overrun_message) from exc
+
+
 async def read_bounded_http_request(
     reader: asyncio.StreamReader,
     *,
@@ -27,11 +46,14 @@ async def read_bounded_http_request(
     max_header_line_bytes: int = DEFAULT_MAX_HEADER_LINE_BYTES,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> tuple[str, str, dict[str, str], bytes] | None:
-    """Reads an HTTP/1.1 request with strict timeout, header count/size, and body caps."""
-    try:
-        req_line = await asyncio.wait_for(reader.readline(), timeout=header_timeout_seconds)
-    except TimeoutError as exc:
-        raise HttpRequestLimitError(408, "Request header timeout") from exc
+    """Reads an HTTP/1.1 request with strict cumulative timeout, header, and body bounds."""
+    header_deadline = time.monotonic() + max(0.01, float(header_timeout_seconds))
+    req_line = await _read_line_with_deadline(
+        reader,
+        header_deadline,
+        overrun_status=414,
+        overrun_message="Request line exceeds maximum length",
+    )
 
     if not req_line:
         return None
@@ -47,10 +69,12 @@ async def read_bounded_http_request(
     headers: dict[str, str] = {}
     header_count = 0
     while True:
-        try:
-            line = await asyncio.wait_for(reader.readline(), timeout=header_timeout_seconds)
-        except TimeoutError as exc:
-            raise HttpRequestLimitError(408, "Request header timeout") from exc
+        line = await _read_line_with_deadline(
+            reader,
+            header_deadline,
+            overrun_status=431,
+            overrun_message="HTTP header line exceeds maximum length",
+        )
         if not line or line in (b"\r\n", b"\n"):
             break
         header_count += 1
@@ -59,17 +83,30 @@ async def read_bounded_http_request(
         if len(line) > max_header_line_bytes:
             raise HttpRequestLimitError(431, "HTTP header line exceeds maximum length")
         decoded = line.decode("latin-1").strip()
-        if ":" in decoded:
-            k, v = decoded.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+        if ":" not in decoded:
+            raise HttpRequestLimitError(400, "Malformed HTTP header line")
+        k, v = decoded.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if not key:
+            raise HttpRequestLimitError(400, "Empty HTTP header name")
+        if key == "content-length" and "content-length" in headers:
+            raise HttpRequestLimitError(400, "Duplicate Content-Length header")
+        if key == "cookie" and "cookie" in headers:
+            headers[key] = f"{headers[key]}; {val}"
+        else:
+            headers[key] = val
+
+    transfer_encoding = headers.get("transfer-encoding", "").strip().lower()
+    if transfer_encoding and transfer_encoding != "identity":
+        raise HttpRequestLimitError(
+            501, "Transfer-Encoding is not supported; supply Content-Length"
+        )
 
     raw_len = headers.get("content-length", "0").strip() or "0"
-    try:
-        content_length = int(raw_len)
-    except ValueError as exc:
-        raise HttpRequestLimitError(400, "Invalid Content-Length header") from exc
-    if content_length < 0:
-        raise HttpRequestLimitError(400, "Negative Content-Length header")
+    if not raw_len.isascii() or not raw_len.isdigit():
+        raise HttpRequestLimitError(400, "Invalid Content-Length header")
+    content_length = int(raw_len)
     if content_length > max_body_bytes:
         raise HttpRequestLimitError(
             413, f"Request body exceeds maximum allowed size ({max_body_bytes} bytes)"

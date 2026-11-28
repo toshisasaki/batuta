@@ -773,6 +773,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     auth_token=args.auth_token,
                     github_sync=gh_sync,
                     require_signed_reviewer_tokens=gov_cfg.control_server.require_signed_reviewer_tokens,
+                    trust_proxy_headers=gov_cfg.control_server.trust_proxy_headers,
                 ) as server:
                     effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
                     if effective_pg_dsn:

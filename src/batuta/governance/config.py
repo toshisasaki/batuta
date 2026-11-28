@@ -58,6 +58,7 @@ class ControlServerConfig(BaseModel):
     port: int = 8765
     auth_token_env: str = "BATUTA_CONTROL_TOKEN"
     require_signed_reviewer_tokens: bool = False
+    trust_proxy_headers: bool = False
 
 
 class TelemetryExportConfig(BaseModel):

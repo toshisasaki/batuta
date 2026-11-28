@@ -26,6 +26,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) {
+    return;
+  }
   if (
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/sse") ||
@@ -38,11 +41,13 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(event.request)
         .then((resp) => {
-          const copy = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+          }
           return resp;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => caches.match("/"))
     );
     return;
   }
@@ -74,8 +79,7 @@ self.addEventListener("notificationclick", (event) => {
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ("focus" in client) {
-          client.navigate(targetUrl);
-          return client.focus();
+          return client.navigate(targetUrl).then((navigated) => (navigated || client).focus());
         }
       }
       return self.clients.openWindow(targetUrl);

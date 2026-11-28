@@ -253,3 +253,58 @@ async def test_coding_harness_wires_ticket_telemetry_and_circuit_breaker_through
         usage = telemetry.get_ticket_usage("MET-1")
         assert usage.total_tokens == 60
         assert usage.span_count == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_revokes_previous_token_on_rotation_and_handles_null_temperature(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    registry = ModelRegistry("config/models.yaml")
+
+    async def fake_acompletion(**kwargs):
+        return {
+            "id": "chatcmpl-rot-1",
+            "object": "chat.completion",
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"total_tokens": 5},
+        }
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    async with ModelGatewayProxy(registry, socket_dir=None, tcp_port=0) as proxy:
+        assert proxy.bound_tcp_port is not None
+        tok1 = proxy.set_session_routing("sess-rot", rank=2, token="tok-first")
+        tok2 = proxy.set_session_routing("sess-rot", rank=2, token="tok-second")
+        assert tok1 == "tok-first" and tok2 == "tok-second"
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy.bound_tcp_port}") as client:
+            # Rotated-out token is immediately rejected
+            r_old = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {tok1}"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r_old.status_code == 401
+
+            # Active token with temperature=null succeeds; malformed JSON returns 400
+            r_new = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {tok2}"},
+                json={"messages": [{"role": "user", "content": "hi"}], "temperature": None},
+            )
+            assert r_new.status_code == 200
+
+            r_bad = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {tok2}", "Content-Type": "application/json"},
+                content=b"{bad-json",
+            )
+            assert r_bad.status_code == 400
