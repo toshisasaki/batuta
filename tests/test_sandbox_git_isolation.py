@@ -149,17 +149,14 @@ def test_docker_sandbox_sets_gotmpdir_and_supports_host_uid_mapping(tmp_path: Pa
     assert "GOTMPDIR=/home/batuta/.cache/go-tmp" in cmd
     assert "CARGO_TARGET_DIR=/home/batuta/.cache/cargo-target" in cmd
 
-    # Configure user="host" and verify uid/gid align across --user and /home/batuta tmpfs
+    # Configure user="host" and verify --user aligns while /home/batuta tmpfs is Docker+Podman safe
     mgr.config["drivers"]["docker"]["user"] = "host"
     host_cmd = mgr.build_command(session, ["pytest"])
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         expected_uid = str(os.getuid())
         expected_gid = str(os.getgid())
         assert f"--user={expected_uid}:{expected_gid}" in host_cmd
-        assert (
-            f"--tmpfs=/home/batuta:rw,nosuid,size=512m,uid={expected_uid},gid={expected_gid}"
-            in host_cmd
-        )
+        assert "--tmpfs=/home/batuta:rw,nosuid,size=512m,mode=1777" in host_cmd
 
 
 def test_zero_unsanitized_host_git_c_invocations_in_source() -> None:

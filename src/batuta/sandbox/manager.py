@@ -261,7 +261,7 @@ class SandboxManager:
         if session.driver == "docker":
             engine = resolve_container_runtime_binary()
             runtime = self._resolve_docker_runtime()
-            user_arg, uid_s, gid_s = self._resolve_docker_user(driver_cfg)
+            user_arg, _, _ = self._resolve_docker_user(driver_cfg)
             cpus = str(resources.get("cpus", 2.0))
             memory = str(resources.get("memory", "4g"))
             pids_limit = str(resources.get("pids_limit", 256))
@@ -281,7 +281,7 @@ class SandboxManager:
                 f"--memory-swap={memory}",
                 f"--pids-limit={pids_limit}",
                 "--tmpfs=/tmp:rw,noexec,nosuid,size=512m",
-                f"--tmpfs=/home/batuta:rw,nosuid,size=512m,uid={uid_s},gid={gid_s}",
+                "--tmpfs=/home/batuta:rw,nosuid,size=512m,mode=1777",
                 "-e",
                 "HOME=/home/batuta",
                 "-e",

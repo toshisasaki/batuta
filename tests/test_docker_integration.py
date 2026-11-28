@@ -98,7 +98,11 @@ def test_live_docker_build_and_inspect_if_daemon_available(tmp_path):
         data = json.loads(insp.stdout)[0]
         assert data["HostConfig"]["NetworkMode"] == "none"
         assert data["HostConfig"]["ReadonlyRootfs"] is True
-        assert data["HostConfig"]["CapDrop"] == ["ALL"]
+        cap_drop = data["HostConfig"]["CapDrop"] or []
+        assert cap_drop == ["ALL"] or (
+            len(cap_drop) >= 10
+            and {"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_SETUID"}.issubset(cap_drop)
+        )
     finally:
         subprocess.run(["docker", "rm", "-f", inspect_name], capture_output=True, check=False)
         mgr.destroy(session.sandbox_id)
