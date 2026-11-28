@@ -132,7 +132,29 @@
     .diff-add { color: #4ade80; display: block; }
     .diff-del { color: #f87171; display: block; }
     .diff-hunk { color: #38bdf8; display: block; }
+    .diff-file { color: #fde68a; font-weight: 700; display: block; margin-top: 6px; }
     .diff-ctx { color: #cbd5e1; display: block; }
+    .diff-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .diff-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 4px; }
+    .chip {
+      background: var(--card); color: var(--accent); border: 1px solid var(--border);
+      border-radius: 999px; padding: 3px 9px; font-size: 0.76rem; font-family: ui-monospace, monospace;
+      cursor: pointer;
+    }
+    .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .filter-bar input[type="search"] { flex: 1; min-width: 200px; }
+    .pill-btn {
+      background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 999px; padding: 5px 11px; font-size: 0.78rem;
+    }
+    .pill-btn.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+    .budget-track { width: 100%; height: 10px; background: var(--card-2); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .budget-fill { height: 100%; background: var(--ok); transition: width 0.25s ease; }
+    .budget-fill.warn { background: var(--warn); }
+    .budget-fill.danger { background: var(--danger); }
+    .gate-pills { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
+    .gate-pass { background: rgba(34, 197, 94, 0.2); color: var(--ok); border: 1px solid var(--ok); }
+    .gate-fail { background: rgba(239, 68, 68, 0.2); color: var(--danger); border: 1px solid var(--danger); }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.86rem; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -282,6 +304,9 @@
     let sseRetryTimer = null;
     let activeTab = "approvals";
     let pendingConfirmKey = null;
+    let cachedDiffByTicket = {};
+    let cachedBacklogState = { activeWorkers: [], queue: [], query: "", trackFilter: "ALL" };
+    let cachedKnowledgeState = { active: [], suspect: [], quarantined: [], query: "", stateFilter: "REVIEWABLE" };
 
     function applyTheme(theme) {
       document.documentElement.setAttribute("data-theme", theme);
@@ -362,18 +387,49 @@
       }
     }
 
-    function renderUnifiedDiff(diffText) {
+    function copyDiffText(ticketId) {
+      const text = cachedDiffByTicket[ticketId] || "";
+      if (!text) {
+        showToast("No diff text to copy", "warn");
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text)
+          .then(() => showToast("Diff copied to clipboard", "ok"))
+          .catch(() => showToast("Clipboard copy failed", "error"));
+      }
+    }
+
+    function jumpToDiffFile(anchorId) {
+      const target = document.getElementById(anchorId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function renderUnifiedDiff(diffText, ticketKey = "diff") {
       if (!diffText || !diffText.trim()) {
         return '<div class="muted">No workspace diff captured yet.</div>';
       }
+      const files = [];
+      const safeKey = String(ticketKey).replace(/[^A-Za-z0-9_-]/g, "_");
+      let fileIdx = 0;
       const lines = diffText.split("\n").map(line => {
+        if (line.startsWith("diff --git ")) {
+          const parts = line.split(" ");
+          const label = (parts[3] || parts[2] || `file-${fileIdx}`).replace(/^b\//, "");
+          const anchorId = `df-${safeKey}-${fileIdx++}`;
+          files.push({ label, anchorId });
+          return `<span id="${anchorId}" class="diff-file">${esc(line)}</span>`;
+        }
         let cls = "diff-ctx";
         if (line.startsWith("@@")) cls = "diff-hunk";
         else if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-add";
         else if (line.startsWith("-") && !line.startsWith("---")) cls = "diff-del";
         return `<span class="${cls}">${esc(line)}</span>`;
       }).join("");
-      return `<pre class="diff-pre">${lines}</pre>`;
+      const chips = files.length > 1
+        ? `<div class="diff-chips">${files.map(f => `<button type="button" class="chip" data-anchor="${esc(f.anchorId)}" onclick="jumpToDiffFile(this.dataset.anchor)">${esc(f.label)}</button>`).join("")}</div>`
+        : "";
+      return `${chips}<pre class="diff-pre">${lines}</pre>`;
     }
 
     async function loadOverviewBadges() {
@@ -483,8 +539,17 @@
       drawer.innerHTML = '<div class="muted">Loading diff &amp; specification...</div>';
       try {
         const b = await api(`/api/v1/tickets/${encodeURIComponent(ticketId)}/audit-bundle`);
+        cachedDiffByTicket[ticketId] = b.git_diff || "";
         const spec = b.implementation_spec || {};
         const tp = b.test_plan || {};
+        const gates = (b.verification_report && b.verification_report.gate_results) || [];
+        const gateHtml = gates.length
+          ? `<div class="gate-pills">${gates.map(g => `<span class="badge ${g.passed ? "gate-pass" : "gate-fail"}">${esc(g.gate_name)}: ${g.passed ? "PASS" : "FAIL"}</span>`).join("")}</div>`
+          : "";
+        const review = b.peer_review_result;
+        const reviewHtml = review
+          ? `<div class="muted" style="margin-bottom:8px;"><strong>Peer Review:</strong> ${review.approved ? "Approved" : "Rejected"}${review.vetoed ? " (Vetoed)" : ""}</div>`
+          : "";
         const plans = (spec.file_plans || [])
           .map(fp => `<li><code>${esc(fp.action)}</code> <code>${esc(fp.file_path)}</code>: ${esc(fp.responsibilities)}</li>`)
           .join("");
@@ -495,7 +560,12 @@
           .map(c => `<li>${esc(c)}</li>`)
           .join("");
         drawer.innerHTML = `
-          <div><strong>Unified Git Diff</strong>${renderUnifiedDiff(b.git_diff)}</div>
+          ${gateHtml}${reviewHtml}
+          <div class="diff-toolbar">
+            <strong>Unified Git Diff</strong>
+            <button type="button" class="btn-secondary btn-sm" data-copy-ticket="${esc(ticketId)}" onclick="copyDiffText(this.dataset.copyTicket)">Copy Diff</button>
+          </div>
+          ${renderUnifiedDiff(b.git_diff, ticketId)}
           ${plans ? `<div style="margin-top:10px;"><strong>File Plans</strong><ul>${plans}</ul></div>` : ""}
           ${steps ? `<div style="margin-top:10px;"><strong>Implementation Steps</strong><ol>${steps}</ol></div>` : ""}
           ${criteria ? `<div style="margin-top:10px;"><strong>Acceptance Criteria</strong><ul>${criteria}</ul></div>` : ""}
@@ -630,37 +700,77 @@
       }
     }
 
+    function setBacklogFilter(track) {
+      cachedBacklogState.trackFilter = track;
+      renderBacklogView();
+    }
+
+    function setBacklogSearch(val) {
+      cachedBacklogState.query = val;
+      renderBacklogView();
+    }
+
+    function renderBacklogView() {
+      const el = document.getElementById("panel-backlog");
+      const { activeWorkers, queue, query, trackFilter } = cachedBacklogState;
+      const q = (query || "").trim().toLowerCase();
+      const filtered = queue.filter(t => {
+        if (trackFilter !== "ALL" && t.track !== trackFilter) return false;
+        if (!q) return true;
+        return (`${t.ticket_id} ${t.title} ${t.description}`).toLowerCase().includes(q);
+      });
+
+      const workersCard = `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <strong>Active Workers (${activeWorkers.length} running) &middot; Queue (${queue.length} waiting)</strong>
+            <button class="btn-warn btn-sm" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
+          </div>
+          <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
+          ${activeWorkers.length ? activeWorkers.map(w => `
+            <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--card-2);border:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div><strong>${esc(w.ticket_id)}</strong>: ${esc(w.title)} <span class="muted">(${esc(w.claimed_by || "worker")})</span></div>
+              <span class="badge track-${esc(w.track)}">${esc(w.track)}</span>
+            </div>
+          `).join("") : '<div class="muted" style="margin-top:6px;">No active workers executing right now.</div>'}
+        </div>
+      `;
+
+      const filterBar = `
+        <div class="filter-bar">
+          <input id="backlogSearch" type="search" placeholder="Filter backlog by ticket, title, or description (/)" value="${esc(query)}" oninput="setBacklogSearch(this.value)" />
+          <button type="button" class="pill-btn ${trackFilter === "ALL" ? "active" : ""}" onclick="setBacklogFilter('ALL')">All (${queue.length})</button>
+          <button type="button" class="pill-btn ${trackFilter === "TRACK_A_FEATURE" ? "active" : ""}" onclick="setBacklogFilter('TRACK_A_FEATURE')">Track A</button>
+          <button type="button" class="pill-btn ${trackFilter === "TRACK_B_BUG" ? "active" : ""}" onclick="setBacklogFilter('TRACK_B_BUG')">Track B</button>
+        </div>
+      `;
+
+      const listHtml = filtered.length
+        ? filtered.map(t => `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong>${esc(t.ticket_id)}: ${esc(t.title)}</strong>
+                <div>
+                  <span class="badge track-${esc(t.track)}">${esc(t.track)}</span>
+                  <span class="badge">P${esc(t.priority_score)}</span>
+                  <span class="badge">${esc(t.status)}</span>
+                </div>
+              </div>
+              <p class="muted" style="margin-bottom:0;">${esc(t.description)}</p>
+            </div>
+          `).join("")
+        : `<div class="card muted">${queue.length ? "No backlog tickets match your filter." : 'Backlog queue is currently empty. <button type="button" class="btn-primary btn-sm" style="margin-left:8px;" onclick="showTab(\'inject\')">Inject a Feature</button>'}</div>`;
+
+      el.innerHTML = workersCard + filterBar + listHtml;
+    }
+
     async function loadBacklog() {
       const el = document.getElementById("panel-backlog");
       try {
-        const data = await api("/api/v1/backlog");
-        const queue = data.queue || [];
-        const controls = `
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-              <strong>Dual-Track Backlog Queue (${queue.length} queued)</strong>
-              <button class="btn-warn" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
-            </div>
-            <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
-          </div>
-        `;
-        if (!queue.length) {
-          el.innerHTML = controls + '<div class="card muted">Backlog queue is currently empty.</div>';
-          return;
-        }
-        el.innerHTML = controls + queue.map(t => `
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong>${esc(t.ticket_id)}: ${esc(t.title)}</strong>
-              <div>
-                <span class="badge track-${esc(t.track)}">${esc(t.track)}</span>
-                <span class="badge">P${esc(t.priority_score)}</span>
-                <span class="badge">${esc(t.status)}</span>
-              </div>
-            </div>
-            <p class="muted">${esc(t.description)}</p>
-          </div>
-        `).join("");
+        const [data, ov] = await Promise.all([api("/api/v1/backlog"), loadOverviewBadges()]);
+        cachedBacklogState.queue = data.queue || [];
+        cachedBacklogState.activeWorkers = (ov && ov.active_workers) || [];
+        renderBacklogView();
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
       }
@@ -715,9 +825,14 @@
             </div>
           </div>
         ` : "";
+        const daily = Number(m.daily_cost_usd || 0);
+        const totalCost = Number(m.total_cost_usd || 0);
+        const pct = Math.min(100, Math.round((daily / 50) * 100));
+        const barCls = pct >= 85 ? "danger" : (pct >= 60 ? "warn" : "");
         el.innerHTML = `<div class="grid">
           <div class="metric"><div class="label">Total Tokens</div><div class="val">${esc(m.total_tokens)}</div></div>
-          <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${esc(Number(m.daily_cost_usd).toFixed(4))}</div></div>
+          <div class="metric"><div class="label">Daily Spend (USD)</div><div class="val">$${esc(daily.toFixed(4))}</div><div class="budget-track"><div class="budget-fill ${barCls}" style="width:${pct}%"></div></div></div>
+          <div class="metric"><div class="label">Lifetime Spend (USD)</div><div class="val">$${esc(totalCost.toFixed(4))}</div></div>
           <div class="metric"><div class="label">Tokens Saved (Hydration)</div><div class="val">${esc(m.estimated_tokens_saved_by_hydration)}</div></div>
           <div class="metric"><div class="label">Verification Pass Rate</div><div class="val">${esc((m.verification_pass_rate * 100).toFixed(1))}%</div></div>
           <div class="metric"><div class="label">Avg Debate Turns</div><div class="val">${esc(m.debate_average_turns)}</div></div>
@@ -727,30 +842,73 @@
       }
     }
 
+    function setKnowledgeFilter(stateFilter) {
+      cachedKnowledgeState.stateFilter = stateFilter;
+      renderKnowledgeView();
+    }
+
+    function setKnowledgeSearch(val) {
+      cachedKnowledgeState.query = val;
+      renderKnowledgeView();
+    }
+
+    function renderKnowledgeView() {
+      const el = document.getElementById("panel-knowledge");
+      const { active, suspect, quarantined, query, stateFilter } = cachedKnowledgeState;
+      const reviewable = [...suspect, ...quarantined];
+      const pool = stateFilter === "ACTIVE" ? active : (stateFilter === "ALL" ? [...reviewable, ...active] : reviewable);
+      const q = (query || "").trim().toLowerCase();
+      const filtered = pool.filter(e => {
+        if (!q) return true;
+        return [e.entry_id || "", e.category || "", e.content || "", (e.target_files || []).join(" ")].join(" ").toLowerCase().includes(q);
+      });
+
+      const bar = `
+        <div class="filter-bar">
+          <input id="knowledgeSearch" type="search" placeholder="Search knowledge entries by ID, file, or content (/)" value="${esc(query)}" oninput="setKnowledgeSearch(this.value)" />
+          <button type="button" class="pill-btn ${stateFilter === "REVIEWABLE" ? "active" : ""}" onclick="setKnowledgeFilter('REVIEWABLE')">Needs Review (${reviewable.length})</button>
+          <button type="button" class="pill-btn ${stateFilter === "ACTIVE" ? "active" : ""}" onclick="setKnowledgeFilter('ACTIVE')">Active (${active.length})</button>
+          <button type="button" class="pill-btn ${stateFilter === "ALL" ? "active" : ""}" onclick="setKnowledgeFilter('ALL')">All (${reviewable.length + active.length})</button>
+        </div>
+      `;
+
+      if (!filtered.length) {
+        el.innerHTML = bar + `<div class="card muted">${stateFilter === "REVIEWABLE" && !q ? "All knowledge entries are healthy." : "No matching knowledge entries."}</div>`;
+        return;
+      }
+      el.innerHTML = bar + filtered.map(e => {
+        const eid = esc(e.entry_id);
+        const files = (e.target_files || []).map(f => `<code>${esc(f)}</code>`).join(" ");
+        return `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>${eid}</strong>
+              <div>
+                ${e.category ? `<span class="badge">${esc(e.category)}</span>` : ""}
+                <span class="badge">${esc(e.state)}</span>
+              </div>
+            </div>
+            <p>${esc(e.content)}</p>
+            ${files ? `<div class="muted" style="margin-bottom:8px;">Files: ${files}</div>` : ""}
+            <div class="actions">
+              <button class="btn-ok btn-sm" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE',this)">Validate</button>
+              <button class="btn-warn btn-sm" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE',this)">Quarantine</button>
+              <button class="btn-danger btn-sm" data-entry="${eid}" data-confirm-key="prune:${eid}" onclick="confirmOrRun('prune:${eid}', this, 'Confirm Prune?', () => reviewKnowledge(this.dataset.entry,'PRUNE',this))">Prune</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
     async function loadKnowledge() {
       const el = document.getElementById("panel-knowledge");
       try {
         const k = await api("/api/v1/knowledge/status");
-        const reviewable = [...(k.suspect || []), ...(k.quarantined || [])];
-        setTabBadge("badge-knowledge", reviewable.length, false);
-        if (!reviewable.length) {
-          el.innerHTML = '<div class="card muted">All knowledge entries are healthy.</div>';
-          return;
-        }
-        el.innerHTML = reviewable.map(e => {
-          const eid = esc(e.entry_id);
-          return `
-            <div class="card">
-              <strong>${eid}</strong> <span class="badge">${esc(e.state)}</span>
-              <p>${esc(e.content)}</p>
-              <div class="actions">
-                <button class="btn-ok" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE',this)">Validate</button>
-                <button class="btn-warn" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE',this)">Quarantine</button>
-                <button class="btn-danger" data-entry="${eid}" data-confirm-key="prune:${eid}" onclick="confirmOrRun('prune:${eid}', this, 'Confirm Prune?', () => reviewKnowledge(this.dataset.entry,'PRUNE',this))">Prune</button>
-              </div>
-            </div>
-          `;
-        }).join("");
+        cachedKnowledgeState.active = k.active || [];
+        cachedKnowledgeState.suspect = k.suspect || [];
+        cachedKnowledgeState.quarantined = k.quarantined || [];
+        setTabBadge("badge-knowledge", cachedKnowledgeState.suspect.length + cachedKnowledgeState.quarantined.length, false);
+        renderKnowledgeView();
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
       }

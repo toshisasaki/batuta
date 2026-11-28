@@ -162,6 +162,19 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
     assert "&quot;" in html_text
     assert "&#39;" in html_text
     assert "readJsonSafe" in html_text
+    for ux_marker in (
+        "authGate",
+        "toggleTheme",
+        "confirmOrRun",
+        "showToast",
+        "copyDiffText",
+        "backlogSearch",
+        "knowledgeSearch",
+        "active_workers",
+        "/api/v1/overview",
+        "/icon.svg",
+    ):
+        assert ux_marker in html_text
 
     sw_bytes, _ = load_static_asset("sw.js")
     sw_text = sw_bytes.decode("utf-8")
