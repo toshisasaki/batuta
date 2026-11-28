@@ -213,3 +213,33 @@ def test_friendly_error_panel_hides_traceback_unless_verbose(tmp_path: Path, cap
 
     with pytest.raises(FileNotFoundError):
         main(["-v", "run", "--task-file", str(missing_task), "--dry-run"])
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh", "fish", "powershell"])
+def test_shell_completion_generator_covers_subcommands_and_flags(shell: str, capsys) -> None:
+    rc = main(["completion", shell])
+    assert rc == 0
+    script = capsys.readouterr().out
+    flag_markers = (
+        ("-l 'with-worker'", "-l 'open'", "-l 'format'")
+        if shell == "fish"
+        else ("--with-worker", "--open", "--format")
+    )
+    for expected in (
+        "setup",
+        "approve",
+        "config",
+        "completion",
+        "serve",
+        "doctor",
+        "fix",
+        "sandbox",
+        "token",
+        *flag_markers,
+        "show",
+        "build",
+        "inspect",
+        "issue",
+        "revoke",
+    ):
+        assert expected in script, f"Expected {expected!r} in {shell} completion script"

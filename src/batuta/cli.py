@@ -27,6 +27,7 @@ from batuta.backlog.scheduler import (
     run_worker_loop,
 )
 from batuta.benchmark.runner import BenchmarkSuiteRunner
+from batuta.cli_completion import generate_completion_script
 from batuta.cli_diagnostics import (
     collect_pending_interrupts_detailed,
     detect_default_reviewer,
@@ -1029,6 +1030,11 @@ def _cmd_config(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_completion(args: argparse.Namespace) -> int:
+    print(generate_completion_script(build_parser(), args.shell), end="")
+    return 0
+
+
 async def _cmd_fix(args: argparse.Namespace) -> int:
     prompt_text = args.prompt.strip()
     ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
@@ -1562,6 +1568,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_storage_args(gc_p, checkpoints=True, backlog=True, telemetry=True, audit=True)
     gc_p.add_argument("--dry-run", action="store_true")
     gc_p.add_argument("--format", choices=["text", "json"], default="json")
+
+    comp_p = _add_cmd(
+        "completion",
+        "Generate shell completion script (bash, zsh, fish, or powershell)",
+        _cmd_completion,
+    )
+    comp_p.add_argument("shell", choices=["bash", "zsh", "fish", "powershell"])
 
     return parser
 
