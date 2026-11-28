@@ -1,5 +1,5 @@
-const CACHE_NAME = "batuta-pwa-v2";
-const SHELL_URLS = ["/", "/manifest.webmanifest"];
+const CACHE_NAME = "batuta-pwa-v3";
+const SHELL_URLS = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

@@ -383,6 +383,7 @@ class BatutaControlHttpServer:
                 "/": "index.html",
                 "/manifest.webmanifest": "manifest.webmanifest",
                 "/sw.js": "sw.js",
+                "/icon.svg": "icon.svg",
             }
             if method == "GET" and path in static_assets:
                 data, ctype = load_static_asset(static_assets[path])
@@ -610,6 +611,10 @@ class BatutaControlHttpServer:
                     f"workflow://tickets/{audit_ticket_id}/audit-bundle"
                 )
                 await self._send_json(writer, 200, bundle)
+                return
+
+            if method == "GET" and path == "/api/v1/overview":
+                await self._send_json(writer, 200, await self.service.aget_overview())
                 return
 
             if method == "GET" and path == "/api/v1/approvals":

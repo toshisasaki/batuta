@@ -7,6 +7,7 @@ from typing import Any, Literal
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from batuta import __version__ as BATUTA_VERSION
 from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.backlog.store import BacklogStore
 from batuta.governance.audit_log import GovernanceAuditLog
@@ -272,6 +273,39 @@ class BatutaControlService:
 
         results = await asyncio.gather(*(_check(tid) for tid in thread_ids))
         return [payload for payload in results if payload is not None]
+
+    async def aget_overview(self) -> dict[str, Any]:
+        """Returns lightweight dashboard badge counts, active workers, and budget snapshot."""
+        pending = await self._acollect_pending_approvals()
+
+        def _sync_summary() -> dict[str, Any]:
+            active_all = self.backlog_store.list_active_for_dedup()
+            active_workers = [
+                t.model_dump(exclude={"embedding"}) for t in active_all if t.status == "IN_PROGRESS"
+            ]
+            queued_count = sum(1 for t in active_all if t.status in ("QUEUED", "PAUSED_PREEMPTED"))
+            active_k = sum(1 for e in self.knowledge_store.entries.values() if e.state == "ACTIVE")
+            suspect_k = sum(
+                1 for e in self.knowledge_store.entries.values() if e.state == "SUSPECT"
+            )
+            quarantined_k = len(self.knowledge_store.quarantined)
+            metrics = self.telemetry_store.get_dashboard_metrics()
+            return {
+                "active_workers": active_workers,
+                "active_workers_count": len(active_workers),
+                "queued_backlog_count": queued_count,
+                "knowledge_active_count": active_k,
+                "knowledge_review_count": suspect_k + quarantined_k,
+                "daily_cost_usd": metrics.daily_cost_usd,
+                "total_tokens": metrics.total_tokens,
+            }
+
+        summary = await asyncio.to_thread(_sync_summary)
+        return {
+            "server_version": BATUTA_VERSION,
+            "pending_approvals_count": len(pending),
+            **summary,
+        }
 
     async def aread_resource(self, uri: str) -> dict[str, Any]:
         """Async resource reader compatible with async-only checkpointers like AsyncPostgresSaver."""

@@ -100,19 +100,32 @@ async def test_http_server_serves_pwa_shell_and_enforces_bearer_auth_on_control_
             assert (await client.get("/")).status_code == 200
             manifest = await client.get("/manifest.webmanifest")
             assert manifest.status_code == 200
-            assert manifest.json()["short_name"] == "Batuta"
+            manifest_json = manifest.json()
+            assert manifest_json["short_name"] == "Batuta"
+            assert any(ic.get("src") == "/icon.svg" for ic in manifest_json.get("icons", []))
+            icon_resp = await client.get("/icon.svg")
+            assert icon_resp.status_code == 200
+            assert "image/svg+xml" in icon_resp.headers["content-type"]
+            assert "<svg" in icon_resp.text
             sw = await client.get("/sw.js")
             assert sw.status_code == 200
             assert "notificationclick" in sw.text
 
             # Unauthenticated control APIs -> 401
             assert (await client.get("/api/v1/approvals")).status_code == 401
+            assert (await client.get("/api/v1/overview")).status_code == 401
             assert (
                 await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
             ).status_code == 401
 
             # Authenticated control APIs -> 200
             auth = {"Authorization": "Bearer secret-tok"}
+            overview_resp = await client.get("/api/v1/overview", headers=auth)
+            assert overview_resp.status_code == 200
+            ov = overview_resp.json()
+            assert ov["knowledge_review_count"] == 1
+            assert ov["pending_approvals_count"] == 0
+            assert "server_version" in ov
             assert (await client.get("/api/v1/approvals", headers=auth)).status_code == 200
             assert (await client.get("/api/v1/telemetry/summary", headers=auth)).status_code == 200
             feat = await client.post(

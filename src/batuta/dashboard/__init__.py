@@ -7,6 +7,7 @@ _MIME_TYPES: dict[str, str] = {
     "index.html": "text/html; charset=utf-8",
     "manifest.webmanifest": "application/manifest+json; charset=utf-8",
     "sw.js": "application/javascript; charset=utf-8",
+    "icon.svg": "image/svg+xml; charset=utf-8",
 }
 
 

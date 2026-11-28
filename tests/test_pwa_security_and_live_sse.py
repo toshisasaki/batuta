@@ -165,7 +165,8 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
 
     sw_bytes, _ = load_static_asset("sw.js")
     sw_text = sw_bytes.decode("utf-8")
-    assert "batuta-pwa-v2" in sw_text
+    assert "batuta-pwa-v3" in sw_text
+    assert "/icon.svg" in sw_text
     assert "resp && resp.ok" in sw_text
     assert "url.origin !== self.location.origin" in sw_text
     assert '"/sse"' in sw_text
