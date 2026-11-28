@@ -126,3 +126,56 @@ def test_serve_localhost_auto_token_and_non_loopback_guard(monkeypatch, capsys) 
     parsed = build_parser().parse_args(["serve", "--open", "--with-worker"])
     assert parsed.open is True
     assert parsed.with_worker is True
+
+
+def test_deepseek_provider_routing_doctor_and_setup_preset(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from batuta.cli_diagnostics import run_doctor
+
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-b", "main"], check=True)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("BATUTA_CONTROL_TOKEN", raising=False)
+
+    # 1. Interactive setup with preset=deepseek writes valid provider: deepseek config & .env
+    answers = iter(["deepseek", "python", "ds-test-key", "y", "n"])
+    report = run_interactive_init(
+        tmp_path,
+        input_fn=lambda _prompt: next(answers),
+        output_fn=lambda _msg: None,
+    )
+    assert report["preset"] == "deepseek"
+    models_path = tmp_path / ".batuta" / "config" / "models.yaml"
+    registry = ModelRegistry(models_path)
+    assert registry.max_rank == 3
+    ep1 = registry.get_candidates(1)[0]
+    ep3 = registry.get_candidates(3)[0]
+    assert ep1.provider == "deepseek"
+    assert ep1.model == "deepseek-chat"
+    assert ep3.provider == "deepseek"
+    assert ep3.model == "deepseek-reasoner"
+
+    # 2. format_litellm_params normalizes to deepseek/<model> and reads DEEPSEEK_API_KEY
+    params = registry.format_litellm_params(ep3)
+    assert params["model"] == "deepseek/deepseek-reasoner"
+    assert params["api_key"] == "ds-test-key"
+
+    # 3. Default api_key_env fallback to DEEPSEEK_API_KEY when omitted in YAML
+    from batuta.gateway.model_registry import ModelEndpointConfig
+
+    ep_no_env = ModelEndpointConfig(provider="deepseek", model="deepseek-chat")
+    assert registry.format_litellm_params(ep_no_env)["api_key"] == "ds-test-key"
+
+    # 4. Doctor detects ready deepseek ranks when DEEPSEEK_API_KEY is set
+    doc = run_doctor(tmp_path, models_config=str(models_path))
+    gw_chk = next(c for c in doc["checks"] if c["name"] == "model_gateway")
+    assert gw_chk["status"] == "PASS"
+    assert "[1, 2, 3]" in gw_chk["detail"]
+
+    # 5. Missing DEEPSEEK_API_KEY raises actionable RuntimeError
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
+        registry.format_litellm_params(ep_no_env)

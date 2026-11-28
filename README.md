@@ -19,7 +19,7 @@ Batuta separates exploratory multi-agent architectural debate from deterministic
 
 ### 1. Provider-Agnostic N-Tier Model Gateway & Metered Streaming Proxy
 - **N-Tier Model Registry** (`src/batuta/gateway/model_registry.py`, `config/models.yaml`):
-  - Resolves all LLM calls via relative capability ranks (`1..N`) across `google`, `openai`, `anthropic`, and `openai_compatible` (local Ollama/vLLM) with `agent_overrides` clamping, horizontal intra-rank failover, and vertical step-up.
+  - Resolves all LLM calls via relative capability ranks (`1..N`) across `google`, `openai`, `anthropic`, `deepseek`, and `openai_compatible` (local Ollama/vLLM) with `agent_overrides` clamping, horizontal intra-rank failover, and vertical step-up.
   - Dynamic `litellm.model_cost` pricing lookup (with explicit YAML overrides and `$0.0` local loopback detection) and metered `achat_completion_stream()` SSE token accounting.
 - **Local OpenAI-Compatible Sandbox Proxy** (`src/batuta/gateway/proxy.py`):
   - Exposes `POST /v1/chat/completions` (JSON + true incremental SSE streaming) and `GET /v1/models` over UDS (`gateway.sock`) and/or loopback TCP with per-session bearer tokens and ticket-scoped telemetry/circuit-breaker attribution—raw API keys never enter sandboxes.

@@ -22,7 +22,7 @@ from batuta.defaults import resolve_config_path
 
 logger = logging.getLogger(__name__)
 
-ProviderType = Literal["google", "openai", "anthropic", "openai_compatible"]
+ProviderType = Literal["google", "openai", "anthropic", "deepseek", "openai_compatible"]
 
 
 def classify_gateway_error(exc: Exception) -> str:
@@ -368,6 +368,8 @@ class ModelRegistry:
             params["model"] = f"openai/{endpoint.model}"
         elif endpoint.provider == "anthropic":
             params["model"] = f"anthropic/{endpoint.model}"
+        elif endpoint.provider == "deepseek":
+            params["model"] = f"deepseek/{endpoint.model}"
         elif endpoint.provider == "openai_compatible":
             params["model"] = f"openai/{endpoint.model}"
             if endpoint.base_url:
@@ -381,10 +383,13 @@ class ModelRegistry:
         else:
             raise ValueError(f"Unsupported provider: {endpoint.provider}")
 
-        api_key = os.environ.get(endpoint.api_key_env or "", "")
+        api_key_env = endpoint.api_key_env or (
+            "DEEPSEEK_API_KEY" if endpoint.provider == "deepseek" else ""
+        )
+        api_key = os.environ.get(api_key_env, "")
         if not api_key:
             raise RuntimeError(
-                f"Missing API key env var {endpoint.api_key_env} "
+                f"Missing API key env var {api_key_env or endpoint.api_key_env} "
                 f"for {endpoint.provider}/{endpoint.model}"
             )
         params["api_key"] = api_key

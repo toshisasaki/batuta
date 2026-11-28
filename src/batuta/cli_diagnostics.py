@@ -242,6 +242,41 @@ def _build_models_preset(preset: str) -> dict[str, Any]:
                 ],
             },
         ],
+        "deepseek": [
+            {
+                "rank": 1,
+                "primary": {
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "api_key_env": "DEEPSEEK_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 2,
+                "primary": {
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "api_key_env": "DEEPSEEK_API_KEY",
+                },
+                "fallbacks": [],
+            },
+            {
+                "rank": 3,
+                "primary": {
+                    "provider": "deepseek",
+                    "model": "deepseek-reasoner",
+                    "api_key_env": "DEEPSEEK_API_KEY",
+                },
+                "fallbacks": [
+                    {
+                        "provider": "deepseek",
+                        "model": "deepseek-chat",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                    }
+                ],
+            },
+        ],
     }
     tiers = presets[preset]
     max_rank = len(tiers)
@@ -284,23 +319,16 @@ def _detect_default_profile(repo: Path) -> SandboxProfile:
 
 
 def _detect_recommended_preset() -> str:
-    if os.environ.get("GEMINI_API_KEY") and not (
-        os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-    ):
-        return "gemini"
-    if os.environ.get("OPENAI_API_KEY") and not (
-        os.environ.get("GEMINI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-    ):
-        return "openai"
-    if os.environ.get("ANTHROPIC_API_KEY") and not (
-        os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    ):
-        return "anthropic"
-    if _tcp_probe("127.0.0.1", 11434, timeout=0.25) and not (
-        os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
-        or os.environ.get("ANTHROPIC_API_KEY")
-    ):
+    cloud_keys = {
+        "gemini": bool(os.environ.get("GEMINI_API_KEY")),
+        "openai": bool(os.environ.get("OPENAI_API_KEY")),
+        "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY")),
+        "deepseek": bool(os.environ.get("DEEPSEEK_API_KEY")),
+    }
+    active = [name for name, present in cloud_keys.items() if present]
+    if len(active) == 1:
+        return active[0]
+    if not active and _tcp_probe("127.0.0.1", 11434, timeout=0.25):
         return "local-ollama"
     return "hybrid"
 
@@ -330,7 +358,7 @@ def run_interactive_init(
     output_fn(f"  Detected project profile   : {recommended_profile}")
     output_fn(f"  Recommended model preset   : {recommended_preset}\n")
 
-    preset_choices = ("hybrid", "gemini", "openai", "anthropic", "local-ollama")
+    preset_choices = ("hybrid", "gemini", "openai", "anthropic", "deepseek", "local-ollama")
     raw_preset = (
         input_fn(
             f"1) Model provider preset [{'/'.join(preset_choices)}] (default: {recommended_preset}): "
@@ -373,6 +401,7 @@ def run_interactive_init(
         "gemini": "GEMINI_API_KEY",
         "openai": "OPENAI_API_KEY",
         "anthropic": "ANTHROPIC_API_KEY",
+        "deepseek": "DEEPSEEK_API_KEY",
     }
     needed_key = key_env_by_preset.get(preset)
     if needed_key and not os.environ.get(needed_key):
@@ -505,9 +534,13 @@ def run_doctor(
                         if _cached_tcp_probe(host, port):
                             tier_ready = True
                             break
-                    elif ep.api_key_env and os.environ.get(ep.api_key_env):
-                        tier_ready = True
-                        break
+                    else:
+                        key_env = ep.api_key_env or (
+                            "DEEPSEEK_API_KEY" if ep.provider == "deepseek" else None
+                        )
+                        if key_env and os.environ.get(key_env):
+                            tier_ready = True
+                            break
                 if tier_ready:
                     live_ranks.append(tier.rank)
             return {
@@ -516,7 +549,7 @@ def run_doctor(
                 "detail": f"Config: {resolved_models}; ready ranks: {live_ranks or 'none (dry-run only)'}",
                 "fix": ""
                 if live_ranks
-                else "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY or start Ollama on localhost:11434",
+                else "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY or start Ollama on localhost:11434",
             }
         except Exception as exc:
             return {

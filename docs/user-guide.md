@@ -104,6 +104,7 @@ If `batuta fix` touches a governed path (e.g., `auth`, `migrations/`, `pyproject
 export GEMINI_API_KEY="your-gemini-key"
 export OPENAI_API_KEY="your-openai-key"
 export ANTHROPIC_API_KEY="your-anthropic-key"
+export DEEPSEEK_API_KEY="your-deepseek-key"
 
 # Native REST VCS tokens (no `gh` CLI required; pick the host you use)
 export GITHUB_TOKEN="ghp_..."        # or GH_TOKEN (supports GitHub Enterprise via GITHUB_API_URL)

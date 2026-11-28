@@ -16,7 +16,7 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 | `escalation_policy.step_up_on_failure` | `bool` | `true` | Automatically increment rank (`N → N+1`) after verification failure or low scanner confidence |
 | `escalation_policy.request_timeout_seconds` | `int` | `90` | Per-request LLM timeout before classifying as `timeout` and failing over |
 | `tiers[].rank` | `int` | *required* | Positive integer rank (`1` = fastest/cheapest, `N` = strongest reasoning) |
-| `tiers[].primary.provider` | `enum` | *required* | One of: `openai_compatible`, `google`, `openai`, `anthropic` |
+| `tiers[].primary.provider` | `enum` | *required* | One of: `openai_compatible`, `google`, `openai`, `anthropic`, `deepseek` |
 | `tiers[].primary.model` | `str` | *required* | Model identifier (normalized automatically for LiteLLM) |
 | `tiers[].primary.base_url` | `str \| null` | `null` | Base URL for `openai_compatible` endpoints (e.g., `http://localhost:11434/v1`) |
 | `tiers[].primary.api_key_env` | `str \| null` | `null` | Name of the environment variable holding the provider API key |
@@ -36,6 +36,7 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 - `google` → `gemini/<model>`
 - `openai` → `openai/<model>`
 - `anthropic` → `anthropic/<model>`
+- `deepseek` → `deepseek/<model>` (defaults `api_key_env` to `DEEPSEEK_API_KEY`)
 - `openai_compatible` → `openai/<model>` with `api_base=<base_url>`
 
 ### Example (`config/models.yaml`)
@@ -230,6 +231,7 @@ Passed to `batuta run --task-file <path>`:
 | `GEMINI_API_KEY` | `ModelRegistry` | Google Gemini API key (if referenced by `api_key_env`) |
 | `OPENAI_API_KEY` | `ModelRegistry` | OpenAI API key (if referenced by `api_key_env`) |
 | `ANTHROPIC_API_KEY` | `ModelRegistry` | Anthropic API key (if referenced by `api_key_env`) |
+| `DEEPSEEK_API_KEY` | `ModelRegistry` | DeepSeek API key (default for `provider: deepseek`) |
 | `LITELLM_LOCAL_MODEL_COST_MAP` | `ModelRegistry` | Automatically defaulted to `"True"` to avoid network calls on import |
 | `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling pooled (`psycopg_pool`) `AsyncPostgresSaver`, `PostgresBacklogStore`, `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay |
 | `BATUTA_CONTROL_TOKEN` | `BatutaControlHttpServer` & `ReviewerTokenManager` | Master Bearer token / HMAC-SHA256 signing secret for `btk.*` reviewer tokens |
