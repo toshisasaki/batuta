@@ -1,7 +1,7 @@
 escalation_policy:
   max_rank: 4
   step_up_on_failure: true
-  request_timeout_seconds: 90
+  request_timeout_seconds: 300
 
 tiers:
   - rank: 1
