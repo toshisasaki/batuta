@@ -858,15 +858,44 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                 )
             display_host = f"[{args.host}]" if ":" in args.host else args.host
             dashboard_url = f"http://{display_host}:{server.bound_port}/"
-            if token_auto_generated and not getattr(args, "quiet", False):
-                print(
-                    "\nBatuta Control Server started (localhost ephemeral token):\n"
-                    f"  Dashboard : {dashboard_url}\n"
-                    f"  Token     : {effective_token}\n"
-                    "  Tip       : Run `batuta setup` or set BATUTA_CONTROL_TOKEN in .batuta/.env to persist.\n",
-                    file=sys.stderr,
-                    flush=True,
+            if not getattr(args, "quiet", False):
+                worker_label = (
+                    f"enabled ({effective_concurrency} slot(s))" if args.with_worker else "disabled"
                 )
+                if token_auto_generated:
+                    print(
+                        "\nBatuta Control Server started (localhost ephemeral token):\n"
+                        f"  Dashboard : {dashboard_url}\n"
+                        f"  Token     : {effective_token}\n"
+                        f"  Worker    : {worker_label}\n"
+                        "  Tip       : Run `batuta setup` or set BATUTA_CONTROL_TOKEN in .batuta/.env to persist.\n",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    dotenv_file = Path(args.repo).resolve() / ".batuta" / ".env"
+                    token_src = (
+                        "--auth-token"
+                        if args.auth_token
+                        else (
+                            f".batuta/.env ({dotenv_file})"
+                            if dotenv_file.is_file()
+                            else "BATUTA_CONTROL_TOKEN env"
+                        )
+                    )
+                    token_line = (
+                        f"  Token     : {effective_token}\n"
+                        if getattr(args, "show_token", False)
+                        else f"  Auth      : configured via {token_src} (pass --show-token to print)\n"
+                    )
+                    print(
+                        "\nBatuta Control Server started:\n"
+                        f"  Dashboard : {dashboard_url}\n"
+                        f"{token_line}"
+                        f"  Worker    : {worker_label}\n",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             if getattr(args, "open", False):
                 opened = _open_browser_url(dashboard_url)
                 if not opened and not getattr(args, "quiet", False):
@@ -1516,6 +1545,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--open",
         action="store_true",
         help="Open the Mobile PWA Dashboard in the default browser after startup",
+    )
+    srv_p.add_argument(
+        "--show-token",
+        action="store_true",
+        help="Print the configured BATUTA_CONTROL_TOKEN on stderr at startup",
     )
 
     init_p = _add_cmd("init", "Initialize .batuta/ config and knowledge store in a repo", _cmd_init)
