@@ -9,6 +9,7 @@ from typing import Any
 from langgraph.types import Command
 
 from batuta.backlog.store import BacklogStore, BacklogTicket, TicketQueueStatus
+from batuta.execution_trace import ExecutionTraceTracker, active_execution_trace
 from batuta.triage.deduplicator import BacklogDeduplicator
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
@@ -213,6 +214,7 @@ class DualTrackScheduler:
         prior_status: TicketQueueStatus,
         *,
         on_node_progress: Callable[[dict[str, Any]], Any] | None = None,
+        trace_tracker: ExecutionTraceTracker | None = None,
     ) -> dict[str, Any]:
         if ticket.track == "TRACK_A_FEATURE":
             has_more = await asyncio.to_thread(self.backlog_store.has_queued_track_a)
@@ -285,48 +287,51 @@ class DualTrackScheduler:
             attempt=1,
         )
         try:
-            if (
-                on_node_progress is not None
-                and hasattr(graph, "astream")
-                and hasattr(graph, "aget_state")
-            ):
-                async for event in graph.astream(graph_input, config=config):
-                    if isinstance(event, dict):
-                        for node_name, node_out in event.items():
-                            if node_name == "__interrupt__":
-                                continue
-                            st = (
-                                str(node_out.get("status") or "RUNNING")
-                                if isinstance(node_out, dict)
-                                else "RUNNING"
-                            )
-                            rk = (
-                                node_out.get("current_rank") if isinstance(node_out, dict) else None
-                            )
-                            att = (
-                                node_out.get("attempt_number")
-                                if isinstance(node_out, dict)
-                                else None
-                            )
-                            _emit_progress(
-                                current_node=str(node_name),
-                                status=st,
-                                active=True,
-                                rank=rk,
-                                attempt=att,
-                            )
-                snapshot = await graph.aget_state(config)
-                result_state: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
-                if getattr(snapshot, "next", None):
-                    intrs: list[Any] = []
-                    for task_info in getattr(snapshot, "tasks", []) or []:
-                        intrs.extend(getattr(task_info, "interrupts", []) or [])
-                    if intrs:
-                        result_state["__interrupt__"] = intrs
-            elif hasattr(graph, "ainvoke"):
-                result_state = await graph.ainvoke(graph_input, config=config)
-            else:
-                result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+            with active_execution_trace(trace_tracker, ticket.thread_id):
+                if (
+                    on_node_progress is not None
+                    and hasattr(graph, "astream")
+                    and hasattr(graph, "aget_state")
+                ):
+                    async for event in graph.astream(graph_input, config=config):
+                        if isinstance(event, dict):
+                            for node_name, node_out in event.items():
+                                if node_name == "__interrupt__":
+                                    continue
+                                st = (
+                                    str(node_out.get("status") or "RUNNING")
+                                    if isinstance(node_out, dict)
+                                    else "RUNNING"
+                                )
+                                rk = (
+                                    node_out.get("current_rank")
+                                    if isinstance(node_out, dict)
+                                    else None
+                                )
+                                att = (
+                                    node_out.get("attempt_number")
+                                    if isinstance(node_out, dict)
+                                    else None
+                                )
+                                _emit_progress(
+                                    current_node=str(node_name),
+                                    status=st,
+                                    active=True,
+                                    rank=rk,
+                                    attempt=att,
+                                )
+                    snapshot = await graph.aget_state(config)
+                    result_state: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
+                    if getattr(snapshot, "next", None):
+                        intrs: list[Any] = []
+                        for task_info in getattr(snapshot, "tasks", []) or []:
+                            intrs.extend(getattr(task_info, "interrupts", []) or [])
+                        if intrs:
+                            result_state["__interrupt__"] = intrs
+                elif hasattr(graph, "ainvoke"):
+                    result_state = await graph.ainvoke(graph_input, config=config)
+                else:
+                    result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
         except asyncio.CancelledError:
             restore: TicketQueueStatus = (
                 "PAUSED_PREEMPTED" if prior_status == "PAUSED_PREEMPTED" else "QUEUED"
@@ -449,6 +454,7 @@ async def run_worker_loop(
     concurrency: int | None = None,
     on_cycle_complete: Callable[[dict[str, Any]], Any] | None = None,
     on_node_progress: Callable[[dict[str, Any]], Any] | None = None,
+    trace_tracker: ExecutionTraceTracker | None = None,
 ) -> list[dict[str, Any]]:
     """Continuously drains queued Track A/B tickets with bounded async concurrency."""
     slots = max(
@@ -481,7 +487,11 @@ async def run_worker_loop(
                 ticket, prior_status = claimed
                 task = asyncio.create_task(
                     scheduler._arun_claimed_ticket(
-                        graph, ticket, prior_status, on_node_progress=on_node_progress
+                        graph,
+                        ticket,
+                        prior_status,
+                        on_node_progress=on_node_progress,
+                        trace_tracker=trace_tracker,
                     )
                 )
                 in_flight.add(task)

@@ -632,6 +632,43 @@ class BatutaControlHttpServer:
                 await self._send_json(writer, 200, self.service.get_activity_snapshot())
                 return
 
+            if method == "GET" and path == "/api/v1/executions":
+                raw_limit = query_params.get("limit", ["30"])[0]
+                try:
+                    limit_val = max(1, min(int(raw_limit), 100))
+                except ValueError:
+                    limit_val = 30
+                await self._send_json(
+                    writer, 200, await self.service.alist_executions(limit=limit_val)
+                )
+                return
+
+            exec_diff_tid = (
+                self._extract_path_segment(path, "/api/v1/executions/", "/diff")
+                if method == "GET"
+                else None
+            )
+            if exec_diff_tid is not None:
+                await self._send_json(
+                    writer, 200, await self.service.aget_live_workspace_diff(exec_diff_tid)
+                )
+                return
+
+            if method == "GET" and path.startswith("/api/v1/executions/"):
+                exec_tid = unquote(path.removeprefix("/api/v1/executions/"))
+                if exec_tid and "/" not in exec_tid:
+                    raw_since = query_params.get("since_seq", ["0"])[0]
+                    try:
+                        since_val = max(0, int(raw_since))
+                    except ValueError:
+                        since_val = 0
+                    await self._send_json(
+                        writer,
+                        200,
+                        await self.service.aget_execution_detail(exec_tid, since_seq=since_val),
+                    )
+                    return
+
             if method == "GET" and path == "/api/v1/approvals":
                 await self._send_json(
                     writer, 200, await self.service.acall_tool("list_pending_approvals", {})

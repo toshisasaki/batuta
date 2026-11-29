@@ -855,6 +855,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                         concurrency=effective_concurrency,
                         on_cycle_complete=_broadcast_worker_cycle,
                         on_node_progress=service.record_execution_progress,
+                        trace_tracker=service.trace_tracker,
                     )
                 )
             display_host = f"[{args.host}]" if ":" in args.host else args.host

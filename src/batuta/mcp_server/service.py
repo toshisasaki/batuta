@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+import subprocess
 import uuid
-from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from langgraph.types import Command
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from batuta import __version__ as BATUTA_VERSION
 from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.backlog.store import BacklogStore
+from batuta.execution_trace import ExecutionTraceTracker, active_execution_trace
 from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.notifications import InterruptNotifier
 from batuta.graph.state import HumanApprovalDecision, InterruptReviewPayload
@@ -18,6 +20,7 @@ from batuta.knowledge.store import KnowledgeStore
 from batuta.mcp_server.prompts import format_interrupt_for_modality
 from batuta.telemetry.store import TelemetryStore
 from batuta.triage.schemas import IncomingWorkItem
+from batuta.vcs.git_safe import parse_porcelain_changes, safe_host_git_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,7 @@ class BatutaControlService:
         notifier: InterruptNotifier | None = None,
         worker_enabled: bool = False,
         worker_concurrency: int = 0,
+        trace_tracker: ExecutionTraceTracker | None = None,
     ) -> None:
         self.graph = graph
         self.backlog_store = backlog_store
@@ -49,8 +53,10 @@ class BatutaControlService:
         self.worker_concurrency = max(0, int(worker_concurrency))
         self._tracked_threads: set[str] = set()
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
-        self._live_executions: dict[str, dict[str, Any]] = {}
-        self._recent_activity: list[dict[str, Any]] = []
+        self.trace_tracker = trace_tracker or ExecutionTraceTracker()
+        self.trace_tracker.add_listener(
+            lambda evt, payload: self.publish_event(evt, payload, relay_cluster=False)
+        )
 
     def set_worker_pool_status(self, *, enabled: bool, concurrency: int) -> None:
         """Records embedded background worker pool configuration for dashboard visibility."""
@@ -59,45 +65,278 @@ class BatutaControlService:
 
     def record_execution_progress(self, payload: dict[str, Any]) -> None:
         """Tracks active workflow node transitions and broadcasts live SSE node_progress events."""
-        thread_id = str(payload.get("thread_id") or "")
-        if not thread_id:
-            return
-        now_iso = datetime.now(UTC).isoformat()
-        existing = self._live_executions.get(thread_id) or {}
-        active = bool(payload.get("active", True))
-        entry = {
-            "thread_id": thread_id,
-            "ticket_id": str(
-                payload.get("ticket_id")
-                or existing.get("ticket_id")
-                or thread_id.removeprefix("batuta-")
-            ),
-            "title": str(payload.get("title") or existing.get("title") or ""),
-            "track": str(payload.get("track") or existing.get("track") or ""),
-            "worker_id": str(payload.get("worker_id") or existing.get("worker_id") or "control"),
-            "current_node": str(payload.get("current_node") or "running"),
-            "status": str(payload.get("status") or "RUNNING"),
-            "rank": payload.get("rank")
-            if payload.get("rank") is not None
-            else existing.get("rank"),
-            "attempt": (
-                payload.get("attempt")
-                if payload.get("attempt") is not None
-                else existing.get("attempt")
-            ),
-            "detail": str(payload.get("detail") or ""),
-            "active": active,
-            "started_at": str(existing.get("started_at") or now_iso),
-            "updated_at": now_iso,
+        self.trace_tracker.record_progress(payload)
+
+    async def _aread_checkpoint_values(self, thread_id: str) -> tuple[dict[str, Any], bool]:
+        """Reads latest LangGraph checkpoint values and paused state safely."""
+        cfg = {"configurable": {"thread_id": thread_id}}
+        snapshot = None
+        try:
+            if hasattr(self.graph, "aget_state"):
+                snapshot = await self.graph.aget_state(cfg)
+            elif hasattr(self.graph, "get_state"):
+                snapshot = await asyncio.to_thread(self.graph.get_state, cfg)
+        except Exception as exc:
+            logger.debug("Failed to load checkpoint state for %s: %s", thread_id, exc)
+        if snapshot is None:
+            return {}, False
+        values = dict(getattr(snapshot, "values", None) or {})
+        is_paused = bool(getattr(snapshot, "next", None))
+        return values, is_paused
+
+    @staticmethod
+    def _synthesize_steps_from_values(
+        values: dict[str, Any], *, is_paused: bool
+    ) -> list[dict[str, Any]]:
+        """Derives per-stage statuses from a historical checkpoint when live trace is absent."""
+        steps: list[dict[str, Any]] = []
+        if values.get("hydrated_context") is not None:
+            steps.append({"node": "hydrate_context", "status": "completed"})
+        if values.get("triage_approved") or values.get("requires_triage_hitl"):
+            t_status = (
+                "paused"
+                if (is_paused and values.get("hitl_stage") == "TRIAGE_GOVERNANCE")
+                else "completed"
+            )
+            steps.append({"node": "triage_governance_gate", "status": t_status})
+        if values.get("deliberation_result") or values.get("implementation_spec"):
+            d_status = (
+                "paused"
+                if (
+                    is_paused and values.get("hitl_stage") in ("DEBATE_DEADLOCK", "BREAKING_CHANGE")
+                )
+                else "completed"
+            )
+            steps.append({"node": "run_deliberation", "status": d_status})
+        if values.get("sandbox_id") or values.get("workspace_path") or values.get("patch_result"):
+            steps.append({"node": "provision_sandbox", "status": "completed"})
+        if values.get("patch_result") is not None:
+            pr = values.get("patch_result") or {}
+            p_status = "completed" if pr.get("ready_for_verification", True) else "failed"
+            steps.append({"node": "run_implementer", "status": p_status})
+        if values.get("verification_report") is not None:
+            vr = values.get("verification_report") or {}
+            v_status = (
+                "completed"
+                if vr.get("overall_passed")
+                else (
+                    "paused"
+                    if (is_paused and values.get("hitl_stage") == "VERIFICATION")
+                    else "failed"
+                )
+            )
+            steps.append({"node": "run_verification", "status": v_status})
+        if values.get("peer_review_result") is not None:
+            rev = values.get("peer_review_result") or {}
+            r_status = "completed" if rev.get("approved") else "failed"
+            steps.append({"node": "run_peer_review", "status": r_status})
+        if values.get("policy_gate_approved") or values.get("hitl_stage") == "POST_PATCH_POLICY":
+            pg_status = (
+                "paused"
+                if (is_paused and values.get("hitl_stage") == "POST_PATCH_POLICY")
+                else "completed"
+            )
+            steps.append({"node": "post_patch_policy_gate", "status": pg_status})
+        if values.get("pr_url"):
+            steps.append({"node": "publish_draft_pr", "status": "completed"})
+        if values.get("retrospective_report") is not None:
+            steps.append({"node": "run_retrospective", "status": "completed"})
+        return steps
+
+    async def alist_executions(self, *, limit: int = 30) -> dict[str, Any]:
+        """Lists active and recent worker executions merged with recent backlog history."""
+        traced = self.trace_tracker.list_executions(limit=limit)
+        seen_threads = {item["thread_id"] for item in traced}
+
+        def _load_recent_tickets() -> list[dict[str, Any]]:
+            tickets = self.backlog_store.list_tickets(limit=limit)
+            extras: list[dict[str, Any]] = []
+            for t in tickets:
+                if t.thread_id in seen_threads:
+                    continue
+                extras.append(
+                    {
+                        "thread_id": t.thread_id,
+                        "ticket_id": t.ticket_id,
+                        "title": t.title,
+                        "track": t.track,
+                        "worker_id": t.claimed_by or "history",
+                        "current_node": (
+                            "hitl_escalation"
+                            if t.status == "ESCALATED_HITL"
+                            else ("publish_draft_pr" if t.pr_url else t.status.lower())
+                        ),
+                        "status": t.status,
+                        "rank": t.assigned_rank,
+                        "attempt": None,
+                        "detail": t.pr_url or "",
+                        "active": t.status == "IN_PROGRESS",
+                        "started_at": t.created_at,
+                        "updated_at": t.updated_at,
+                        "log_count": 0,
+                        "last_seq": 0,
+                        "step_statuses": {},
+                    }
+                )
+            return extras
+
+        historical = await asyncio.to_thread(_load_recent_tickets)
+        combined = [*traced, *historical][: max(1, min(limit, 100))]
+        return {
+            "worker_pool": {
+                "enabled": self.worker_enabled,
+                "concurrency": self.worker_concurrency,
+            },
+            "executions": combined,
         }
-        if active:
-            self._live_executions[thread_id] = entry
+
+    async def aget_execution_detail(self, thread_id: str, *, since_seq: int = 0) -> dict[str, Any]:
+        """Returns step timeline, live sub-step logs, and per-step artifacts for a thread."""
+        traced = self.trace_tracker.get_execution(thread_id, since_seq=since_seq)
+        values, is_paused = await self._aread_checkpoint_values(thread_id)
+        ticket_id = str(
+            (traced or {}).get("ticket_id")
+            or (values.get("task") or {}).get("ticket_id")
+            or thread_id.removeprefix("batuta-")
+        )
+
+        def _load_meta() -> tuple[Any, list[dict[str, Any]]]:
+            ticket = self.backlog_store.get_ticket(ticket_id)
+            events = [e.model_dump() for e in self.audit_log.list_events(ticket_id=ticket_id)]
+            return ticket, events
+
+        ticket, attestations = await asyncio.to_thread(_load_meta)
+        synthesized_steps = self._synthesize_steps_from_values(values, is_paused=is_paused)
+
+        if traced is not None:
+            # Merge checkpoint step statuses with live trace steps (live trace wins)
+            step_by_node = {s["node"]: s for s in synthesized_steps}
+            for s in traced["steps"]:
+                step_by_node[s["node"]] = s
+            merged_steps = list(step_by_node.values())
+            execution_meta = {**traced, "steps": merged_steps}
+            if not execution_meta.get("title") and ticket is not None:
+                execution_meta["title"] = ticket.title
+            if not execution_meta.get("track") and ticket is not None:
+                execution_meta["track"] = ticket.track
         else:
-            self._live_executions.pop(thread_id, None)
-        self._recent_activity.append(entry)
-        if len(self._recent_activity) > 40:
-            self._recent_activity = self._recent_activity[-40:]
-        self.publish_event("node_progress", entry, relay_cluster=False)
+            execution_meta = {
+                "thread_id": thread_id,
+                "ticket_id": ticket_id,
+                "title": (
+                    ticket.title
+                    if ticket is not None
+                    else str((values.get("task") or {}).get("title") or "")
+                ),
+                "track": ticket.track if ticket is not None else str(values.get("track") or ""),
+                "worker_id": (ticket.claimed_by if ticket and ticket.claimed_by else "checkpoint"),
+                "current_node": (
+                    "hitl_escalation"
+                    if is_paused
+                    else (
+                        synthesized_steps[-1]["node"]
+                        if synthesized_steps
+                        else str(values.get("status") or "UNKNOWN")
+                    )
+                ),
+                "status": str(
+                    values.get("status") or (ticket.status if ticket is not None else "UNKNOWN")
+                ),
+                "rank": values.get("current_rank")
+                or (ticket.assigned_rank if ticket is not None else None),
+                "attempt": values.get("attempt_number"),
+                "detail": str(values.get("pr_url") or (ticket.pr_url if ticket else "") or ""),
+                "active": bool(ticket is not None and ticket.status == "IN_PROGRESS"),
+                "started_at": ticket.created_at if ticket is not None else "",
+                "updated_at": ticket.updated_at if ticket is not None else "",
+                "log_count": 0,
+                "last_seq": 0,
+                "steps": synthesized_steps,
+                "logs": [],
+            }
+
+        patch_res = values.get("patch_result") or {}
+        unresolved_blockers = (
+            list(patch_res.get("unresolved_blockers") or []) if isinstance(patch_res, dict) else []
+        )
+        artifacts = {
+            "task": values.get("task"),
+            "hydrated_context": values.get("hydrated_context"),
+            "deliberation_result": values.get("deliberation_result"),
+            "implementation_spec": values.get("implementation_spec"),
+            "test_plan": values.get("test_plan"),
+            "design_audit_verdict": values.get("design_audit_verdict"),
+            "sandbox_id": values.get("sandbox_id"),
+            "branch_name": values.get("branch_name"),
+            "patch_result": patch_res if isinstance(patch_res, dict) and patch_res else None,
+            "verification_report": values.get("verification_report"),
+            "peer_review_result": values.get("peer_review_result"),
+            "retrospective_report": values.get("retrospective_report"),
+            "unresolved_blockers": unresolved_blockers,
+            "failure_diagnostics": list(values.get("failure_diagnostics") or []),
+            "git_diff": values.get("latest_git_diff") or "",
+            "pr_url": values.get("pr_url") or (ticket.pr_url if ticket else None),
+            "hitl_stage": values.get("hitl_stage"),
+            "attestations": attestations,
+        }
+        return {"execution": execution_meta, "artifacts": artifacts}
+
+    async def aget_live_workspace_diff(self, thread_id: str) -> dict[str, Any]:
+        """Returns live git diff/changed files from an active sandbox workspace, or checkpoint fallback."""
+        values, _ = await self._aread_checkpoint_values(thread_id)
+        ws_candidate = self.trace_tracker.get_workspace_path(thread_id) or values.get(
+            "workspace_path"
+        )
+
+        def _read_live() -> dict[str, Any] | None:
+            if not ws_candidate:
+                return None
+            ws = Path(str(ws_candidate))
+            if not ws.is_dir() or not (ws / ".git").exists():
+                return None
+            tracked, untracked = parse_porcelain_changes(ws)
+            diff_proc = subprocess.run(
+                safe_host_git_cmd(ws, "diff", "HEAD"),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
+            if len(diff_text) > 65536:
+                diff_text = diff_text[:65536] + "\n...(diff truncated at 64KB)..."
+            return {
+                "thread_id": thread_id,
+                "source": "live_workspace",
+                "changed_files": list(dict.fromkeys([*tracked, *untracked])),
+                "tracked_files": tracked,
+                "untracked_files": untracked,
+                "git_diff": diff_text,
+            }
+
+        live = await asyncio.to_thread(_read_live)
+        if live is not None:
+            return live
+
+        patch_res = values.get("patch_result") or {}
+        changed: list[str] = []
+        if isinstance(patch_res, dict):
+            changed = list(
+                dict.fromkeys(
+                    [
+                        *(patch_res.get("modified_files") or []),
+                        *(patch_res.get("added_test_files") or []),
+                    ]
+                )
+            )
+        return {
+            "thread_id": thread_id,
+            "source": "checkpoint",
+            "changed_files": changed,
+            "tracked_files": changed,
+            "untracked_files": [],
+            "git_diff": str(values.get("latest_git_diff") or ""),
+        }
 
     async def aget_decisions(self, *, limit: int = 50) -> dict[str, Any]:
         """Returns recent governance/HITL decisions (newest first) enriched with ticket outcomes."""
@@ -124,8 +363,8 @@ class BatutaControlService:
                 "enabled": self.worker_enabled,
                 "concurrency": self.worker_concurrency,
             },
-            "live_executions": list(self._live_executions.values()),
-            "recent_activity": list(reversed(self._recent_activity[-20:])),
+            "live_executions": self.trace_tracker.list_live_executions(),
+            "recent_activity": self.trace_tracker.list_recent_activity(limit=20),
         }
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
@@ -409,8 +648,8 @@ class BatutaControlService:
                 "enabled": self.worker_enabled,
                 "concurrency": self.worker_concurrency,
             },
-            "live_executions": list(self._live_executions.values()),
-            "recent_activity": list(reversed(self._recent_activity[-15:])),
+            "live_executions": self.trace_tracker.list_live_executions(),
+            "recent_activity": self.trace_tracker.list_recent_activity(limit=15),
             **summary,
         }
 
@@ -558,50 +797,57 @@ class BatutaControlService:
             cfg = {"configurable": {"thread_id": thread_id}}
             cmd = Command(resume=decision.model_dump())
             try:
-                if hasattr(self.graph, "astream") and hasattr(self.graph, "aget_state"):
-                    async for event in self.graph.astream(cmd, config=cfg):
-                        if isinstance(event, dict):
-                            for node_name, node_out in event.items():
-                                if node_name == "__interrupt__":
-                                    continue
-                                st = (
-                                    str(node_out.get("status") or "RUNNING")
-                                    if isinstance(node_out, dict)
-                                    else "RUNNING"
-                                )
-                                rk = (
-                                    node_out.get("current_rank")
-                                    if isinstance(node_out, dict)
-                                    else None
-                                )
-                                att = (
-                                    node_out.get("attempt_number")
-                                    if isinstance(node_out, dict)
-                                    else None
-                                )
-                                self.record_execution_progress(
-                                    {
-                                        "thread_id": thread_id,
-                                        "ticket_id": ticket_id,
-                                        "current_node": str(node_name),
-                                        "status": st,
-                                        "rank": rk,
-                                        "attempt": att,
-                                        "active": True,
-                                    }
-                                )
-                    snapshot = await self.graph.aget_state(cfg)
-                    resumed: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
-                    if getattr(snapshot, "next", None):
-                        intrs: list[Any] = []
-                        for task_info in getattr(snapshot, "tasks", []) or []:
-                            intrs.extend(getattr(task_info, "interrupts", []) or [])
-                        if intrs:
-                            resumed["__interrupt__"] = intrs
-                elif hasattr(self.graph, "ainvoke"):
-                    resumed = await self.graph.ainvoke(cmd, config=cfg)
-                else:
-                    resumed = await asyncio.to_thread(self.graph.invoke, cmd, cfg)
+                with active_execution_trace(self.trace_tracker, thread_id):
+                    if hasattr(self.graph, "astream") and hasattr(self.graph, "aget_state"):
+                        async for event in self.graph.astream(cmd, config=cfg):
+                            if isinstance(event, dict):
+                                for node_name, node_out in event.items():
+                                    if node_name == "__interrupt__":
+                                        continue
+                                    st = (
+                                        str(node_out.get("status") or "RUNNING")
+                                        if isinstance(node_out, dict)
+                                        else "RUNNING"
+                                    )
+                                    rk = (
+                                        node_out.get("current_rank")
+                                        if isinstance(node_out, dict)
+                                        else None
+                                    )
+                                    att = (
+                                        node_out.get("attempt_number")
+                                        if isinstance(node_out, dict)
+                                        else None
+                                    )
+                                    ws_p = (
+                                        node_out.get("workspace_path")
+                                        if isinstance(node_out, dict)
+                                        else None
+                                    )
+                                    self.record_execution_progress(
+                                        {
+                                            "thread_id": thread_id,
+                                            "ticket_id": ticket_id,
+                                            "current_node": str(node_name),
+                                            "status": st,
+                                            "rank": rk,
+                                            "attempt": att,
+                                            "workspace_path": ws_p,
+                                            "active": True,
+                                        }
+                                    )
+                        snapshot = await self.graph.aget_state(cfg)
+                        resumed: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
+                        if getattr(snapshot, "next", None):
+                            intrs: list[Any] = []
+                            for task_info in getattr(snapshot, "tasks", []) or []:
+                                intrs.extend(getattr(task_info, "interrupts", []) or [])
+                            if intrs:
+                                resumed["__interrupt__"] = intrs
+                    elif hasattr(self.graph, "ainvoke"):
+                        resumed = await self.graph.ainvoke(cmd, config=cfg)
+                    else:
+                        resumed = await asyncio.to_thread(self.graph.invoke, cmd, cfg)
             except Exception as exc:
                 self.record_execution_progress(
                     {
