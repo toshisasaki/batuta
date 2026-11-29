@@ -216,6 +216,61 @@
       padding: 6px 10px; border-radius: 8px;
       background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3);
     }
+    .node-pill.failed {
+      border-color: rgba(248, 113, 113, 0.55); color: var(--danger);
+      background: rgba(248, 113, 113, 0.14);
+    }
+    .node-pill.paused {
+      border-color: rgba(251, 191, 36, 0.55); color: var(--warn);
+      background: rgba(251, 191, 36, 0.14);
+    }
+    button.node-pill {
+      cursor: pointer; transition: border-color 0.12s ease, transform 0.1s ease;
+    }
+    button.node-pill:hover { border-color: var(--accent); transform: translateY(-1px); }
+    button.node-pill.selected { box-shadow: 0 0 0 2px var(--accent); color: var(--text); }
+    .inspector-shell {
+      border: 1px solid var(--accent); border-radius: 12px;
+      background: var(--card); padding: 14px; margin-bottom: 14px;
+    }
+    .inspector-tabs {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 12px;
+    }
+    .pin-tab {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer;
+    }
+    .pin-tab.active { border-color: var(--accent); color: var(--text); background: rgba(56, 189, 248, 0.16); }
+    .pin-close {
+      background: transparent; border: 0; color: var(--muted); padding: 0 2px;
+      font-size: 0.9rem; cursor: pointer; line-height: 1;
+    }
+    .pin-close:hover { color: var(--danger); }
+    .inspector-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .inspector-grid.split { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+    .inspector-pane {
+      background: var(--card-2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px; min-width: 0;
+    }
+    .subtabs { display: flex; gap: 6px; margin: 10px 0; flex-wrap: wrap; }
+    .log-console {
+      background: var(--diff-bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; max-height: 300px; overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.76rem;
+      line-height: 1.45; white-space: pre-wrap; word-break: break-word; margin: 6px 0 0;
+    }
+    .log-line { padding: 2px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }
+    .log-line.lvl-warn { color: var(--warn); }
+    .log-line.lvl-error { color: var(--danger); }
+    .artifact-box {
+      margin-top: 8px; padding: 10px; border-radius: 8px;
+      background: var(--card); border: 1px solid var(--border); font-size: 0.84rem;
+    }
+    @media (max-width: 680px) {
+      .inspector-grid.split { grid-template-columns: 1fr; }
+    }
     @media (max-width: 680px) {
       body { padding-bottom: 76px; }
       nav.tabs {
@@ -349,22 +404,44 @@
     let cachedDiffByTicket = {};
     let cachedLiveExecutions = [];
     let cachedRecentActivity = [];
+    let cachedExecutionsList = [];
     let cachedDecisionsState = { items: [], query: "" };
     let cachedBacklogState = { activeWorkers: [], queue: [], query: "", trackFilter: "ALL", workerPool: { enabled: false, concurrency: 0 } };
     let cachedKnowledgeState = { active: [], suspect: [], quarantined: [], query: "", stateFilter: "REVIEWABLE" };
+    let inspectorState = {
+      pinned: [],
+      activeThreadId: null,
+      splitView: false,
+      dataByThread: {},
+      diffByThread: {},
+      uiByThread: {}
+    };
 
     const WORKFLOW_PIPELINE_STAGES = [
       { key: "hydrate_context", label: "Hydrate" },
-      { key: "triage_policy_gate", label: "Triage" },
+      { key: "triage_governance_gate", label: "Triage" },
       { key: "run_deliberation", label: "Deliberate" },
       { key: "provision_sandbox", label: "Sandbox" },
-      { key: "run_coding_worker", label: "Coding" },
-      { key: "run_verification_gates", label: "Verify" },
+      { key: "run_implementer", label: "Coding" },
+      { key: "run_verification", label: "Verify" },
       { key: "run_peer_review", label: "Peer Review" },
       { key: "post_patch_policy_gate", label: "Policy Gate" },
       { key: "publish_draft_pr", label: "Publish PR" },
       { key: "run_retrospective", label: "Retro" }
     ];
+
+    function getInspectorUi(tid) {
+      if (!inspectorState.uiByThread[tid]) {
+        inspectorState.uiByThread[tid] = {
+          subTab: "artifacts",
+          selectedStep: null,
+          logFilter: "ALL",
+          autoScroll: true,
+          selectedGate: null
+        };
+      }
+      return inspectorState.uiByThread[tid];
+    }
 
     function formatShortTime(isoStr) {
       if (!isoStr) return "";
@@ -377,19 +454,41 @@
       }
     }
 
-    function renderWorkflowStepper(currentNode) {
+    function formatDurationMs(ms) {
+      if (ms == null || Number.isNaN(Number(ms))) return "";
+      const v = Number(ms);
+      if (v < 1000) return `${Math.round(v)}ms`;
+      return `${(v / 1000).toFixed(1)}s`;
+    }
+
+    function renderWorkflowStepper(currentNode, opts = {}) {
       const norm = String(currentNode || "");
+      const stepMap = opts.stepMap || null;
+      const interactiveThread = opts.threadId || null;
+      const selectedStep = opts.selectedStep || null;
       const activeIdx = WORKFLOW_PIPELINE_STAGES.findIndex(s => s.key === norm);
       const pills = WORKFLOW_PIPELINE_STAGES.map((st, idx) => {
+        const rec = stepMap ? stepMap[st.key] : null;
         let cls = "node-pill";
-        if (activeIdx >= 0) {
-          if (idx < activeIdx) cls += " done";
-          else if (idx === activeIdx) cls += " active";
+        let icon = "○";
+        if (rec) {
+          if (rec.status === "completed") { cls += " done"; icon = "✓"; }
+          else if (rec.status === "running") { cls += " active"; icon = "●"; }
+          else if (rec.status === "failed") { cls += " failed"; icon = "✗"; }
+          else if (rec.status === "paused") { cls += " paused"; icon = "⏸"; }
+        } else if (activeIdx >= 0) {
+          if (idx < activeIdx) { cls += " done"; icon = "✓"; }
+          else if (idx === activeIdx) { cls += " active"; icon = "●"; }
         }
-        return `<span class="${cls}">${esc(st.label)}</span>`;
+        if (interactiveThread && selectedStep === st.key) cls += " selected";
+        const dur = rec && rec.duration_ms != null ? ` ${formatDurationMs(rec.duration_ms)}` : "";
+        if (interactiveThread) {
+          return `<button type="button" class="${cls}" data-thread="${esc(interactiveThread)}" data-step="${esc(st.key)}" onclick="selectInspectorStep(this.dataset.thread, this.dataset.step)">${icon} ${esc(st.label)}${esc(dur)}</button>`;
+        }
+        return `<span class="${cls}">${icon} ${esc(st.label)}${esc(dur)}</span>`;
       }).join("");
-      const extra = activeIdx < 0 && norm
-        ? `<span class="node-pill active">${esc(norm)}</span>`
+      const extra = !interactiveThread && activeIdx < 0 && norm
+        ? `<span class="node-pill active">● ${esc(norm)}</span>`
         : "";
       return `<div class="node-stepper">${pills}${extra}</div>`;
     }
@@ -415,11 +514,12 @@
                 <strong>${esc(ex.ticket_id)}</strong>${ex.title ? `: ${esc(ex.title)}` : ""}
                 <span class="muted">(${esc(ex.worker_id || "worker")})</span>
               </div>
-              <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span class="badge">${esc(ex.current_node)}</span>
                 <span class="badge">${esc(ex.status)}</span>
                 ${ex.rank ? `<span class="badge">Rank ${esc(ex.rank)}</span>` : ""}
                 ${ex.attempt ? `<span class="badge">Attempt ${esc(ex.attempt)}</span>` : ""}
+                <button type="button" class="btn-primary btn-sm" data-thread="${esc(ex.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: true })">Inspect</button>
               </div>
             </div>
             ${renderWorkflowStepper(ex.current_node)}
@@ -439,7 +539,439 @@
       }
       cachedRecentActivity = [entry, ...cachedRecentActivity].slice(0, 20);
       renderLiveExecutionBanner();
+      if (inspectorState.pinned.includes(entry.thread_id)) {
+        refreshExecutionDetail(entry.thread_id);
+      }
       if (activeTab === "backlog") renderBacklogView();
+    }
+
+    function appendLiveExecutionLog(payload) {
+      if (!payload || !payload.thread_id || !payload.entry) return;
+      const tid = payload.thread_id;
+      const cached = inspectorState.dataByThread[tid];
+      if (!cached || !cached.execution) return;
+      const logs = cached.execution.logs || (cached.execution.logs = []);
+      if (logs.some(x => x.seq === payload.entry.seq)) return;
+      logs.push(payload.entry);
+      if (logs.length > 250) logs.splice(0, logs.length - 250);
+      cached.execution.last_seq = Math.max(cached.execution.last_seq || 0, payload.entry.seq || 0);
+      if (activeTab === "backlog" && inspectorState.pinned.includes(tid)) {
+        renderInspectorHost();
+      }
+    }
+
+    async function refreshExecutionDetail(threadId) {
+      if (!threadId) return;
+      try {
+        const detail = await api(`/api/v1/executions/${encodeURIComponent(threadId)}`);
+        inspectorState.dataByThread[threadId] = detail;
+        if (detail && detail.artifacts && detail.artifacts.git_diff) {
+          cachedDiffByTicket[detail.execution.ticket_id || threadId] = detail.artifacts.git_diff;
+        }
+        const ui = getInspectorUi(threadId);
+        if (!ui.selectedStep && detail && detail.execution) {
+          const cur = detail.execution.current_node;
+          const match = WORKFLOW_PIPELINE_STAGES.find(s => s.key === cur);
+          const steps = detail.execution.steps || [];
+          ui.selectedStep = match
+            ? match.key
+            : (steps.length ? steps[steps.length - 1].node : "run_implementer");
+        }
+        if (activeTab === "backlog") renderInspectorHost();
+      } catch (err) {
+        showToast(`Failed to load execution ${threadId}: ${err.message}`, "error");
+      }
+    }
+
+    async function refreshLiveDiff(threadId, btnEl) {
+      if (!threadId) return;
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Refreshing..."; }
+      try {
+        const res = await api(`/api/v1/executions/${encodeURIComponent(threadId)}/diff`);
+        inspectorState.diffByThread[threadId] = res;
+        const det = inspectorState.dataByThread[threadId];
+        const key = (det && det.execution && det.execution.ticket_id) || threadId;
+        cachedDiffByTicket[key] = res.git_diff || "";
+        renderInspectorHost();
+        showToast(`Diff loaded (${res.source === "live_workspace" ? "live workspace" : "checkpoint"})`, "ok");
+      } catch (err) {
+        showToast(`Diff refresh failed: ${err.message}`, "error");
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = "Refresh Live Diff"; }
+      }
+    }
+
+    async function inspectExecution(threadId, opts = {}) {
+      if (!threadId) return;
+      const pin = Boolean(opts.pin);
+      const jump = opts.jumpToBacklog !== false;
+      if (!inspectorState.pinned.includes(threadId)) {
+        if (pin && inspectorState.pinned.length < 3) {
+          inspectorState.pinned.push(threadId);
+        } else if (inspectorState.pinned.length < 3) {
+          inspectorState.pinned.push(threadId);
+        } else {
+          // Replace the non-active oldest slot (cap at 3 concurrent pinned workers)
+          inspectorState.pinned.shift();
+          inspectorState.pinned.push(threadId);
+          showToast("Inspector cap is 3 pinned workers (replaced oldest slot)", "warn");
+        }
+      }
+      inspectorState.activeThreadId = threadId;
+      if (jump && activeTab !== "backlog") {
+        showTab("backlog");
+      }
+      await refreshExecutionDetail(threadId);
+      renderInspectorHost();
+      const host = document.getElementById("workerInspectorHost");
+      if (host) host.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function selectPinnedExecution(threadId) {
+      inspectorState.activeThreadId = threadId;
+      renderInspectorHost();
+    }
+
+    function unpinExecution(threadId, ev) {
+      if (ev) ev.stopPropagation();
+      inspectorState.pinned = inspectorState.pinned.filter(t => t !== threadId);
+      if (inspectorState.activeThreadId === threadId) {
+        inspectorState.activeThreadId = inspectorState.pinned[0] || null;
+      }
+      if (inspectorState.pinned.length < 2) inspectorState.splitView = false;
+      renderInspectorHost();
+    }
+
+    function toggleInspectorSplit() {
+      inspectorState.splitView = !inspectorState.splitView;
+      renderInspectorHost();
+    }
+
+    function setInspectorSubTab(threadId, tabName) {
+      const ui = getInspectorUi(threadId);
+      ui.subTab = tabName;
+      renderInspectorHost();
+      if (tabName === "diff" && !inspectorState.diffByThread[threadId]) {
+        refreshLiveDiff(threadId);
+      }
+    }
+
+    function selectInspectorStep(threadId, stepKey) {
+      const ui = getInspectorUi(threadId);
+      ui.selectedStep = stepKey;
+      ui.subTab = "artifacts";
+      renderInspectorHost();
+    }
+
+    function setInspectorLogFilter(threadId, cat) {
+      const ui = getInspectorUi(threadId);
+      ui.logFilter = cat;
+      renderInspectorHost();
+    }
+
+    function selectInspectorGate(threadId, gateName) {
+      const ui = getInspectorUi(threadId);
+      ui.selectedGate = ui.selectedGate === gateName ? null : gateName;
+      renderInspectorHost();
+    }
+
+    function copyExecutionLog(threadId) {
+      const det = inspectorState.dataByThread[threadId];
+      const logs = (det && det.execution && det.execution.logs) || [];
+      if (!logs.length) {
+        showToast("No live log lines to copy", "warn");
+        return;
+      }
+      const text = logs.map(l => `[${l.ts}] [${l.category}] [${l.node}] ${l.message}`).join("\n");
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text)
+          .then(() => showToast("Execution log copied", "ok"))
+          .catch(() => showToast("Copy failed", "error"));
+      }
+    }
+
+    function renderStepArtifacts(threadId, stepKey, detail) {
+      const a = (detail && detail.artifacts) || {};
+      const ui = getInspectorUi(threadId);
+
+      if (stepKey === "hydrate_context") {
+        const hc = a.hydrated_context;
+        if (!hc) return '<div class="artifact-box muted">Context hydration has not completed yet.</div>';
+        const active = hc.active || [];
+        const suspect = hc.suspect || [];
+        const sem = hc.semantic_lessons || [];
+        return `<div class="artifact-box">
+          <strong>Hydrated Codebase Memory</strong>
+          <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="badge gate-pass">Active: ${active.length}</span>
+            <span class="badge">Suspect: ${suspect.length}</span>
+            <span class="badge">Semantic Lessons: ${sem.length}</span>
+          </div>
+          ${(a.task && a.task.target_files && a.task.target_files.length) ? `<div class="muted" style="margin-top:8px;">Target files: ${a.task.target_files.map(f => `<code>${esc(f)}</code>`).join(" ")}</div>` : ""}
+          ${active.length ? `<ul style="margin:8px 0 0 18px;">${active.slice(0, 6).map(e => `<li><code>${esc(e.entry_id)}</code>: ${esc(e.content)}</li>`).join("")}</ul>` : ""}
+        </div>`;
+      }
+
+      if (stepKey === "triage_governance_gate") {
+        const task = a.task || {};
+        return `<div class="artifact-box">
+          <strong>Triage &amp; Pre-Flight Governance</strong>
+          <div class="muted" style="margin-top:6px;">Ticket: <code>${esc(task.ticket_id || detail.execution.ticket_id)}</code> &middot; Track: <code>${esc(detail.execution.track || "-")}</code></div>
+          ${(task.target_files && task.target_files.length) ? `<div class="muted" style="margin-top:4px;">Files: ${task.target_files.map(f => `<code>${esc(f)}</code>`).join(" ")}</div>` : ""}
+          ${a.hitl_stage === "TRIAGE_GOVERNANCE" ? '<div class="stage-tip">Awaiting pre-flight governance approval.</div>' : ""}
+        </div>`;
+      }
+
+      if (stepKey === "run_deliberation") {
+        const spec = a.implementation_spec;
+        const tp = a.test_plan;
+        const verdict = a.design_audit_verdict;
+        const delib = a.deliberation_result;
+        if (!spec && !delib) return '<div class="artifact-box muted">No deliberation artifacts recorded (fast-path or pending).</div>';
+        const turns = (delib && delib.transcript) || [];
+        const plans = (spec && spec.file_plans) || [];
+        return `<div class="artifact-box">
+          <strong>Multi-Agent Deliberation &amp; Specification</strong>
+          ${spec ? `<p style="margin:6px 0;">${esc(spec.architectural_summary || "")}</p>` : ""}
+          ${verdict ? `<div class="muted">Security Design Verdict: <span class="badge ${verdict.verdict === "APPROVED" ? "gate-pass" : "gate-fail"}">${esc(verdict.verdict)}</span> ${esc(verdict.standards_compliance_notes || "")}</div>` : ""}
+          ${plans.length ? `<div style="margin-top:8px;"><strong>File Plans (${plans.length})</strong><ul style="margin:4px 0 0 18px;">${plans.map(fp => `<li><code>${esc(fp.action)}</code> <code>${esc(fp.file_path)}</code>: ${esc(fp.responsibilities)}</li>`).join("")}</ul></div>` : ""}
+          ${tp && tp.test_cases && tp.test_cases.length ? `<div style="margin-top:8px;"><strong>Planned Test Cases (${tp.test_cases.length})</strong><ul style="margin:4px 0 0 18px;">${tp.test_cases.slice(0, 6).map(tc => `<li><code>${esc(tc.test_name)}</code> in <code>${esc(tc.target_file)}</code></li>`).join("")}</ul></div>` : ""}
+          ${turns.length ? `<div style="margin-top:8px;"><strong>Debate Turns (${turns.length})</strong><ul style="margin:4px 0 0 18px;">${turns.map(t => `<li><strong>${esc(t.speaker)}</strong> (R${esc(t.round_number)} T${esc(t.turn_number)}): ${esc(t.summary)}</li>`).join("")}</ul></div>` : ""}
+        </div>`;
+      }
+
+      if (stepKey === "provision_sandbox") {
+        return `<div class="artifact-box">
+          <strong>Sandbox Environment</strong>
+          <div class="muted" style="margin-top:6px;">Sandbox ID: <code>${esc(a.sandbox_id || "cleaned up / ephemeral")}</code> &middot; Branch: <code>${esc(a.branch_name || "-")}</code></div>
+        </div>`;
+      }
+
+      if (stepKey === "run_implementer") {
+        const pr = a.patch_result;
+        if (!pr) return '<div class="artifact-box muted">Coding worker has not produced patch output yet.</div>';
+        const mod = pr.modified_files || [];
+        const tests = pr.added_test_files || [];
+        const blockers = pr.unresolved_blockers || [];
+        const checklist = pr.spec_adherence_checklist || [];
+        return `<div class="artifact-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>Coding Worker (${esc(pr.worker_adapter || "aider")})</strong>
+            <div>
+              <span class="badge ${pr.ready_for_verification ? "gate-pass" : "gate-fail"}">${pr.ready_for_verification ? "Ready for Verify" : "Blocked / Failed"}</span>
+              <span class="badge">Rank ${esc(pr.current_rank)}</span>
+              <span class="badge">Attempt ${esc(pr.attempt_number)}</span>
+            </div>
+          </div>
+          <div class="muted" style="margin-top:6px;">
+            Modified: ${mod.length ? mod.map(f => `<code>${esc(f)}</code>`).join(" ") : "none"} &middot;
+            Tests: ${tests.length ? tests.map(f => `<code>${esc(f)}</code>`).join(" ") : "none"}
+          </div>
+          ${checklist.length ? `<ul class="muted" style="margin:6px 0 0 18px;">${checklist.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
+          ${blockers.length ? `<div style="margin-top:8px;color:var(--danger);"><strong>Blockers:</strong><pre class="log-console">${esc(blockers.join("\n"))}</pre></div>` : ""}
+          ${pr.worker_log ? `<div style="margin-top:8px;"><strong>Worker Output Log</strong><pre class="log-console">${esc(pr.worker_log)}</pre></div>` : '<div class="muted" style="margin-top:8px;">No stdout/stderr captured for this patch attempt.</div>'}
+        </div>`;
+      }
+
+      if (stepKey === "run_verification") {
+        const vr = a.verification_report;
+        if (!vr) return '<div class="artifact-box muted">Verification gates have not run yet.</div>';
+        const gates = vr.gate_results || [];
+        const activeGate = gates.find(g => g.gate_name === ui.selectedGate)
+          || gates.find(g => !g.passed)
+          || gates[0];
+        return `<div class="artifact-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>6-Gate Verification</strong>
+            <span class="badge ${vr.overall_passed ? "gate-pass" : "gate-fail"}">${vr.overall_passed ? "ALL PASSED" : "FAILED"} &middot; Next: ${esc(vr.recommended_next_step)}</span>
+          </div>
+          <div class="gate-pills" style="margin-top:8px;">
+            ${gates.map(g => {
+              const sel = activeGate && activeGate.gate_name === g.gate_name ? "selected" : "";
+              const dur = g.duration_ms ? ` (${formatDurationMs(g.duration_ms)})` : "";
+              return `<button type="button" class="node-pill ${g.passed ? "done" : "failed"} ${sel}" data-thread="${esc(threadId)}" data-gate="${esc(g.gate_name)}" onclick="selectInspectorGate(this.dataset.thread, this.dataset.gate)">${g.passed ? "✓" : "✗"} ${esc(g.gate_name)}${esc(dur)}</button>`;
+            }).join("")}
+          </div>
+          ${activeGate ? `
+            <div style="margin-top:10px;">
+              <div><strong>${esc(activeGate.gate_name)}</strong> <span class="muted">(exit ${esc(activeGate.exit_code)})</span></div>
+              ${activeGate.command && activeGate.command.length ? `<div class="muted" style="margin-top:4px;">Command: <code>${esc(activeGate.command.join(" "))}</code></div>` : ""}
+              ${activeGate.concise_error_summary ? `<pre class="log-console" style="border-color:var(--danger);">${esc(activeGate.concise_error_summary)}</pre>` : ""}
+              ${activeGate.output_excerpt ? `<pre class="log-console">${esc(activeGate.output_excerpt)}</pre>` : (!activeGate.concise_error_summary ? '<div class="muted" style="margin-top:4px;">Gate completed with no console output.</div>' : "")}
+            </div>
+          ` : ""}
+        </div>`;
+      }
+
+      if (stepKey === "run_peer_review") {
+        const rev = a.peer_review_result;
+        if (!rev) return '<div class="artifact-box muted">Peer review has not run yet.</div>';
+        return `<div class="artifact-box">
+          <strong>Post-Implementation Peer Review</strong>
+          <div style="margin-top:6px;">
+            <span class="badge ${rev.approved ? "gate-pass" : "gate-fail"}">${rev.approved ? "APPROVED" : "REJECTED"}</span>
+            ${rev.vetoed ? '<span class="badge gate-fail">VETOED</span>' : ""}
+          </div>
+          ${rev.summary ? `<p style="margin:8px 0 0;">${esc(rev.summary)}</p>` : ""}
+          ${rev.actionable_feedback && rev.actionable_feedback.length ? `<ul style="margin:6px 0 0 18px;">${rev.actionable_feedback.map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}
+        </div>`;
+      }
+
+      if (stepKey === "post_patch_policy_gate") {
+        const atts = a.attestations || [];
+        return `<div class="artifact-box">
+          <strong>Post-Patch Governance &amp; Attestations</strong>
+          ${a.hitl_stage ? `<div class="muted" style="margin-top:4px;">HITL Stage: <code>${esc(a.hitl_stage)}</code></div>` : ""}
+          ${atts.length ? `<ul style="margin:8px 0 0 18px;">${atts.map(ev => `<li><strong>${esc(ev.reviewer_identity)}</strong> <span class="badge decision-${esc(ev.decision)}">${esc(ev.decision)}</span> (${esc(ev.hitl_stage)}) <span class="muted">sha256:${esc(String(ev.attestation_sha256 || "").slice(0, 10))}</span></li>`).join("")}</ul>` : '<div class="muted" style="margin-top:6px;">No HITL attestations recorded for this ticket yet.</div>'}
+        </div>`;
+      }
+
+      if (stepKey === "publish_draft_pr") {
+        return `<div class="artifact-box">
+          <strong>Draft PR Publishing</strong>
+          <div style="margin-top:6px;">${a.pr_url ? `Draft PR: <a href="${esc(a.pr_url)}" target="_blank" rel="noopener">${esc(a.pr_url)}</a>` : '<span class="muted">No PR published yet.</span>'}</div>
+        </div>`;
+      }
+
+      if (stepKey === "run_retrospective") {
+        const rr = a.retrospective_report;
+        if (!rr) return '<div class="artifact-box muted">Retrospective curation has not run yet.</div>';
+        return `<div class="artifact-box">
+          <strong>Living Memory Retrospective</strong>
+          <pre class="log-console">${esc(JSON.stringify(rr, null, 2))}</pre>
+        </div>`;
+      }
+
+      return '<div class="artifact-box muted">Select any pipeline stage above to view its artifacts.</div>';
+    }
+
+    function renderSingleInspectorPane(threadId) {
+      const det = inspectorState.dataByThread[threadId];
+      if (!det || !det.execution) {
+        return `<div class="inspector-pane"><div class="muted">Loading execution trace for <code>${esc(threadId)}</code>...</div></div>`;
+      }
+      const ex = det.execution;
+      const a = det.artifacts || {};
+      const ui = getInspectorUi(threadId);
+      const stepMap = {};
+      (ex.steps || []).forEach(s => { stepMap[s.node] = s; });
+      const selectedStep = ui.selectedStep || ex.current_node || "run_implementer";
+
+      let bodyHtml = "";
+      if (ui.subTab === "artifacts") {
+        bodyHtml = renderStepArtifacts(threadId, selectedStep, det);
+      } else if (ui.subTab === "logs") {
+        const logs = ex.logs || [];
+        const filtered = ui.logFilter === "ALL"
+          ? logs
+          : (ui.logFilter === "error"
+            ? logs.filter(l => l.level === "error" || l.level === "warn" || l.category === "error")
+            : logs.filter(l => l.category === ui.logFilter));
+        bodyHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              ${[["ALL", "All"], ["llm", "LLM"], ["coding", "Coding"], ["gate", "Gates"], ["error", "Warn/Err"]].map(([k, lbl]) =>
+                `<button type="button" class="pill-btn ${ui.logFilter === k ? "active" : ""}" data-thread="${esc(threadId)}" data-cat="${k}" onclick="setInspectorLogFilter(this.dataset.thread, this.dataset.cat)">${lbl}</button>`
+              ).join("")}
+            </div>
+            <button type="button" class="btn-secondary btn-sm" data-thread="${esc(threadId)}" onclick="copyExecutionLog(this.dataset.thread)">Copy Log</button>
+          </div>
+          <div class="log-console" id="log-console-${esc(threadId)}">
+            ${filtered.length ? filtered.map(l => `
+              <div class="log-line lvl-${esc(l.level || "info")}">
+                <span class="muted">[${esc(String(l.ts || "").slice(11, 19))}]</span>
+                <span class="badge">${esc(l.category)}</span>
+                <code>${esc(l.node)}</code> ${esc(l.message)}
+              </div>
+            `).join("") : '<div class="muted">No live sub-step logs captured in memory for this run yet. Step artifacts &amp; gate logs remain available in Step Artifacts.</div>'}
+          </div>
+        `;
+      } else if (ui.subTab === "diff") {
+        const liveDiffObj = inspectorState.diffByThread[threadId];
+        const diffText = (liveDiffObj && liveDiffObj.git_diff) || a.git_diff || "";
+        const files = (liveDiffObj && liveDiffObj.changed_files) || [
+          ...((a.patch_result && a.patch_result.modified_files) || []),
+          ...((a.patch_result && a.patch_result.added_test_files) || [])
+        ];
+        const srcLabel = liveDiffObj ? (liveDiffObj.source === "live_workspace" ? "Live Workspace" : "Checkpoint Snapshot") : "Checkpoint Snapshot";
+        bodyHtml = `
+          <div class="diff-toolbar">
+            <div><strong>File Changes</strong> <span class="badge">${esc(srcLabel)}</span></div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn-secondary btn-sm" data-thread="${esc(threadId)}" onclick="refreshLiveDiff(this.dataset.thread, this)">Refresh Live Diff</button>
+              <button type="button" class="btn-secondary btn-sm" data-copy-ticket="${esc(ex.ticket_id || threadId)}" onclick="copyDiffText(this.dataset.copyTicket)">Copy Diff</button>
+            </div>
+          </div>
+          ${files.length ? `<div class="muted" style="margin-bottom:8px;">Changed files (${files.length}): ${files.map(f => `<code>${esc(f)}</code>`).join(" ")}</div>` : ""}
+          ${renderUnifiedDiff(diffText, ex.ticket_id || threadId)}
+        `;
+      }
+
+      return `
+        <div class="inspector-pane">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              ${ex.active ? '<span class="pulse-dot"></span>' : ""}
+              <strong>${esc(ex.ticket_id)}</strong>${ex.title ? `: ${esc(ex.title)}` : ""}
+              <span class="muted">(${esc(ex.worker_id || "worker")})</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="badge">${esc(ex.status)}</span>
+              ${ex.rank ? `<span class="badge">Rank ${esc(ex.rank)}</span>` : ""}
+              ${ex.attempt ? `<span class="badge">Attempt ${esc(ex.attempt)}</span>` : ""}
+              <button type="button" class="btn-secondary btn-sm" data-thread="${esc(threadId)}" onclick="refreshExecutionDetail(this.dataset.thread)">Refresh</button>
+            </div>
+          </div>
+          ${renderWorkflowStepper(ex.current_node, { stepMap, threadId, selectedStep })}
+          <div class="subtabs">
+            <button type="button" class="pill-btn ${ui.subTab === "artifacts" ? "active" : ""}" data-thread="${esc(threadId)}" onclick="setInspectorSubTab(this.dataset.thread, 'artifacts')">Step Artifacts</button>
+            <button type="button" class="pill-btn ${ui.subTab === "logs" ? "active" : ""}" data-thread="${esc(threadId)}" onclick="setInspectorSubTab(this.dataset.thread, 'logs')">Live Log (${(ex.logs || []).length})</button>
+            <button type="button" class="pill-btn ${ui.subTab === "diff" ? "active" : ""}" data-thread="${esc(threadId)}" onclick="setInspectorSubTab(this.dataset.thread, 'diff')">File Changes</button>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    }
+
+    function renderInspectorHost() {
+      const host = document.getElementById("workerInspectorHost");
+      if (!host) return;
+      if (!inspectorState.pinned.length) {
+        host.innerHTML = "";
+        return;
+      }
+      const panesToShow = inspectorState.splitView && inspectorState.pinned.length > 1
+        ? inspectorState.pinned
+        : [inspectorState.activeThreadId || inspectorState.pinned[0]];
+
+      host.innerHTML = `
+        <div class="inspector-shell">
+          <div class="inspector-tabs">
+            <strong style="margin-right:4px;">Worker Execution Inspector</strong>
+            ${inspectorState.pinned.map(tid => {
+              const det = inspectorState.dataByThread[tid];
+              const lbl = (det && det.execution && det.execution.ticket_id) || tid.replace(/^batuta-/, "");
+              const isAct = Boolean(det && det.execution && det.execution.active);
+              const isCur = !inspectorState.splitView && (inspectorState.activeThreadId === tid);
+              return `<span class="pin-tab ${isCur ? "active" : ""}" data-thread="${esc(tid)}" onclick="selectPinnedExecution(this.dataset.thread)">
+                ${isAct ? '<span class="pulse-dot" style="width:7px;height:7px;margin-right:0;"></span>' : ""}${esc(lbl)}
+                <button type="button" class="pin-close" title="Close" data-thread="${esc(tid)}" onclick="unpinExecution(this.dataset.thread, event)">&times;</button>
+              </span>`;
+            }).join("")}
+            ${inspectorState.pinned.length > 1 ? `<button type="button" class="btn-secondary btn-sm" style="margin-left:auto;" onclick="toggleInspectorSplit()">${inspectorState.splitView ? "Single View" : "Split Side-by-Side"}</button>` : ""}
+          </div>
+          <div class="inspector-grid ${inspectorState.splitView && panesToShow.length > 1 ? "split" : ""}">
+            ${panesToShow.map(tid => renderSingleInspectorPane(tid)).join("")}
+          </div>
+        </div>
+      `;
+      panesToShow.forEach(tid => {
+        const ui = getInspectorUi(tid);
+        if (ui.subTab === "logs" && ui.autoScroll) {
+          const box = document.getElementById(`log-console-${tid}`);
+          if (box) box.scrollTop = box.scrollHeight;
+        }
+      });
     }
 
     function applyTheme(theme) {
@@ -756,7 +1288,7 @@
                   <td><strong>${esc(d.reviewer_identity)}</strong></td>
                   <td><span class="badge decision-${esc(d.decision)}">${esc(d.decision)}</span></td>
                   <td><code>${esc(d.ticket_id)}</code> <span class="badge">${esc(d.hitl_stage)}</span></td>
-                  <td>${outcomeBits.join(" ") || '<span class="muted">&mdash;</span>'}</td>
+                  <td>${outcomeBits.join(" ") || '<span class="muted">&mdash;</span>'} <button type="button" class="btn-secondary btn-sm" style="margin-left:6px;" data-thread="${esc(d.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: true })">Inspect</button></td>
                 </tr>`;
               }).join("")}
             </tbody>
@@ -976,12 +1508,13 @@
             <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--card-2);border:1px solid var(--accent);">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div><span class="pulse-dot"></span><strong>${esc(w.ticket_id)}</strong>${w.title ? `: ${esc(w.title)}` : ""} <span class="muted">(${esc(w.worker_id || "worker")})</span></div>
-                <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   ${w.track ? `<span class="badge track-${esc(w.track)}">${esc(w.track)}</span>` : ""}
                   <span class="badge">${esc(w.current_node)}</span>
                   <span class="badge">${esc(w.status)}</span>
                   ${w.rank ? `<span class="badge">Rank ${esc(w.rank)}</span>` : ""}
                   ${w.attempt ? `<span class="badge">Attempt ${esc(w.attempt)}</span>` : ""}
+                  <button type="button" class="btn-primary btn-sm" data-thread="${esc(w.thread_id || w.ticket_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: false })">Inspect</button>
                 </div>
               </div>
               ${renderWorkflowStepper(w.current_node)}
@@ -989,6 +1522,31 @@
           `).join("") : `<div class="muted" style="margin-top:6px;">${wp.enabled ? "Worker pool is online and polling for QUEUED tickets." : "No active workers executing right now."}</div>`}
         </div>
       `;
+
+      const recentExecsCard = cachedExecutionsList.length ? `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong>Inspectable Worker Executions (${cachedExecutionsList.length})</strong>
+            <span class="muted" style="font-size:0.78rem;">Select up to 3 to inspect or compare side-by-side</span>
+          </div>
+          ${cachedExecutionsList.slice(0, 12).map(ex => {
+            const isPinned = inspectorState.pinned.includes(ex.thread_id);
+            return `<div class="activity-row">
+              <div>
+                ${ex.active ? '<span class="pulse-dot" style="width:7px;height:7px;"></span>' : ""}
+                <code>${esc(ex.ticket_id)}</code>
+                ${ex.title ? `<span>${esc(ex.title)}</span>` : ""}
+                <span class="badge">${esc(ex.current_node)}</span>
+                <span class="badge">${esc(ex.status)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="muted" style="font-size:0.76rem;">${esc(formatShortTime(ex.updated_at))}</span>
+                <button type="button" class="${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-thread="${esc(ex.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: false })">${isPinned ? "Pinned" : "Inspect"}</button>
+              </div>
+            </div>`;
+          }).join("")}
+        </div>
+      ` : "";
 
       const activityCard = cachedRecentActivity.length ? `
         <div class="card">
@@ -1002,7 +1560,10 @@
                   <span class="badge">${esc(ev.status)}</span>
                   ${ev.detail ? `<span class="muted">${esc(ev.detail)}</span>` : ""}
                 </div>
-                <span class="muted" style="font-size:0.78rem;">${esc(formatShortTime(ev.updated_at))}</span>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span class="muted" style="font-size:0.78rem;">${esc(formatShortTime(ev.updated_at))}</span>
+                  <button type="button" class="btn-secondary btn-sm" data-thread="${esc(ev.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: false })">Inspect</button>
+                </div>
               </div>
             `).join("")}
           </div>
@@ -1034,16 +1595,22 @@
           `).join("")
         : `<div class="card muted">${queue.length ? "No backlog tickets match your filter." : 'Backlog queue is currently empty. <button type="button" class="btn-primary btn-sm" style="margin-left:8px;" onclick="showTab(\'inject\')">Inject a Feature</button>'}</div>`;
 
-      el.innerHTML = workersCard + activityCard + filterBar + listHtml;
+      el.innerHTML = '<div id="workerInspectorHost"></div>' + workersCard + recentExecsCard + activityCard + filterBar + listHtml;
+      renderInspectorHost();
     }
 
     async function loadBacklog() {
       const el = document.getElementById("panel-backlog");
       try {
-        const [data, ov] = await Promise.all([api("/api/v1/backlog"), loadOverviewBadges()]);
+        const [data, ov, execs] = await Promise.all([
+          api("/api/v1/backlog"),
+          loadOverviewBadges(),
+          api("/api/v1/executions?limit=25").catch(() => ({ executions: [] }))
+        ]);
         cachedBacklogState.queue = data.queue || [];
         cachedBacklogState.activeWorkers = (ov && ov.active_workers) || [];
         cachedBacklogState.workerPool = (ov && ov.worker_pool) || { enabled: false, concurrency: 0 };
+        cachedExecutionsList = (execs && execs.executions) || [];
         renderBacklogView();
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
@@ -1268,7 +1835,14 @@
           const frames = buf.split(/\r?\n\r?\n/);
           buf = frames.pop() || "";
           for (const frame of frames) {
-            if (frame.includes("event: node_progress")) {
+            if (frame.includes("event: execution_log")) {
+              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
+              if (dataLine) {
+                try {
+                  appendLiveExecutionLog(JSON.parse(dataLine.slice(5).trim()));
+                } catch (_) {}
+              }
+            } else if (frame.includes("event: node_progress")) {
               const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
               if (dataLine) {
                 try {
