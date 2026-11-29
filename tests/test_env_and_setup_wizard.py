@@ -122,9 +122,10 @@ def test_serve_localhost_auto_token_and_non_loopback_guard(monkeypatch, capsys) 
     assert rc == 2
     assert "BATUTA_CONTROL_TOKEN" in capsys.readouterr().err
 
-    # 3. --open flag accepted by serve parser
-    parsed = build_parser().parse_args(["serve", "--open", "--with-worker"])
+    # 3. --open and --show-token flags accepted by serve parser
+    parsed = build_parser().parse_args(["serve", "--open", "--show-token", "--with-worker"])
     assert parsed.open is True
+    assert parsed.show_token is True
     assert parsed.with_worker is True
 
 
@@ -162,12 +163,15 @@ def test_deepseek_provider_routing_doctor_and_setup_preset(tmp_path: Path, monke
     params = registry.format_litellm_params(ep3)
     assert params["model"] == "deepseek/deepseek-reasoner"
     assert params["api_key"] == "ds-test-key"
+    assert params["timeout"] == 300
 
-    # 3. Default api_key_env fallback to DEEPSEEK_API_KEY when omitted in YAML
+    # 3. Default api_key_env fallback to DEEPSEEK_API_KEY and per-endpoint timeout override
     from batuta.gateway.model_registry import ModelEndpointConfig
 
-    ep_no_env = ModelEndpointConfig(provider="deepseek", model="deepseek-chat")
-    assert registry.format_litellm_params(ep_no_env)["api_key"] == "ds-test-key"
+    ep_no_env = ModelEndpointConfig(provider="deepseek", model="deepseek-chat", timeout_seconds=600)
+    ep_params = registry.format_litellm_params(ep_no_env)
+    assert ep_params["api_key"] == "ds-test-key"
+    assert ep_params["timeout"] == 600
 
     # 4. Doctor detects ready deepseek ranks when DEEPSEEK_API_KEY is set
     doc = run_doctor(tmp_path, models_config=str(models_path))

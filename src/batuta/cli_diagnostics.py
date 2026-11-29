@@ -284,7 +284,7 @@ def _build_models_preset(preset: str) -> dict[str, Any]:
         "escalation_policy": {
             "max_rank": max_rank,
             "step_up_on_failure": True,
-            "request_timeout_seconds": 90,
+            "request_timeout_seconds": 300,
         },
         "tiers": tiers,
         "agent_overrides": {

@@ -74,3 +74,5 @@ Desktop.ini
 .vscode/
 .idea/
 *.iml
+.batuta/*.db*
+.batuta/.env
