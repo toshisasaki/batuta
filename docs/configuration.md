@@ -109,7 +109,110 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | `default_driver` | `enum` | `docker` | Default sandbox backend: `docker`, `arapuca_vm`, or `arapuca_process` |
 | `gvisor_enabled` | `bool` | `true` | Attempt `--runtime=runsc` for Docker; falls back gracefully to host runtime if absent |
 | `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`aider` with `native_patch` fallback), `aider`, `native_patch`, `custom_cli`, or plugin name |
+| `custom_worker_cli.name` | `str` | `"custom_cli"` | Display/telemetry adapter name recorded in patch results & UI inspector |
 | `custom_worker_cli.command_template` | `list[str]` | `[]` | Template argv for `coding_worker: custom_cli` supporting `{prompt}`, `{model}`, `{provider}`, `{files}` |
+
+### Replacing Aider with a Custom Coding CLI (`custom_cli`) or Plugin
+
+Batuta's coding layer is pluggable (`auto`, `aider`, `native_patch`, `custom_cli`, or an entry-point plugin). To replace Aider with another headless coding CLI (such as OpenCode, Codex CLI, Claude Code, or an internal script):
+
+#### Step 1: Configure `coding_worker: custom_cli` in `.batuta/config/sandbox.yaml` (or `config/sandbox.yaml`)
+
+```yaml
+default_driver: docker
+coding_worker: custom_cli
+
+custom_worker_cli:
+  name: opencode
+  command_template:
+    - opencode
+    - run
+    - --model
+    - "{model}"
+    - "{prompt}"
+    - "{files}"
+```
+
+**Supported template placeholders:**
+- `{prompt}` — The full task prompt (spec, test plan, hydrated memory invariants, and previous verification failure diagnostics).
+- `{model}` — Resolved model identifier for the current N-tier rank (from `models.yaml`).
+- `{provider}` — Resolved provider name (`google`, `openai`, `anthropic`, `deepseek`, `openai_compatible`).
+- `{files}` — When placed as a standalone list element (`"{files}"`), expands into **separate argv arguments** (one per target file), avoiding shell-quoting issues.
+
+**Additional `command_template` examples:**
+
+```yaml
+# Codex CLI (non-interactive)
+custom_worker_cli:
+  name: codex
+  command_template: ["codex", "exec", "--model", "{model}", "{prompt}"]
+
+# Claude Code (headless print/edit mode)
+custom_worker_cli:
+  name: claude-code
+  command_template: ["claude", "-p", "{prompt}", "--model", "{model}"]
+
+# Custom wrapper script mounted or baked into the image
+custom_worker_cli:
+  name: my-coder
+  command_template: ["/usr/local/bin/my-coder", "--provider", "{provider}", "--model", "{model}", "--prompt", "{prompt}", "--files", "{files}"]
+```
+
+#### Step 2: Make the CLI Binary Available in Your Execution Environment
+
+- **When using `default_driver: docker` (or Podman):** The container runs offline (`--network=none`) from `drivers.docker.image`, so your CLI binary must be installed inside the image. Build a small derived image on top of `batuta-sandbox:latest`:
+
+  ```dockerfile
+  FROM batuta-sandbox:latest
+  USER root
+  # Install your CLI binary (example: Node/npm or static binary)
+  RUN npm install -g @openai/codex
+  USER batuta
+  ```
+
+  Build and point `sandbox.yaml` at it:
+
+  ```bash
+  docker build -t batuta-sandbox-custom:latest -f Dockerfile.custom .
+  ```
+
+  ```yaml
+  drivers:
+    docker:
+      image: batuta-sandbox-custom:latest
+  ```
+
+- **When using `default_driver: arapuca_process`:** Install the CLI binary on your host `PATH`.
+
+#### Step 3: Proxy & Sandbox Environment Rules Your CLI Must Follow
+
+Inside the sandbox, Batuta enforces zero-trust boundaries:
+- **No direct internet access (`--network=none`):** Batuta injects `OPENAI_API_BASE` (pointing to Batuta's local metered proxy, `http://127.0.0.1:8080/v1` inside Docker via UDS bridge) and `OPENAI_API_KEY` (an ephemeral per-session token). Configure your CLI to call the OpenAI-compatible `OPENAI_API_BASE` endpoint rather than direct cloud hosts — raw provider API keys never enter sandboxes.
+- **Read-only root filesystem & read-only `.git` (`/workspace/.git:ro`):** Your CLI must edit files inside `/workspace` without mutating `.git/` (pass `--no-git` / disable auto-commits if your CLI attempts git operations). Write caches/state under `$HOME` (`/home/batuta`, backed by writable tmpfs) or `/tmp` (note `/tmp` is `noexec`).
+- **Scope & exit code:** Exit `0` when edits succeed; Batuta automatically reverts edits outside `target_files` (except tests under `tests/`) and captures combined stdout/stderr into `worker_log` for the Execution Inspector.
+
+#### Alternative: Writing a Python Plugin (`batuta.coding_workers`)
+
+For custom logic beyond an argv template, package a `CodingWorkerAdapter` (see `src/batuta/workers/adapters.py`) and register it via Python entry points:
+
+```toml
+# In your plugin's pyproject.toml
+[project.entry-points."batuta.coding_workers"]
+my_agent = "my_pkg.adapter:MyCodingWorkerAdapter"
+```
+
+Then select it by name in `sandbox.yaml`:
+
+```yaml
+coding_worker: my_agent
+```
+
+#### Step 4: Verify Configuration
+
+```bash
+batuta config show   # Confirms active sandbox.yaml path & coding_worker mode
+batuta doctor        # Verifies container runtime / CLI binary readiness
+```
 
 ### `drivers.docker`
 

@@ -242,3 +242,41 @@ batuta worker --poll-interval 2.0
 ```
 
 All workers automatically switch from local SQLite to `AsyncPostgresSaver`, `PostgresBacklogStore` (`FOR UPDATE SKIP LOCKED`), `PostgresTelemetryStore` (cluster-wide daily spend circuit breaker), and `PostgresGovernanceAuditLog`.
+
+---
+
+## 10. Using a Custom Coding CLI Instead of Aider
+
+By default (`coding_worker: auto`), Batuta uses headless Aider inside the sandbox and automatically falls back to the built-in `native_patch` adapter if Aider is unavailable or crashes.
+
+You can swap in any other headless coding CLI (e.g., OpenCode, Codex CLI, Claude Code, or your own script) in three steps:
+
+1. **Install the CLI binary into a derived sandbox image** (for `docker`/Podman) or on host `PATH` (for `arapuca_process`):
+   ```dockerfile
+   FROM batuta-sandbox:latest
+   USER root
+   RUN npm install -g opencode-ai
+   USER batuta
+   ```
+   ```bash
+   docker build -t batuta-sandbox-opencode:latest -f Dockerfile.opencode .
+   ```
+2. **Set `coding_worker: custom_cli` in `.batuta/config/sandbox.yaml`** using `{prompt}`, `{model}`, `{provider}`, and `{files}` placeholders:
+   ```yaml
+   coding_worker: custom_cli
+   custom_worker_cli:
+     name: opencode
+     command_template: ["opencode", "run", "--model", "{model}", "{prompt}", "{files}"]
+   drivers:
+     docker:
+       image: batuta-sandbox-opencode:latest
+   ```
+   Batuta automatically injects `OPENAI_API_BASE` (local metered gateway proxy) and `OPENAI_API_KEY` (ephemeral session token) into the sandbox. Because `/workspace/.git` is mounted read-only and `--network=none` is enforced, ensure your CLI uses `OPENAI_API_BASE` and does not write to `.git/`.
+3. **Verify and test:**
+   ```bash
+   batuta config show
+   batuta doctor
+   batuta fix "Describe a small change" --dry-run
+   ```
+
+For more examples (Codex CLI, Claude Code, wrapper scripts) and the Python `batuta.coding_workers` plugin entry-point API, see [Configuration Reference — Replacing Aider with a Custom Coding CLI](configuration.md#replacing-aider-with-a-custom-coding-cli-custom_cli-or-plugin).
