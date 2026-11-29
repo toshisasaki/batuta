@@ -213,6 +213,25 @@ class ModelGatewayProxy:
                     await self._send_json(writer, 400, {"error": "Invalid temperature value"})
                     return
                 response_format = payload.get("response_format")
+                tools = payload.get("tools")
+                if tools is not None and not isinstance(tools, list):
+                    await self._send_json(writer, 400, {"error": "tools must be a list"})
+                    return
+                tool_choice = payload.get("tool_choice")
+                raw_parallel = payload.get("parallel_tool_calls")
+                parallel_tool_calls = bool(raw_parallel) if raw_parallel is not None else None
+                raw_max_tokens = payload.get("max_tokens")
+                if raw_max_tokens is None:
+                    raw_max_tokens = payload.get("max_completion_tokens")
+                max_tokens: int | None = None
+                if raw_max_tokens is not None:
+                    try:
+                        max_tokens = int(raw_max_tokens)
+                        if max_tokens < 1:
+                            raise ValueError("must be >= 1")
+                    except (TypeError, ValueError):
+                        await self._send_json(writer, 400, {"error": "Invalid max_tokens value"})
+                        return
                 stream = bool(payload.get("stream", False))
 
                 tel_cm = (
@@ -238,6 +257,10 @@ class ModelGatewayProxy:
                                 escalated_from_rank=routing.escalated_from_rank,
                                 temperature=temperature,
                                 response_format=response_format,
+                                tools=tools,
+                                tool_choice=tool_choice,
+                                parallel_tool_calls=parallel_tool_calls,
+                                max_tokens=max_tokens,
                             )
                             self._last_metadata[routing.session_id] = metadata
                             sse_headers_sent = True
@@ -250,6 +273,10 @@ class ModelGatewayProxy:
                                 escalated_from_rank=routing.escalated_from_rank,
                                 temperature=temperature,
                                 response_format=response_format,
+                                tools=tools,
+                                tool_choice=tool_choice,
+                                parallel_tool_calls=parallel_tool_calls,
+                                max_tokens=max_tokens,
                             )
                             self._last_metadata[routing.session_id] = metadata
                             await self._send_json(writer, 200, response_json)

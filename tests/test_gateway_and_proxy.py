@@ -317,3 +317,132 @@ async def test_proxy_revokes_previous_token_on_rotation_and_handles_null_tempera
                 content=b"{bad-json",
             )
             assert r_bad.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_proxy_forwards_tools_tool_choice_and_stream_tool_calls(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai")
+    registry = ModelRegistry("src/batuta/defaults/models.yaml")
+
+    captured_calls: list[dict] = []
+
+    async def fake_acompletion(**kwargs):
+        captured_calls.append(dict(kwargs))
+        if kwargs.get("stream"):
+
+            async def _gen():
+                yield {
+                    "id": "chatcmpl-tool-stream",
+                    "object": "chat.completion.chunk",
+                    "model": kwargs["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": '{"path":"a.py"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+
+            return _gen()
+
+        return {
+            "id": "chatcmpl-tool-1",
+            "object": "chat.completion",
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+        }
+
+    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
+
+    tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }
+    ]
+
+    async with ModelGatewayProxy(registry, socket_dir=None, tcp_port=0) as proxy:
+        token = proxy.set_session_routing(session_id="sb-tools", rank=3)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy.bound_tcp_port}") as client:
+            # 1. Non-streaming tool call passthrough
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "messages": [{"role": "user", "content": "read a.py"}],
+                    "tools": tool_defs,
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": False,
+                    "max_tokens": 512,
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "read_file"
+            assert captured_calls[0]["tools"] == tool_defs
+            assert captured_calls[0]["tool_choice"] == "auto"
+            assert captured_calls[0]["parallel_tool_calls"] is False
+            assert captured_calls[0]["max_tokens"] == 512
+
+            # 2. Streaming tool call delta passthrough
+            stream_resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "messages": [{"role": "user", "content": "read a.py"}],
+                    "tools": tool_defs,
+                    "tool_choice": {"type": "function", "function": {"name": "read_file"}},
+                    "stream": True,
+                },
+            )
+            assert stream_resp.status_code == 200
+            assert "read_file" in stream_resp.text
+            assert "data: [DONE]" in stream_resp.text
+            assert captured_calls[1]["tools"] == tool_defs
+            assert captured_calls[1]["tool_choice"] == {
+                "type": "function",
+                "function": {"name": "read_file"},
+            }
+
+            # 3. Invalid tools type rejected with 400
+            bad = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"messages": [{"role": "user", "content": "hi"}], "tools": "not-a-list"},
+            )
+            assert bad.status_code == 400

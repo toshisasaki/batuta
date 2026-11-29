@@ -271,7 +271,7 @@ You can swap in any other headless coding CLI (e.g., OpenCode, Codex CLI, Claude
      docker:
        image: batuta-sandbox-opencode:latest
    ```
-   **How other providers (Gemini, Anthropic, DeepSeek, Ollama) work with OpenCode:** Batuta never injects `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY` into the air-gapped sandbox. Instead, it injects `OPENAI_BASE_URL` / `OPENAI_API_BASE` (`http://127.0.0.1:8080/v1`) and an ephemeral `OPENAI_API_KEY`. Point OpenCode at a single OpenAI-compatible `batuta` provider (see the copy-paste `opencode.json` snippet in [docs/configuration.md](configuration.md#replacing-aider-with-a-custom-coding-cli-custom_cli-or-plugin)), and Batuta's host proxy automatically routes every request to whichever provider (`google`, `anthropic`, `deepseek`, `openai`, or `ollama`) is configured for the current rank in `models.yaml`.
+   **How other providers (Gemini, Anthropic, DeepSeek, Ollama) work with OpenCode:** Batuta never injects `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY` into the air-gapped sandbox. Instead, it injects `OPENAI_BASE_URL` / `OPENAI_API_BASE` (`http://127.0.0.1:18080/v1`) and an ephemeral `OPENAI_API_KEY`. Point OpenCode at a single OpenAI-compatible `batuta` provider (see the copy-paste `opencode.json` snippet in [docs/configuration.md](configuration.md#replacing-aider-with-a-custom-coding-cli-custom_cli-or-plugin)), and Batuta's host proxy automatically forwards messages, `tools` / `tool_choice`, and streaming `delta.tool_calls` to whichever provider (`google`, `anthropic`, `deepseek`, `openai`, or `ollama`) is configured for the current rank in `models.yaml`.
 3. **Verify and test:**
    ```bash
    batuta config show

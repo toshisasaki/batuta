@@ -172,12 +172,18 @@ def _normalize_litellm_response(raw_response: Any) -> dict[str, Any]:
     norm_choices = []
     for idx, ch in enumerate(choices):
         msg = getattr(ch, "message", None)
-        content = getattr(msg, "content", "") if msg is not None else ""
+        content = getattr(msg, "content", None) if msg is not None else ""
         role = getattr(msg, "role", "assistant") if msg is not None else "assistant"
+        msg_dict: dict[str, Any] = {"role": role, "content": content}
+        tool_calls = getattr(msg, "tool_calls", None) if msg is not None else None
+        if tool_calls:
+            msg_dict["tool_calls"] = [
+                tc.model_dump() if hasattr(tc, "model_dump") else tc for tc in tool_calls
+            ]
         norm_choices.append(
             {
                 "index": getattr(ch, "index", idx),
-                "message": {"role": role, "content": content},
+                "message": msg_dict,
                 "finish_reason": getattr(ch, "finish_reason", "stop"),
             }
         )
@@ -461,6 +467,11 @@ class ModelRegistry:
         messages: list[dict[str, Any]],
         temperature: float,
         response_format: dict[str, Any] | None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             **self.format_litellm_params(endpoint),
@@ -469,6 +480,14 @@ class ModelRegistry:
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if tools is not None:
+            kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+        if parallel_tool_calls is not None:
+            kwargs["parallel_tool_calls"] = parallel_tool_calls
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         return kwargs
 
     def invoke_with_failover(
@@ -572,6 +591,10 @@ class ModelRegistry:
         escalated_from_rank: int | None = None,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[dict[str, Any], ModelBindingMetadata]:
         self._check_breaker()
         started_iso = datetime.now(UTC).isoformat()
@@ -580,7 +603,16 @@ class ModelRegistry:
 
         def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
             raw = litellm.completion(
-                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
+                **self._build_completion_kwargs(
+                    endpoint,
+                    messages,
+                    temperature,
+                    response_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                    max_tokens=max_tokens,
+                )
             )
             return _normalize_litellm_response(raw)
 
@@ -609,6 +641,10 @@ class ModelRegistry:
         escalated_from_rank: int | None = None,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[dict[str, Any], ModelBindingMetadata]:
         captured_ctx = _TELEMETRY_CONTEXT.get()
         if captured_ctx is not None and self._circuit_breaker is not None:
@@ -621,7 +657,16 @@ class ModelRegistry:
 
         async def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
             raw = await litellm.acompletion(
-                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
+                **self._build_completion_kwargs(
+                    endpoint,
+                    messages,
+                    temperature,
+                    response_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                    max_tokens=max_tokens,
+                )
             )
             return _normalize_litellm_response(raw)
 
@@ -652,6 +697,10 @@ class ModelRegistry:
         escalated_from_rank: int | None = None,
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[AsyncIterator[dict[str, Any]], ModelBindingMetadata]:
         """Streams SSE completion chunks while recording exact or estimated token telemetry."""
         captured_ctx = _TELEMETRY_CONTEXT.get()
@@ -664,16 +713,18 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> Any:
-            params = self.format_litellm_params(endpoint)
-            kwargs: dict[str, Any] = {
-                **params,
-                "messages": messages,
-                "temperature": temperature,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
+            kwargs = self._build_completion_kwargs(
+                endpoint,
+                messages,
+                temperature,
+                response_format,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                max_tokens=max_tokens,
+            )
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
             return await litellm.acompletion(**kwargs)
 
         raw_stream, meta = await self.invoke_with_failover_async(
@@ -704,8 +755,11 @@ class ModelRegistry:
                             seen_usage = dict(chunk["usage"])
                         for ch in chunk.get("choices") or []:
                             delta = ch.get("delta") or ch.get("message") or {}
-                            if isinstance(delta, dict) and delta.get("content"):
-                                accumulated_parts.append(str(delta["content"]))
+                            if isinstance(delta, dict):
+                                if delta.get("content"):
+                                    accumulated_parts.append(str(delta["content"]))
+                                if delta.get("tool_calls"):
+                                    accumulated_parts.append(str(delta["tool_calls"]))
                         yield chunk
                 else:
                     norm = _normalize_litellm_response(raw_stream)
@@ -714,9 +768,13 @@ class ModelRegistry:
                     choices = norm.get("choices") or []
                     first = choices[0] if choices else {}
                     msg = first.get("message") or {}
-                    content = str(msg.get("content", ""))
+                    content = msg.get("content")
                     if content:
-                        accumulated_parts.append(content)
+                        accumulated_parts.append(str(content))
+                    delta_out: dict[str, Any] = {"role": "assistant", "content": content}
+                    if msg.get("tool_calls"):
+                        delta_out["tool_calls"] = msg["tool_calls"]
+                        accumulated_parts.append(str(msg["tool_calls"]))
                     yield {
                         "id": norm.get("id", "chatcmpl-batuta"),
                         "object": "chat.completion.chunk",
@@ -724,7 +782,7 @@ class ModelRegistry:
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"role": "assistant", "content": content},
+                                "delta": delta_out,
                                 "finish_reason": first.get("finish_reason", "stop"),
                             }
                         ],
