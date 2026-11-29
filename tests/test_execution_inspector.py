@@ -94,3 +94,93 @@ async def test_active_execution_trace_propagates_across_asyncio_to_thread() -> N
     assert detail["current_node"] == "run_verification_gates"
     assert detail["logs"][0]["message"] == "Running gate 1/6: BUILD"
     assert detail["logs"][0]["category"] == "gate"
+
+
+def test_workflow_captures_worker_log_gate_outputs_and_substep_trace_logs(tmp_path) -> None:
+    import subprocess
+    from pathlib import Path
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.graph.workflow import WorkflowDependencies, WorkflowOptions, build_workflow_graph
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.sandbox.manager import SandboxManager
+    from batuta.vcs.pr_publisher import DraftPRPublisher
+    from batuta.verification.gate_runner import VerificationGateRunner
+    from batuta.workers.coding_harness import HeadlessCodingHarness
+
+    repo = Path(tmp_path) / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.dev"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "app.py").write_text("def hi():\n    return 'ok'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    registry = ModelRegistry("src/batuta/defaults/models.yaml")
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=KnowledgeStore(tmp_path / "knowledge"),
+        sandbox_manager=SandboxManager("config/sandbox.yaml", dry_run=True),
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        dry_run_vcs=True,
+    )
+    graph = build_workflow_graph(
+        deps,
+        options=WorkflowOptions(
+            enable_deliberation=False,
+            enable_peer_review=False,
+            enable_post_patch_policy=False,
+            enable_triage_governance=False,
+        ),
+    )
+
+    tracker = ExecutionTraceTracker()
+    thread_id = "batuta-TRACE-1"
+    state = {
+        "task": {
+            "ticket_id": "TRACE-1",
+            "repo_url": str(repo),
+            "base_branch": "main",
+            "title": "Smoke trace",
+            "description": "Verify step artifacts and logs",
+            "target_files": ["app.py"],
+            "test_commands": ["pytest -q"],
+            "lint_commands": ["ruff check app.py"],
+            "initial_rank": 1,
+            "max_attempts": 2,
+        },
+        "thread_id": thread_id,
+        "sandbox_id": None,
+        "branch_name": "batuta/TRACE-1",
+        "current_rank": 1,
+        "attempt_number": 1,
+        "hydrated_context": None,
+        "patch_result": None,
+        "verification_report": None,
+        "failure_diagnostics": [],
+        "session_annotations": [],
+        "retrospective_report": None,
+        "status": "INGESTED",
+        "pr_url": None,
+    }
+    with active_execution_trace(tracker, thread_id):
+        final_state = graph.invoke(state, config={"configurable": {"thread_id": thread_id}})
+
+    # Verify step artifacts populated
+    assert "worker_log" in (final_state.get("patch_result") or {})
+    assert "DRY_RUN" in (final_state["patch_result"]["worker_log"] or "")
+    gate_results = (final_state.get("verification_report") or {}).get("gate_results") or []
+    assert gate_results
+    assert any(g.get("command") for g in gate_results)
+    assert any("DRY_RUN" in (g.get("output_excerpt") or "") for g in gate_results)
+
+    # Verify live sub-step trace captured nodes + coding/gate logs
+    traced = tracker.get_execution(thread_id)
+    assert traced is not None
+    step_nodes = {s["node"] for s in traced["steps"]}
+    assert {"provision_sandbox", "run_implementer", "run_verification"}.issubset(step_nodes)
+    categories = {lg["category"] for lg in traced["logs"]}
+    assert {"coding", "gate"}.issubset(categories)

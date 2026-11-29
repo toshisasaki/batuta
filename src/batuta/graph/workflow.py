@@ -21,6 +21,7 @@ from batuta.deliberation.schemas import (
     ImplementationSpec,
     TestPlan,
 )
+from batuta.execution_trace import emit_node_enter, emit_trace_log
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelRegistry,
@@ -824,6 +825,12 @@ class WorkflowNodes:
         return out
 
     def hydrate_context(self, state: BatutaWorkflowState) -> dict[str, Any]:
+        emit_node_enter(
+            "hydrate_context",
+            status="HYDRATING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+        )
         task = state["task"]
         target_files = task["target_files"]
         repo_url = task["repo_url"]
@@ -886,6 +893,12 @@ class WorkflowNodes:
         }
 
     def triage_governance_gate(self, state: BatutaWorkflowState) -> Command[Any]:
+        emit_node_enter(
+            "triage_governance_gate",
+            status="TRIAGING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+        )
         next_after_triage: Literal["run_deliberation", "provision_sandbox"] = (
             "run_deliberation" if self.flags.enable_deliberation else "provision_sandbox"
         )
@@ -955,6 +968,12 @@ class WorkflowNodes:
         self, state: BatutaWorkflowState
     ) -> Command[Literal["provision_sandbox", "hitl_escalation"]]:
         assert self.orchestrator is not None
+        emit_node_enter(
+            "run_deliberation",
+            status="DEBATING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+        )
         self._check_preemption(state, "run_deliberation")
         task = state["task"]
         try:
@@ -1016,8 +1035,19 @@ class WorkflowNodes:
         )
 
     def provision_sandbox(self, state: BatutaWorkflowState) -> dict[str, Any]:
+        emit_node_enter(
+            "provision_sandbox",
+            status="PROVISIONING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+        )
         self._check_preemption(state, "provision_sandbox")
         sandbox_id, ws_path, ws_ephemeral = self._provision_fresh_sandbox(state)
+        emit_trace_log(
+            "provision_sandbox",
+            f"Sandbox {sandbox_id} ready (branch={state.get('branch_name')})",
+            category="lifecycle",
+        )
         return {
             "sandbox_id": sandbox_id,
             "workspace_path": ws_path,
@@ -1026,6 +1056,13 @@ class WorkflowNodes:
         }
 
     def run_implementer(self, state: BatutaWorkflowState) -> Command[Any]:
+        emit_node_enter(
+            "run_implementer",
+            status="IMPLEMENTING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            workspace_path=state.get("workspace_path"),
+        )
         was_preempted = self._check_preemption(state, "run_implementer")
         task = state["task"]
         sandbox_id = state.get("sandbox_id")
@@ -1072,6 +1109,15 @@ class WorkflowNodes:
         annotations = self._append_insight_annotations(
             state, "IMPLEMENT", patch_result.discovered_insights
         )
+        _, diff_sha, preview_diff = self._extract_workspace_diff_cached(
+            {**state, "workspace_path": ws_path}
+        )
+        if preview_diff:
+            emit_trace_log(
+                "run_implementer",
+                f"Captured workspace diff ({len(preview_diff)} chars, sha256:{diff_sha[:10]})",
+                category="diff",
+            )
         return Command(
             goto="run_verification",
             update={
@@ -1079,12 +1125,20 @@ class WorkflowNodes:
                 "workspace_path": ws_path,
                 "workspace_ephemeral": ws_ephemeral,
                 "patch_result": patch_result.model_dump(),
+                "latest_git_diff": preview_diff,
                 "session_annotations": annotations,
                 "status": "IMPLEMENTING",
             },
         )
 
     def run_verification(self, state: BatutaWorkflowState) -> Command[Any]:
+        emit_node_enter(
+            "run_verification",
+            status="VERIFYING",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            workspace_path=state.get("workspace_path"),
+        )
         task = state["task"]
         sandbox_id = state["sandbox_id"]
         assert sandbox_id is not None
@@ -1166,6 +1220,13 @@ class WorkflowNodes:
 
     def run_peer_review(self, state: BatutaWorkflowState) -> Command[Any]:
         assert self.reviewer is not None
+        emit_node_enter(
+            "run_peer_review",
+            status="CODE_REVIEW",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            workspace_path=state.get("workspace_path"),
+        )
         was_preempted = self._check_preemption(state, "run_peer_review")
         if was_preempted or not self._sandbox_is_active(state):
             return Command(
@@ -1268,6 +1329,13 @@ class WorkflowNodes:
 
         patch_result = state.get("patch_result") or {}
         ws_path = state.get("workspace_path")
+        emit_node_enter(
+            "post_patch_policy_gate",
+            status="POLICY_CHECK",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            workspace_path=ws_path,
+        )
         all_changed_files = list(
             dict.fromkeys(
                 [
@@ -1297,6 +1365,13 @@ class WorkflowNodes:
         )
 
     def publish_draft_pr(self, state: BatutaWorkflowState) -> dict[str, Any]:
+        emit_node_enter(
+            "publish_draft_pr",
+            status="PUBLISHING_PR",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            workspace_path=state.get("workspace_path"),
+        )
         task = state["task"]
         patch_result = state.get("patch_result") or {}
         routing = ModelBindingMetadata(**patch_result["model_routing"])
@@ -1326,6 +1401,13 @@ class WorkflowNodes:
 
     def hitl_escalation(self, state: BatutaWorkflowState) -> Command[Any]:
         stage = state.get("hitl_stage") or "VERIFICATION"
+        emit_node_enter(
+            "hitl_escalation",
+            status="ESCALATED_HITL",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+            detail=f"Stage: {stage}",
+        )
         report = state.get("verification_report") or {}
         gate_results = report.get("gate_results") or []
         gitleaks_failed = any(
@@ -1392,6 +1474,12 @@ class WorkflowNodes:
         )
 
     def run_retrospective(self, state: BatutaWorkflowState) -> dict[str, Any]:
+        emit_node_enter(
+            "run_retrospective",
+            status="RETROSPECTIVE",
+            rank=state.get("current_rank"),
+            attempt=state.get("attempt_number"),
+        )
         task = state["task"]
         ticket_id = task["ticket_id"]
         delib = state.get("deliberation_result") or {}

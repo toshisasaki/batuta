@@ -1,5 +1,6 @@
 import re
 import shlex
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -7,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from batuta.defaults import resolve_config_path
+from batuta.execution_trace import emit_trace_log
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
@@ -54,6 +56,9 @@ class GateCheckResult(BaseModel):
     passed: bool
     exit_code: int
     concise_error_summary: str
+    command: list[str] = Field(default_factory=list)
+    duration_ms: float = 0.0
+    output_excerpt: str = ""
 
 
 class VerificationReport(BaseModel):
@@ -263,6 +268,15 @@ class VerificationGateRunner:
 
         detected = self._detect_toolchain_for_task(task, session.workspace_path)
 
+        def _format_gate_output(stdout: str, stderr: str, *, max_chars: int = 4000) -> str:
+            combined = "\n".join(p.strip() for p in (stdout, stderr) if p and p.strip())
+            if not combined:
+                return ""
+            cleaned = _ANSI_ESCAPE_RE.sub("", combined)
+            if len(cleaned) <= max_chars:
+                return cleaned
+            return "...(truncated)...\n" + cleaned[-max_chars:]
+
         def _execute_gate(gate: GateName) -> GateCheckResult:
             commands = self.resolve_gate_commands(
                 gate,
@@ -273,6 +287,9 @@ class VerificationGateRunner:
                 detected_toolchain=detected,
             )
             if not commands:
+                emit_trace_log(
+                    "run_verification", f"Gate {gate} skipped (no command)", category="gate"
+                )
                 return GateCheckResult(
                     gate_name=gate,
                     passed=True,
@@ -280,26 +297,57 @@ class VerificationGateRunner:
                     concise_error_summary="",
                 )
 
+            started = time.monotonic()
+            last_cmd: list[str] = []
+            output_chunks: list[str] = []
             for cmd in commands:
+                last_cmd = list(cmd)
+                emit_trace_log(
+                    "run_verification",
+                    f"Running gate {gate}: {' '.join(cmd[:8])}",
+                    category="gate",
+                )
                 res = sandbox_manager.exec_in_sandbox(session_id, cmd)
+                excerpt = _format_gate_output(res.stdout, res.stderr)
+                if excerpt:
+                    output_chunks.append(excerpt)
                 if res.exit_code != 0:
+                    elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
                     summary = self.extract_concise_error_summary(
                         gate_name=gate,
                         stdout=res.stdout,
                         stderr=res.stderr,
+                    )
+                    emit_trace_log(
+                        "run_verification",
+                        f"Gate {gate} FAILED (exit {res.exit_code}, {elapsed_ms:.0f}ms)",
+                        category="gate",
+                        level="error",
                     )
                     return GateCheckResult(
                         gate_name=gate,
                         passed=False,
                         exit_code=res.exit_code,
                         concise_error_summary=summary,
+                        command=last_cmd,
+                        duration_ms=elapsed_ms,
+                        output_excerpt="\n".join(output_chunks)[-4000:],
                     )
 
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+            emit_trace_log(
+                "run_verification",
+                f"Gate {gate} PASSED ({elapsed_ms:.0f}ms)",
+                category="gate",
+            )
             return GateCheckResult(
                 gate_name=gate,
                 passed=True,
                 exit_code=0,
                 concise_error_summary="",
+                command=last_cmd,
+                duration_ms=elapsed_ms,
+                output_excerpt="\n".join(output_chunks)[-4000:],
             )
 
         return self.evaluate_gates(

@@ -19,6 +19,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from batuta.defaults import resolve_config_path
+from batuta.execution_trace import emit_trace_log
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class ModelEndpointConfig(BaseModel):
     model: str
     base_url: str | None = None
     api_key_env: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1)
     cost_per_1k_input_tokens: float | None = None
     cost_per_1k_output_tokens: float | None = None
 
@@ -145,7 +147,7 @@ class TierConfig(BaseModel):
 class EscalationPolicyConfig(BaseModel):
     max_rank: int = Field(ge=1)
     step_up_on_failure: bool = True
-    request_timeout_seconds: int = 90
+    request_timeout_seconds: int = Field(default=300, ge=1)
 
 
 class EmbeddingsConfig(BaseModel):
@@ -282,6 +284,13 @@ class ModelRegistry:
             ended_at=datetime.now(UTC).isoformat(),
         )
         self._telemetry_store.record_span(span)
+        emit_trace_log(
+            ctx["phase"],
+            f"LLM {span.agent_role} -> {span.provider}/{span.model} "
+            f"(rank {span.resolved_rank}) · {span.total_tokens} tok · {span.duration_ms:.0f}ms",
+            category="llm",
+            level="error" if status == "ERROR" else "info",
+        )
 
     def _record_failover_error_span(
         self,
@@ -360,7 +369,11 @@ class ModelRegistry:
 
     def format_litellm_params(self, endpoint: ModelEndpointConfig) -> dict[str, Any]:
         params: dict[str, Any] = {
-            "timeout": self.config.escalation_policy.request_timeout_seconds,
+            "timeout": (
+                endpoint.timeout_seconds
+                if endpoint.timeout_seconds is not None
+                else self.config.escalation_policy.request_timeout_seconds
+            ),
         }
         if endpoint.provider == "google":
             params["model"] = f"gemini/{endpoint.model}"

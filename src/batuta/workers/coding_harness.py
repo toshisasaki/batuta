@@ -1,4 +1,5 @@
 import logging
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -6,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from batuta.execution_trace import emit_trace_log
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.gateway.proxy import ModelGatewayProxy, parse_proxy_url
 from batuta.knowledge.schemas import CandidateInsight
@@ -25,6 +27,17 @@ from batuta.workers.adapters import (
 )
 
 logger = logging.getLogger(__name__)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _format_worker_log(stdout: str, stderr: str, *, max_chars: int = 8000) -> str:
+    parts = [p.strip() for p in (stdout, stderr) if p and p.strip()]
+    if not parts:
+        return ""
+    cleaned = _ANSI_RE.sub("", "\n".join(parts))
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return "...(truncated)...\n" + cleaned[-max_chars:]
 
 
 class PatchExecutionResult(BaseModel):
@@ -38,6 +51,7 @@ class PatchExecutionResult(BaseModel):
     spec_adherence_checklist: list[str]
     unresolved_blockers: list[str] = Field(default_factory=list)
     ready_for_verification: bool = True
+    worker_log: str = ""
     discovered_insights: list[CandidateInsight] = Field(default_factory=list)
     invalidated_knowledge_ids: list[str] = Field(default_factory=list)
 
@@ -313,6 +327,12 @@ class HeadlessCodingHarness:
         )
 
         before_git_meta = snapshot_git_metadata(session.workspace_path)
+        emit_trace_log(
+            "run_implementer",
+            f"Starting {active_adapter.name} on {len(effective_target_files)} target file(s) "
+            f"(rank={current_rank}, attempt={attempt_number}, model={primary_model.provider}/{primary_model.model})",
+            category="coding",
+        )
         run_outcome = active_adapter.run(worker_ctx)
         if (
             self.adapter is None
@@ -327,6 +347,12 @@ class HeadlessCodingHarness:
                     "Coding worker 'aider' exited with code %s and made no changes; "
                     "falling back to native_patch adapter.",
                     run_outcome.exit_code,
+                )
+                emit_trace_log(
+                    "run_implementer",
+                    f"aider exited with code {run_outcome.exit_code} without edits; falling back to native_patch",
+                    category="coding",
+                    level="warn",
                 )
                 run_outcome = NativePatchWorkerAdapter().run(worker_ctx)
         git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
@@ -387,6 +413,16 @@ class HeadlessCodingHarness:
         for tamper in git_tamper_errors:
             unresolved_blockers.append(f"SECURITY_BLOCKER: {tamper}")
 
+        worker_log = _format_worker_log(run_outcome.stdout, run_outcome.stderr)
+        emit_trace_log(
+            "run_implementer",
+            f"{run_outcome.adapter_name} finished (exit={run_outcome.exit_code}): "
+            f"{len(modified_files)} modified, {len(added_test_files)} test file(s)"
+            + (f", {len(unauthorized)} out-of-scope reverted" if unauthorized else ""),
+            category="coding",
+            level="error" if (run_outcome.exit_code != 0 or git_tamper_errors) else "info",
+        )
+
         return PatchExecutionResult(
             model_routing=routing,
             ticket_id=ticket_id,
@@ -398,5 +434,6 @@ class HeadlessCodingHarness:
             spec_adherence_checklist=checklist,
             unresolved_blockers=unresolved_blockers,
             ready_for_verification=(run_outcome.exit_code == 0 and not git_tamper_errors),
+            worker_log=worker_log,
             discovered_insights=run_outcome.discovered_insights,
         )

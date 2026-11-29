@@ -18,6 +18,7 @@ from batuta.deliberation.schemas import (
     TestPlan,
     is_unanimous_consensus,
 )
+from batuta.execution_trace import emit_trace_log
 from batuta.gateway.model_registry import ModelBindingMetadata, ModelRegistry
 from batuta.knowledge.schemas import CandidateInsight
 
@@ -177,6 +178,11 @@ class BatutaGroupChatOrchestrator:
             base_turn = (round_num - 1) * 3
 
             # Turn 1 / 4: Lead Architect
+            emit_trace_log(
+                "run_deliberation",
+                f"Round {round_num} Turn {base_turn + 1}/6: LeadArchitect drafting implementation spec...",
+                category="lifecycle",
+            )
             spec = self.architect.propose_or_revise_spec(
                 ticket_id=ticket_id,
                 title=title,
@@ -188,6 +194,11 @@ class BatutaGroupChatOrchestrator:
                 qa_feedback=test_plan,
                 security_feedback=audit_verdict,
                 human_revision_notes=human_revision_notes,
+            )
+            emit_trace_log(
+                "run_deliberation",
+                f"LeadArchitect: [{spec.consensus_status}] {len(spec.file_plans)} file plan(s)",
+                category="lifecycle",
             )
             transcript.append(
                 DebateTurnRecord(
@@ -203,6 +214,11 @@ class BatutaGroupChatOrchestrator:
             all_invalidated.extend(spec.invalidated_knowledge_ids)
 
             # Turn 2 / 5: QA & Test Strategist
+            emit_trace_log(
+                "run_deliberation",
+                f"Round {round_num} Turn {base_turn + 2}/6: QATestStrategist reviewing spec & planning tests...",
+                category="lifecycle",
+            )
             test_plan = self.qa_strategist.review_spec_and_plan_tests(
                 ticket_id=ticket_id,
                 title=title,
@@ -211,6 +227,11 @@ class BatutaGroupChatOrchestrator:
                 spec=spec,
                 round_number=round_num,
                 prior_test_plan=test_plan,
+            )
+            emit_trace_log(
+                "run_deliberation",
+                f"QATestStrategist: [{test_plan.qa_sign_off}] {len(test_plan.test_cases)} test case(s)",
+                category="lifecycle",
             )
             transcript.append(
                 DebateTurnRecord(
@@ -226,6 +247,11 @@ class BatutaGroupChatOrchestrator:
             all_invalidated.extend(test_plan.invalidated_knowledge_ids)
 
             # Turn 3 / 6: Security & Standards Auditor
+            emit_trace_log(
+                "run_deliberation",
+                f"Round {round_num} Turn {base_turn + 3}/6: SecurityStandardsAuditor auditing design...",
+                category="lifecycle",
+            )
             audit_verdict = self.security_auditor.audit_design(
                 ticket_id=ticket_id,
                 title=title,
@@ -234,6 +260,12 @@ class BatutaGroupChatOrchestrator:
                 spec=spec,
                 test_plan=test_plan,
                 round_number=round_num,
+            )
+            emit_trace_log(
+                "run_deliberation",
+                f"SecurityStandardsAuditor: [{audit_verdict.verdict}] {len(audit_verdict.findings)} finding(s)",
+                category="lifecycle",
+                level="warn" if audit_verdict.verdict != "APPROVED" else "info",
             )
             transcript.append(
                 DebateTurnRecord(
