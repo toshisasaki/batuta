@@ -175,6 +175,11 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
         "unresolved_blockers",
         "failure_diagnostics",
         "re_interrupted",
+        "liveExecBanner",
+        "decisionHistoryHost",
+        "event: node_progress",
+        "renderWorkflowStepper",
+        "/api/v1/decisions",
         "/api/v1/overview",
         "/icon.svg",
     ):
@@ -241,3 +246,92 @@ async def test_pwa_cookie_auth_secure_proxy_flag_sw_bypass_and_telemetry_role_ta
             sc_out = r_logout.headers.get("set-cookie", "")
             assert "Max-Age=0" in sc_out
             assert "; Secure" in sc_out
+
+
+@pytest.mark.asyncio
+async def test_decisions_history_and_live_node_progress_endpoints(tmp_path: Path) -> None:
+    from batuta.backlog.scheduler import DualTrackScheduler
+    from batuta.backlog.store import BacklogStore
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.audit_log import GovernanceAuditLog
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.mcp_server.http_server import BatutaControlHttpServer
+    from batuta.mcp_server.service import BatutaControlService
+    from batuta.telemetry.store import TelemetryStore
+    from batuta.triage.router import TriageRouterAgent
+
+    backlog_store = BacklogStore(tmp_path / "backlog.db")
+    knowledge_store = KnowledgeStore(tmp_path / "knowledge")
+    telemetry_store = TelemetryStore(tmp_path / "telemetry.db")
+    audit_log = GovernanceAuditLog(tmp_path / "audit.db")
+    registry = ModelRegistry("src/batuta/defaults/models.yaml")
+    scheduler = DualTrackScheduler(
+        backlog_store=backlog_store,
+        triage_router=TriageRouterAgent(registry, dry_run=True),
+    )
+
+    class _DummyGraph:
+        def get_state(self, config):
+            return None
+
+    audit_log.record_decision(
+        thread_id="batuta-T-HIST-1",
+        ticket_id="T-HIST-1",
+        hitl_stage="POST_PATCH_POLICY",
+        decision="APPROVE",
+        reviewer_identity="alice@example.com",
+        revision_instructions="Looks clean",
+    )
+
+    service = BatutaControlService(
+        graph=_DummyGraph(),
+        backlog_store=backlog_store,
+        scheduler=scheduler,
+        knowledge_store=knowledge_store,
+        telemetry_store=telemetry_store,
+        audit_log=audit_log,
+        worker_enabled=True,
+        worker_concurrency=2,
+    )
+    service.record_execution_progress(
+        {
+            "thread_id": "batuta-T-LIVE-1",
+            "ticket_id": "T-LIVE-1",
+            "title": "Fix race condition",
+            "track": "TRACK_B_BUG",
+            "worker_id": "worker-1",
+            "current_node": "run_coding_worker",
+            "status": "IMPLEMENTING",
+            "rank": 2,
+            "attempt": 1,
+            "active": True,
+        }
+    )
+
+    async with BatutaControlHttpServer(
+        service, host="127.0.0.1", port=0, auth_token="hist-secret"
+    ) as server:
+        headers = {"Authorization": "Bearer hist-secret"}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server.bound_port}") as client:
+            dec_resp = await client.get("/api/v1/decisions", headers=headers)
+            assert dec_resp.status_code == 200
+            dec_data = dec_resp.json()
+            assert dec_data["total"] == 1
+            assert dec_data["decisions"][0]["reviewer_identity"] == "alice@example.com"
+            assert dec_data["decisions"][0]["decision"] == "APPROVE"
+            assert dec_data["decisions"][0]["ticket_id"] == "T-HIST-1"
+
+            act_resp = await client.get("/api/v1/activity", headers=headers)
+            assert act_resp.status_code == 200
+            act_data = act_resp.json()
+            assert act_data["worker_pool"] == {"enabled": True, "concurrency": 2}
+            assert len(act_data["live_executions"]) == 1
+            assert act_data["live_executions"][0]["current_node"] == "run_coding_worker"
+            assert act_data["live_executions"][0]["rank"] == 2
+            assert len(act_data["recent_activity"]) == 1
+
+            ov_resp = await client.get("/api/v1/overview", headers=headers)
+            assert ov_resp.status_code == 200
+            ov = ov_resp.json()
+            assert len(ov["live_executions"]) == 1
+            assert ov["worker_pool"]["enabled"] is True

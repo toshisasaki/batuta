@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from langgraph.types import Command
@@ -48,11 +49,84 @@ class BatutaControlService:
         self.worker_concurrency = max(0, int(worker_concurrency))
         self._tracked_threads: set[str] = set()
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._live_executions: dict[str, dict[str, Any]] = {}
+        self._recent_activity: list[dict[str, Any]] = []
 
     def set_worker_pool_status(self, *, enabled: bool, concurrency: int) -> None:
         """Records embedded background worker pool configuration for dashboard visibility."""
         self.worker_enabled = bool(enabled)
         self.worker_concurrency = max(0, int(concurrency)) if enabled else 0
+
+    def record_execution_progress(self, payload: dict[str, Any]) -> None:
+        """Tracks active workflow node transitions and broadcasts live SSE node_progress events."""
+        thread_id = str(payload.get("thread_id") or "")
+        if not thread_id:
+            return
+        now_iso = datetime.now(UTC).isoformat()
+        existing = self._live_executions.get(thread_id) or {}
+        active = bool(payload.get("active", True))
+        entry = {
+            "thread_id": thread_id,
+            "ticket_id": str(
+                payload.get("ticket_id")
+                or existing.get("ticket_id")
+                or thread_id.removeprefix("batuta-")
+            ),
+            "title": str(payload.get("title") or existing.get("title") or ""),
+            "track": str(payload.get("track") or existing.get("track") or ""),
+            "worker_id": str(payload.get("worker_id") or existing.get("worker_id") or "control"),
+            "current_node": str(payload.get("current_node") or "running"),
+            "status": str(payload.get("status") or "RUNNING"),
+            "rank": payload.get("rank")
+            if payload.get("rank") is not None
+            else existing.get("rank"),
+            "attempt": (
+                payload.get("attempt")
+                if payload.get("attempt") is not None
+                else existing.get("attempt")
+            ),
+            "detail": str(payload.get("detail") or ""),
+            "active": active,
+            "started_at": str(existing.get("started_at") or now_iso),
+            "updated_at": now_iso,
+        }
+        if active:
+            self._live_executions[thread_id] = entry
+        else:
+            self._live_executions.pop(thread_id, None)
+        self._recent_activity.append(entry)
+        if len(self._recent_activity) > 40:
+            self._recent_activity = self._recent_activity[-40:]
+        self.publish_event("node_progress", entry, relay_cluster=False)
+
+    async def aget_decisions(self, *, limit: int = 50) -> dict[str, Any]:
+        """Returns recent governance/HITL decisions (newest first) enriched with ticket outcomes."""
+
+        def _load() -> list[dict[str, Any]]:
+            events = list(reversed(self.audit_log.list_events()))[: max(1, min(limit, 200))]
+            out: list[dict[str, Any]] = []
+            for ev in events:
+                rec = ev.model_dump()
+                ticket = self.backlog_store.get_ticket(ev.ticket_id)
+                rec["ticket_title"] = ticket.title if ticket else ""
+                rec["ticket_status"] = ticket.status if ticket else None
+                rec["pr_url"] = ticket.pr_url if ticket else None
+                out.append(rec)
+            return out
+
+        decisions = await asyncio.to_thread(_load)
+        return {"decisions": decisions, "total": len(decisions)}
+
+    def get_activity_snapshot(self) -> dict[str, Any]:
+        """Returns currently executing threads (with active workflow node) and recent activity."""
+        return {
+            "worker_pool": {
+                "enabled": self.worker_enabled,
+                "concurrency": self.worker_concurrency,
+            },
+            "live_executions": list(self._live_executions.values()),
+            "recent_activity": list(reversed(self._recent_activity[-20:])),
+        }
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         """Registers an async queue to receive live control-plane events for SSE streaming."""
@@ -335,6 +409,8 @@ class BatutaControlService:
                 "enabled": self.worker_enabled,
                 "concurrency": self.worker_concurrency,
             },
+            "live_executions": list(self._live_executions.values()),
+            "recent_activity": list(reversed(self._recent_activity[-15:])),
             **summary,
         }
 
@@ -465,18 +541,93 @@ class BatutaControlService:
         if name == "submit_human_decision":
             thread_id, decision = self._validate_and_build_decision(arguments)
             self.register_thread(thread_id)
-            if hasattr(self.graph, "ainvoke"):
-                resumed: dict[str, Any] = await self.graph.ainvoke(
-                    Command(resume=decision.model_dump()),
-                    config={"configurable": {"thread_id": thread_id}},
+            ticket_id = thread_id.removeprefix("batuta-")
+            ticket = await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id)
+            self.record_execution_progress(
+                {
+                    "thread_id": thread_id,
+                    "ticket_id": ticket_id,
+                    "title": ticket.title if ticket else "",
+                    "track": ticket.track if ticket else "",
+                    "worker_id": f"hitl:{decision.reviewer_identity}",
+                    "current_node": f"hitl_{decision.decision.lower()}",
+                    "status": f"RESUMING_{decision.decision}",
+                    "active": True,
+                }
+            )
+            cfg = {"configurable": {"thread_id": thread_id}}
+            cmd = Command(resume=decision.model_dump())
+            try:
+                if hasattr(self.graph, "astream") and hasattr(self.graph, "aget_state"):
+                    async for event in self.graph.astream(cmd, config=cfg):
+                        if isinstance(event, dict):
+                            for node_name, node_out in event.items():
+                                if node_name == "__interrupt__":
+                                    continue
+                                st = (
+                                    str(node_out.get("status") or "RUNNING")
+                                    if isinstance(node_out, dict)
+                                    else "RUNNING"
+                                )
+                                rk = (
+                                    node_out.get("current_rank")
+                                    if isinstance(node_out, dict)
+                                    else None
+                                )
+                                att = (
+                                    node_out.get("attempt_number")
+                                    if isinstance(node_out, dict)
+                                    else None
+                                )
+                                self.record_execution_progress(
+                                    {
+                                        "thread_id": thread_id,
+                                        "ticket_id": ticket_id,
+                                        "current_node": str(node_name),
+                                        "status": st,
+                                        "rank": rk,
+                                        "attempt": att,
+                                        "active": True,
+                                    }
+                                )
+                    snapshot = await self.graph.aget_state(cfg)
+                    resumed: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
+                    if getattr(snapshot, "next", None):
+                        intrs: list[Any] = []
+                        for task_info in getattr(snapshot, "tasks", []) or []:
+                            intrs.extend(getattr(task_info, "interrupts", []) or [])
+                        if intrs:
+                            resumed["__interrupt__"] = intrs
+                elif hasattr(self.graph, "ainvoke"):
+                    resumed = await self.graph.ainvoke(cmd, config=cfg)
+                else:
+                    resumed = await asyncio.to_thread(self.graph.invoke, cmd, cfg)
+            except Exception as exc:
+                self.record_execution_progress(
+                    {
+                        "thread_id": thread_id,
+                        "ticket_id": ticket_id,
+                        "current_node": "error",
+                        "status": "FAILED",
+                        "active": False,
+                        "detail": str(exc),
+                    }
                 )
-            else:
-                resumed = await asyncio.to_thread(
-                    self.graph.invoke,
-                    Command(resume=decision.model_dump()),
-                    {"configurable": {"thread_id": thread_id}},
-                )
-            return await asyncio.to_thread(self._finalize_human_decision, thread_id, resumed)
+                raise
+            finalized = await asyncio.to_thread(self._finalize_human_decision, thread_id, resumed)
+            self.record_execution_progress(
+                {
+                    "thread_id": thread_id,
+                    "ticket_id": finalized["ticket_id"],
+                    "current_node": (
+                        "hitl_paused" if finalized.get("re_interrupted") else "completed"
+                    ),
+                    "status": str(finalized.get("status") or "DONE"),
+                    "active": False,
+                    "detail": str(finalized.get("pr_url") or finalized.get("trigger_reason") or ""),
+                }
+            )
+            return finalized
 
         return await asyncio.to_thread(self.call_tool, name, arguments)
 

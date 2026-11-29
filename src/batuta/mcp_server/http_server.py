@@ -617,6 +617,21 @@ class BatutaControlHttpServer:
                 await self._send_json(writer, 200, await self.service.aget_overview())
                 return
 
+            if method == "GET" and path == "/api/v1/decisions":
+                raw_limit = query_params.get("limit", ["50"])[0]
+                try:
+                    limit_val = max(1, min(int(raw_limit), 200))
+                except ValueError:
+                    limit_val = 50
+                await self._send_json(
+                    writer, 200, await self.service.aget_decisions(limit=limit_val)
+                )
+                return
+
+            if method == "GET" and path == "/api/v1/activity":
+                await self._send_json(writer, 200, self.service.get_activity_snapshot())
+                return
+
             if method == "GET" and path == "/api/v1/approvals":
                 await self._send_json(
                     writer, 200, await self.service.acall_tool("list_pending_approvals", {})

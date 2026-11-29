@@ -175,6 +175,47 @@
       background: var(--card-2); border: 1px solid var(--border); border-radius: 4px;
       padding: 1px 5px; font-family: ui-monospace, monospace; font-size: 0.74rem;
     }
+    .live-banner {
+      background: rgba(56, 189, 248, 0.08); border: 1px solid var(--accent);
+      border-radius: 12px; padding: 12px 14px; margin-bottom: 14px;
+    }
+    .pulse-dot {
+      display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+      background: var(--accent); margin-right: 6px;
+      animation: batutaPulse 1.3s ease-in-out infinite;
+    }
+    @keyframes batutaPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+    .node-stepper {
+      display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px;
+    }
+    .node-pill {
+      font-size: 0.72rem; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--card-2); color: var(--muted);
+    }
+    .node-pill.done {
+      border-color: rgba(34, 197, 94, 0.45); color: var(--ok);
+      background: rgba(34, 197, 94, 0.1);
+    }
+    .node-pill.active {
+      border-color: var(--accent); color: var(--text);
+      background: rgba(56, 189, 248, 0.22);
+    }
+    .decision-APPROVE, .decision-VALIDATE { background: rgba(34, 197, 94, 0.18); color: var(--ok); }
+    .decision-REVISE, .decision-QUARANTINE { background: rgba(251, 191, 36, 0.18); color: var(--warn); }
+    .decision-ABORT, .decision-PRUNE { background: rgba(248, 113, 113, 0.18); color: var(--danger); }
+    .activity-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem; flex-wrap: wrap;
+    }
+    .activity-row:last-child { border-bottom: 0; }
+    .stage-tip {
+      font-size: 0.8rem; color: var(--warn); margin: 8px 0 0;
+      padding: 6px 10px; border-radius: 8px;
+      background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3);
+    }
     @media (max-width: 680px) {
       body { padding-bottom: 76px; }
       nav.tabs {
@@ -252,6 +293,7 @@
   </nav>
 
   <main id="appMain" class="hidden">
+    <div id="liveExecBanner" class="live-banner hidden"></div>
     <section id="panel-approvals"></section>
     <section id="panel-backlog" class="hidden"></section>
     <section id="panel-telemetry" class="hidden"></section>
@@ -305,8 +347,100 @@
     let activeTab = "approvals";
     let pendingConfirmKey = null;
     let cachedDiffByTicket = {};
-    let cachedBacklogState = { activeWorkers: [], queue: [], query: "", trackFilter: "ALL" };
+    let cachedLiveExecutions = [];
+    let cachedRecentActivity = [];
+    let cachedDecisionsState = { items: [], query: "" };
+    let cachedBacklogState = { activeWorkers: [], queue: [], query: "", trackFilter: "ALL", workerPool: { enabled: false, concurrency: 0 } };
     let cachedKnowledgeState = { active: [], suspect: [], quarantined: [], query: "", stateFilter: "REVIEWABLE" };
+
+    const WORKFLOW_PIPELINE_STAGES = [
+      { key: "hydrate_context", label: "Hydrate" },
+      { key: "triage_policy_gate", label: "Triage" },
+      { key: "run_deliberation", label: "Deliberate" },
+      { key: "provision_sandbox", label: "Sandbox" },
+      { key: "run_coding_worker", label: "Coding" },
+      { key: "run_verification_gates", label: "Verify" },
+      { key: "run_peer_review", label: "Peer Review" },
+      { key: "post_patch_policy_gate", label: "Policy Gate" },
+      { key: "publish_draft_pr", label: "Publish PR" },
+      { key: "run_retrospective", label: "Retro" }
+    ];
+
+    function formatShortTime(isoStr) {
+      if (!isoStr) return "";
+      try {
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 19);
+        return d.toLocaleString();
+      } catch (_) {
+        return String(isoStr).slice(0, 19);
+      }
+    }
+
+    function renderWorkflowStepper(currentNode) {
+      const norm = String(currentNode || "");
+      const activeIdx = WORKFLOW_PIPELINE_STAGES.findIndex(s => s.key === norm);
+      const pills = WORKFLOW_PIPELINE_STAGES.map((st, idx) => {
+        let cls = "node-pill";
+        if (activeIdx >= 0) {
+          if (idx < activeIdx) cls += " done";
+          else if (idx === activeIdx) cls += " active";
+        }
+        return `<span class="${cls}">${esc(st.label)}</span>`;
+      }).join("");
+      const extra = activeIdx < 0 && norm
+        ? `<span class="node-pill active">${esc(norm)}</span>`
+        : "";
+      return `<div class="node-stepper">${pills}${extra}</div>`;
+    }
+
+    function renderLiveExecutionBanner() {
+      const el = document.getElementById("liveExecBanner");
+      if (!el) return;
+      if (!cachedLiveExecutions.length) {
+        el.classList.add("hidden");
+        el.innerHTML = "";
+        return;
+      }
+      el.classList.remove("hidden");
+      el.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong><span class="pulse-dot"></span>Live Execution in Progress (${cachedLiveExecutions.length})</strong>
+          <span class="muted" style="font-size:0.78rem;">Updating live via SSE</span>
+        </div>
+        ${cachedLiveExecutions.map(ex => `
+          <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <strong>${esc(ex.ticket_id)}</strong>${ex.title ? `: ${esc(ex.title)}` : ""}
+                <span class="muted">(${esc(ex.worker_id || "worker")})</span>
+              </div>
+              <div>
+                <span class="badge">${esc(ex.current_node)}</span>
+                <span class="badge">${esc(ex.status)}</span>
+                ${ex.rank ? `<span class="badge">Rank ${esc(ex.rank)}</span>` : ""}
+                ${ex.attempt ? `<span class="badge">Attempt ${esc(ex.attempt)}</span>` : ""}
+              </div>
+            </div>
+            ${renderWorkflowStepper(ex.current_node)}
+          </div>
+        `).join("")}
+      `;
+    }
+
+    function upsertLiveExecution(entry) {
+      if (!entry || !entry.thread_id) return;
+      const idx = cachedLiveExecutions.findIndex(x => x.thread_id === entry.thread_id);
+      if (entry.active) {
+        if (idx >= 0) cachedLiveExecutions[idx] = entry;
+        else cachedLiveExecutions.unshift(entry);
+      } else if (idx >= 0) {
+        cachedLiveExecutions.splice(idx, 1);
+      }
+      cachedRecentActivity = [entry, ...cachedRecentActivity].slice(0, 20);
+      renderLiveExecutionBanner();
+      if (activeTab === "backlog") renderBacklogView();
+    }
 
     function applyTheme(theme) {
       document.documentElement.setAttribute("data-theme", theme);
@@ -436,8 +570,14 @@
       try {
         const ov = await api("/api/v1/overview");
         setTabBadge("badge-approvals", ov.pending_approvals_count, true);
-        setTabBadge("badge-backlog", (ov.active_workers_count || 0) + (ov.queued_backlog_count || 0), false);
+        const liveCount = Array.isArray(ov.live_executions) ? ov.live_executions.length : 0;
+        const busyCount = Math.max(liveCount, ov.active_workers_count || 0);
+        setTabBadge("badge-backlog", busyCount + (ov.queued_backlog_count || 0), liveCount > 0);
         setTabBadge("badge-knowledge", ov.knowledge_review_count, false);
+        if (Array.isArray(ov.live_executions)) cachedLiveExecutions = ov.live_executions;
+        if (Array.isArray(ov.recent_activity)) cachedRecentActivity = ov.recent_activity;
+        if (ov.worker_pool) cachedBacklogState.workerPool = ov.worker_pool;
+        renderLiveExecutionBanner();
         return ov;
       } catch (_) {
         return null;
@@ -584,6 +724,56 @@
       }
     }
 
+    function setDecisionSearch(val) {
+      cachedDecisionsState.query = val;
+      renderDecisionHistorySection();
+    }
+
+    function renderDecisionHistorySection() {
+      const host = document.getElementById("decisionHistoryHost");
+      if (!host) return;
+      const { items, query } = cachedDecisionsState;
+      const q = (query || "").trim().toLowerCase();
+      const filtered = items.filter(d => {
+        if (!q) return true;
+        return [d.ticket_id, d.reviewer_identity, d.decision, d.hitl_stage, d.revision_instructions, d.ticket_status]
+          .filter(Boolean).join(" ").toLowerCase().includes(q);
+      });
+      const rowsHtml = filtered.length
+        ? `<div class="table-wrap"><table>
+            <thead>
+              <tr><th>When</th><th>Reviewer</th><th>Decision</th><th>Ticket &amp; Stage</th><th>Feedback / Outcome</th></tr>
+            </thead>
+            <tbody>
+              ${filtered.map(d => {
+                const outcomeBits = [];
+                if (d.revision_instructions) outcomeBits.push(`<div><em>&ldquo;${esc(d.revision_instructions)}&rdquo;</em></div>`);
+                if (d.ticket_status) outcomeBits.push(`<span class="badge">${esc(d.ticket_status)}</span>`);
+                if (d.pr_url) outcomeBits.push(`<a href="${esc(d.pr_url)}" target="_blank" rel="noopener">PR Link</a>`);
+                if (d.attestation_sha256) outcomeBits.push(`<span class="muted" style="font-size:0.74rem;">sha256:${esc(String(d.attestation_sha256).slice(0, 10))}</span>`);
+                return `<tr>
+                  <td class="muted" style="white-space:nowrap;">${esc(formatShortTime(d.created_at))}</td>
+                  <td><strong>${esc(d.reviewer_identity)}</strong></td>
+                  <td><span class="badge decision-${esc(d.decision)}">${esc(d.decision)}</span></td>
+                  <td><code>${esc(d.ticket_id)}</code> <span class="badge">${esc(d.hitl_stage)}</span></td>
+                  <td>${outcomeBits.join(" ") || '<span class="muted">&mdash;</span>'}</td>
+                </tr>`;
+              }).join("")}
+            </tbody>
+          </table></div>`
+        : `<div class="muted">${items.length ? "No decisions match your search." : "No previous decisions recorded yet."}</div>`;
+
+      host.innerHTML = `
+        <div class="card" style="margin-top:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <strong>Previous Decisions (${items.length})</strong>
+            <input id="decisionSearch" type="search" style="max-width:280px;" placeholder="Filter by reviewer, ticket, or action" value="${esc(query)}" oninput="setDecisionSearch(this.value)" />
+          </div>
+          ${rowsHtml}
+        </div>
+      `;
+    }
+
     function renderApprovals(items) {
       const el = document.getElementById("panel-approvals");
       setTabBadge("badge-approvals", items.length, true);
@@ -591,45 +781,51 @@
       el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
         if (ta.value) savedDrafts[ta.dataset.revThread] = ta.value;
       });
-      if (!items.length) {
-        el.innerHTML = `
+      const pendingHtml = !items.length
+        ? `
           <div class="card">
             <strong>All clear — no pending HITL approvals</strong>
             <p class="muted" style="margin:6px 0 0;">
               High-impact diffs, policy triggers, and escalations will appear here in real time.
             </p>
           </div>
-        `;
-        return;
-      }
-      el.innerHTML = items.map(p => {
-        const tid = esc(p.thread_id);
-        const ticket = esc(p.ticket_id);
-        const risk = esc(p.risk_level);
-        return `
-          <div class="card" id="card-${tid}" data-card-thread="${tid}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong>${ticket}</strong>
-              <span class="badge risk-${risk}">${risk}</span>
+        `
+        : items.map(p => {
+          const tid = esc(p.thread_id);
+          const ticket = esc(p.ticket_id);
+          const risk = esc(p.risk_level);
+          const isVerificationFail = String(p.trigger_reason || "").toLowerCase().includes("verification failed");
+          const stageTip = isVerificationFail
+            ? '<div class="stage-tip">Verification failed: <strong>Request Revision</strong> (with guidance below) re-runs coding &amp; verification. <strong>Approve</strong> closes this failed run into retrospective without opening a PR.</div>'
+            : "";
+          return `
+            <div class="card" id="card-${tid}" data-card-thread="${tid}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <strong>${ticket}</strong>
+                <span class="badge risk-${risk}">${risk}</span>
+              </div>
+              <p>${esc(p.trigger_reason)}</p>
+              <p class="muted"><strong>Architecture:</strong> ${esc(p.architectural_summary)}</p>
+              <p class="muted"><strong>Security:</strong> ${esc(p.security_verdict_summary)}</p>
+              <p class="muted"><strong>Diff:</strong> ${esc(p.diff_stat_summary)}</p>
+              ${stageTip}
+              <div class="actions">
+                <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
+              </div>
+              <div id="drawer-${tid}" class="drawer hidden"></div>
+              <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback (required for Request Revision)"></textarea>
+              <div class="actions">
+                <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE',this)">Approve</button>
+                <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE',this)">Request Revision</button>
+                <button class="btn-danger" data-thread="${tid}" data-confirm-key="abort:${tid}" onclick="confirmOrRun('abort:${tid}', this, 'Confirm Abort?', () => decide(this.dataset.thread,'ABORT',this))">Abort</button>
+              </div>
+              <div class="muted" data-decision-err="${tid}" style="margin-top:6px;color:var(--danger);"></div>
             </div>
-            <p>${esc(p.trigger_reason)}</p>
-            <p class="muted"><strong>Architecture:</strong> ${esc(p.architectural_summary)}</p>
-            <p class="muted"><strong>Security:</strong> ${esc(p.security_verdict_summary)}</p>
-            <p class="muted"><strong>Diff:</strong> ${esc(p.diff_stat_summary)}</p>
-            <div class="actions">
-              <button class="btn-secondary" data-thread="${tid}" data-ticket="${ticket}" onclick="toggleAuditDrawer(this.dataset.thread, this.dataset.ticket)">Inspect Diff &amp; Spec</button>
-            </div>
-            <div id="drawer-${tid}" class="drawer hidden"></div>
-            <textarea id="rev-${tid}" data-rev-thread="${tid}" rows="2" style="width:100%;margin-top:10px;" placeholder="Optional revision feedback (required for Request Revision)"></textarea>
-            <div class="actions">
-              <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE',this)">Approve</button>
-              <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE',this)">Request Revision</button>
-              <button class="btn-danger" data-thread="${tid}" data-confirm-key="abort:${tid}" onclick="confirmOrRun('abort:${tid}', this, 'Confirm Abort?', () => decide(this.dataset.thread,'ABORT',this))">Abort</button>
-            </div>
-            <div class="muted" data-decision-err="${tid}" style="margin-top:6px;color:var(--danger);"></div>
-          </div>
-        `;
-      }).join("");
+          `;
+        }).join("");
+
+      el.innerHTML = pendingHtml + '<div id="decisionHistoryHost"></div>';
+      renderDecisionHistorySection();
 
       el.querySelectorAll("textarea[data-rev-thread]").forEach(ta => {
         if (savedDrafts[ta.dataset.revThread]) ta.value = savedDrafts[ta.dataset.revThread];
@@ -674,7 +870,11 @@
     async function loadApprovals() {
       const el = document.getElementById("panel-approvals");
       try {
-        const data = await api("/api/v1/approvals");
+        const [data, dec] = await Promise.all([
+          api("/api/v1/approvals"),
+          api("/api/v1/decisions?limit=50").catch(() => ({ decisions: [] }))
+        ]);
+        cachedDecisionsState.items = (dec && dec.decisions) || [];
         renderApprovals(data.pending_approvals || []);
       } catch (err) {
         el.innerHTML = `<div class="card muted">Error: ${esc(err.message)}</div>`;
@@ -740,9 +940,20 @@
       const el = document.getElementById("panel-backlog");
       const { activeWorkers, queue, query, trackFilter, workerPool } = cachedBacklogState;
       const wp = workerPool || { enabled: false, concurrency: 0 };
-      const idleSlots = Math.max(0, (wp.concurrency || 0) - activeWorkers.length);
+      const liveList = cachedLiveExecutions.length ? cachedLiveExecutions : activeWorkers.map(w => ({
+        thread_id: w.thread_id || w.ticket_id,
+        ticket_id: w.ticket_id,
+        title: w.title,
+        track: w.track,
+        worker_id: w.claimed_by || "worker",
+        current_node: "running",
+        status: w.status || "IN_PROGRESS",
+        active: true
+      }));
+      const busySlots = liveList.length;
+      const idleSlots = Math.max(0, (wp.concurrency || 0) - busySlots);
       const poolBadge = wp.enabled
-        ? `<span class="badge gate-pass">Worker Pool: Online (${esc(wp.concurrency)} slots &middot; ${activeWorkers.length} busy, ${idleSlots} idle)</span>`
+        ? `<span class="badge gate-pass">Worker Pool: Online (${esc(wp.concurrency)} slots &middot; ${busySlots} busy, ${idleSlots} idle)</span>`
         : `<span class="badge">Worker Pool: Disabled (start with --with-worker)</span>`;
       const q = (query || "").trim().toLowerCase();
       const filtered = queue.filter(t => {
@@ -755,20 +966,48 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong>Active Workers (${activeWorkers.length} running) &middot; Queue (${queue.length} waiting)</strong>
+              <strong>Active Executions (${busySlots} running) &middot; Queue (${queue.length} waiting)</strong>
               ${poolBadge}
             </div>
             <button class="btn-warn btn-sm" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
           </div>
           <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
-          ${activeWorkers.length ? activeWorkers.map(w => `
-            <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--card-2);border:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <div><strong>${esc(w.ticket_id)}</strong>: ${esc(w.title)} <span class="muted">(${esc(w.claimed_by || "worker")})</span></div>
-              <span class="badge track-${esc(w.track)}">${esc(w.track)}</span>
+          ${liveList.length ? liveList.map(w => `
+            <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--card-2);border:1px solid var(--accent);">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div><span class="pulse-dot"></span><strong>${esc(w.ticket_id)}</strong>${w.title ? `: ${esc(w.title)}` : ""} <span class="muted">(${esc(w.worker_id || "worker")})</span></div>
+                <div>
+                  ${w.track ? `<span class="badge track-${esc(w.track)}">${esc(w.track)}</span>` : ""}
+                  <span class="badge">${esc(w.current_node)}</span>
+                  <span class="badge">${esc(w.status)}</span>
+                  ${w.rank ? `<span class="badge">Rank ${esc(w.rank)}</span>` : ""}
+                  ${w.attempt ? `<span class="badge">Attempt ${esc(w.attempt)}</span>` : ""}
+                </div>
+              </div>
+              ${renderWorkflowStepper(w.current_node)}
             </div>
           `).join("") : `<div class="muted" style="margin-top:6px;">${wp.enabled ? "Worker pool is online and polling for QUEUED tickets." : "No active workers executing right now."}</div>`}
         </div>
       `;
+
+      const activityCard = cachedRecentActivity.length ? `
+        <div class="card">
+          <strong>Recent Workflow Activity (${cachedRecentActivity.length})</strong>
+          <div style="margin-top:6px;">
+            ${cachedRecentActivity.slice(0, 12).map(ev => `
+              <div class="activity-row">
+                <div>
+                  <code>${esc(ev.ticket_id)}</code>
+                  <span class="badge">${esc(ev.current_node)}</span>
+                  <span class="badge">${esc(ev.status)}</span>
+                  ${ev.detail ? `<span class="muted">${esc(ev.detail)}</span>` : ""}
+                </div>
+                <span class="muted" style="font-size:0.78rem;">${esc(formatShortTime(ev.updated_at))}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : "";
 
       const filterBar = `
         <div class="filter-bar">
@@ -795,7 +1034,7 @@
           `).join("")
         : `<div class="card muted">${queue.length ? "No backlog tickets match your filter." : 'Backlog queue is currently empty. <button type="button" class="btn-primary btn-sm" style="margin-left:8px;" onclick="showTab(\'inject\')">Inject a Feature</button>'}</div>`;
 
-      el.innerHTML = workersCard + filterBar + listHtml;
+      el.innerHTML = workersCard + activityCard + filterBar + listHtml;
     }
 
     async function loadBacklog() {
@@ -1029,7 +1268,14 @@
           const frames = buf.split(/\r?\n\r?\n/);
           buf = frames.pop() || "";
           for (const frame of frames) {
-            if (frame.includes("event: hitl_interrupt")) {
+            if (frame.includes("event: node_progress")) {
+              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
+              if (dataLine) {
+                try {
+                  upsertLiveExecution(JSON.parse(dataLine.slice(5).trim()));
+                } catch (_) {}
+              }
+            } else if (frame.includes("event: hitl_interrupt")) {
               const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
               let handledInline = false;
               if (dataLine && activeTab === "approvals") {
@@ -1104,7 +1350,12 @@
 
     (async function bootstrapSession() {
       try {
-        const [initial] = await Promise.all([api("/api/v1/approvals"), loadOverviewBadges()]);
+        const [initial, dec] = await Promise.all([
+          api("/api/v1/approvals"),
+          api("/api/v1/decisions?limit=50").catch(() => ({ decisions: [] })),
+          loadOverviewBadges()
+        ]);
+        cachedDecisionsState.items = (dec && dec.decisions) || [];
         setConnectedUi(true, "Session active");
         renderApprovals(initial.pending_approvals || []);
         connectLiveSse();

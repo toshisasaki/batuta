@@ -211,6 +211,8 @@ class DualTrackScheduler:
         graph: Any,
         ticket: BacklogTicket,
         prior_status: TicketQueueStatus,
+        *,
+        on_node_progress: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         if ticket.track == "TRACK_A_FEATURE":
             has_more = await asyncio.to_thread(self.backlog_store.has_queued_track_a)
@@ -244,10 +246,85 @@ class DualTrackScheduler:
             except asyncio.CancelledError:
                 pass
 
+        def _emit_progress(
+            *,
+            current_node: str,
+            status: str,
+            active: bool = True,
+            rank: int | None = None,
+            attempt: int | None = None,
+            detail: str = "",
+        ) -> None:
+            if on_node_progress is None:
+                return
+            try:
+                on_node_progress(
+                    {
+                        "thread_id": ticket.thread_id,
+                        "ticket_id": ticket.ticket_id,
+                        "title": ticket.title,
+                        "track": ticket.track,
+                        "worker_id": self.worker_id,
+                        "current_node": current_node,
+                        "status": status,
+                        "rank": rank,
+                        "attempt": attempt,
+                        "active": active,
+                        "detail": detail,
+                    }
+                )
+            except Exception as cb_exc:
+                logger.debug("on_node_progress callback raised error: %s", cb_exc)
+
         hb_task = asyncio.create_task(_heartbeat_loop())
+        _emit_progress(
+            current_node="hydrate_context",
+            status="IN_PROGRESS",
+            active=True,
+            rank=ticket.assigned_rank,
+            attempt=1,
+        )
         try:
-            if hasattr(graph, "ainvoke"):
-                result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+            if (
+                on_node_progress is not None
+                and hasattr(graph, "astream")
+                and hasattr(graph, "aget_state")
+            ):
+                async for event in graph.astream(graph_input, config=config):
+                    if isinstance(event, dict):
+                        for node_name, node_out in event.items():
+                            if node_name == "__interrupt__":
+                                continue
+                            st = (
+                                str(node_out.get("status") or "RUNNING")
+                                if isinstance(node_out, dict)
+                                else "RUNNING"
+                            )
+                            rk = (
+                                node_out.get("current_rank") if isinstance(node_out, dict) else None
+                            )
+                            att = (
+                                node_out.get("attempt_number")
+                                if isinstance(node_out, dict)
+                                else None
+                            )
+                            _emit_progress(
+                                current_node=str(node_name),
+                                status=st,
+                                active=True,
+                                rank=rk,
+                                attempt=att,
+                            )
+                snapshot = await graph.aget_state(config)
+                result_state: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
+                if getattr(snapshot, "next", None):
+                    intrs: list[Any] = []
+                    for task_info in getattr(snapshot, "tasks", []) or []:
+                        intrs.extend(getattr(task_info, "interrupts", []) or [])
+                    if intrs:
+                        result_state["__interrupt__"] = intrs
+            elif hasattr(graph, "ainvoke"):
+                result_state = await graph.ainvoke(graph_input, config=config)
             else:
                 result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
         except asyncio.CancelledError:
@@ -295,6 +372,12 @@ class DualTrackScheduler:
                 requeued,
                 exc,
             )
+            _emit_progress(
+                current_node="error",
+                status="RETRY_SCHEDULED" if requeued else "FAILED",
+                active=False,
+                detail=str(exc),
+            )
             return {
                 "ticket_id": ticket.ticket_id,
                 "track": ticket.track,
@@ -311,10 +394,23 @@ class DualTrackScheduler:
             await asyncio.gather(hb_task, return_exceptions=True)
 
         try:
-            return await asyncio.to_thread(
+            outcome = await asyncio.to_thread(
                 self._finalize_ticket_outcome, ticket, prior_status, result_state
             )
+            _emit_progress(
+                current_node="completed",
+                status=str(outcome.get("queue_status") or "DONE"),
+                active=False,
+                detail=str(outcome.get("pr_url") or ""),
+            )
+            return outcome
         except Exception as fin_exc:
+            _emit_progress(
+                current_node="failed",
+                status="FAILED",
+                active=False,
+                detail=str(fin_exc),
+            )
             logger.warning(
                 "Failed to finalize ticket %s outcome in store: %s", ticket.ticket_id, fin_exc
             )
@@ -352,6 +448,7 @@ async def run_worker_loop(
     max_cycles: int | None = None,
     concurrency: int | None = None,
     on_cycle_complete: Callable[[dict[str, Any]], Any] | None = None,
+    on_node_progress: Callable[[dict[str, Any]], Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Continuously drains queued Track A/B tickets with bounded async concurrency."""
     slots = max(
@@ -383,7 +480,9 @@ async def run_worker_loop(
                     break
                 ticket, prior_status = claimed
                 task = asyncio.create_task(
-                    scheduler._arun_claimed_ticket(graph, ticket, prior_status)
+                    scheduler._arun_claimed_ticket(
+                        graph, ticket, prior_status, on_node_progress=on_node_progress
+                    )
                 )
                 in_flight.add(task)
 
