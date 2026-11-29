@@ -14,12 +14,13 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 | :--- | :--- | :--- | :--- |
 | `escalation_policy.max_rank` | `int` | `4` | Upper bound for vertical rank step-up across the platform |
 | `escalation_policy.step_up_on_failure` | `bool` | `true` | Automatically increment rank (`N → N+1`) after verification failure or low scanner confidence |
-| `escalation_policy.request_timeout_seconds` | `int` | `90` | Per-request LLM timeout before classifying as `timeout` and failing over |
+| `escalation_policy.request_timeout_seconds` | `int` | `300` | Per-request LLM timeout (seconds) before classifying as `timeout` and failing over |
 | `tiers[].rank` | `int` | *required* | Positive integer rank (`1` = fastest/cheapest, `N` = strongest reasoning) |
 | `tiers[].primary.provider` | `enum` | *required* | One of: `openai_compatible`, `google`, `openai`, `anthropic`, `deepseek` |
 | `tiers[].primary.model` | `str` | *required* | Model identifier (normalized automatically for LiteLLM) |
 | `tiers[].primary.base_url` | `str \| null` | `null` | Base URL for `openai_compatible` endpoints (e.g., `http://localhost:11434/v1`) |
 | `tiers[].primary.api_key_env` | `str \| null` | `null` | Name of the environment variable holding the provider API key |
+| `tiers[].primary.timeout_seconds` | `int \| null` | `null` | Optional per-endpoint timeout override (seconds); defaults to `escalation_policy.request_timeout_seconds` |
 | `tiers[].fallbacks` | `list` | `[]` | Ordered list of intra-rank failover endpoints (same schema as `primary`) |
 | `agent_overrides.<role>.min_rank` | `int` | `1` | Minimum rank allowed for this agent role (clamps lower requests upward) |
 | `agent_overrides.<role>.max_rank` | `int` | `max_rank` | Maximum rank allowed for this agent role (clamps higher requests downward) |
@@ -45,7 +46,7 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 escalation_policy:
   max_rank: 4
   step_up_on_failure: true
-  request_timeout_seconds: 90
+  request_timeout_seconds: 300
 
 tiers:
   - rank: 1
@@ -275,7 +276,7 @@ When running `batuta serve`:
 
 | Method & Path | Auth | Description |
 | :--- | :--- | :--- |
-| `GET /`, `/manifest.webmanifest`, `/sw.js` | Public | Mobile-first PWA shell & service worker |
+| `GET /`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg` | Public | Mobile-first PWA shell, vector app icon & service worker |
 | `GET /healthz` | Public | Liveness probe (`{"status": "ok", "service": "batuta-control"}`) |
 | `POST /api/v1/auth/session` | Public (Token body, rate-limited) | Exchange a valid Bearer/`btk.*` token for an `HttpOnly; SameSite=Strict` session cookie (adds `; Secure` behind `X-Forwarded-Proto: https`; returns `429` + `Retry-After` after repeated failures) |
 | `POST /api/v1/auth/logout` | Public | Clear `batuta_session` cookie |
@@ -283,7 +284,13 @@ When running `batuta serve`:
 | `POST /webhooks/gitlab` | `X-Gitlab-Token` | Receives GitLab `Issue Hook` and merged `Merge Request Hook` webhooks |
 | `POST /webhooks/forgejo` | `X-Forgejo-Signature` | Receives Forgejo/Gitea `issues` and merged `pull_request` webhooks |
 | `POST /mcp` | `Bearer <token>` | JSON-RPC 2.0 MCP endpoint (resources, tools, prompts) |
-| `GET /sse` | `Bearer <token>` | Live pub/sub Server-Sent Events stream (`?once=1` or `X-SSE-Mode: snapshot` for one-shot snapshot) |
+| `GET /sse` | `Bearer <token>` | Live pub/sub Server-Sent Events stream (`hitl_interrupt`, `node_progress`, `execution_log`, `decision_submitted`, `worker_cycle_complete`; `?once=1` for snapshot) |
+| `GET /api/v1/overview` | `Bearer <token>` | Unread tab counts, worker pool slot summary, active executions, and daily budget snapshot |
+| `GET /api/v1/decisions` | `Bearer <token>` | Recent HITL & governance decisions with reviewer identity, stage, feedback, ticket status & PR links |
+| `GET /api/v1/activity` | `Bearer <token>` | Live worker executions (with active workflow node) and recent workflow activity |
+| `GET /api/v1/executions` | `Bearer <token>` | List active and recent inspectable worker executions |
+| `GET /api/v1/executions/{thread_id}` | `Bearer <token>` | Per-step execution timeline, bounded live sub-step logs (`?since_seq=N`), and step artifacts (`worker_log`, per-gate verification output, deliberation spec, diff, peer review) |
+| `GET /api/v1/executions/{thread_id}/diff` | `Bearer <token>` | Live workspace `git diff` & changed files (falling back to checkpoint diff after cleanup) |
 | `GET /api/v1/approvals` | `Bearer <token>` | List pending HITL approval interrupts |
 | `GET /api/v1/tickets/{ticket_id}/audit-bundle` | `Bearer <token>` | Full audit bundle including snapshotted unified `git_diff`, `ImplementationSpec`, `TestPlan`, and attestations |
 | `GET /api/v1/interrupts/{thread_id}` | `Bearer <token>` | Modality-formatted (`mobile`) interrupt context |

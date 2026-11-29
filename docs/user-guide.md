@@ -198,9 +198,9 @@ batuta serve --host 127.0.0.1 --port 8765 --with-worker --open --dry-run
 
 - Open `http://127.0.0.1:8765/` in any desktop or mobile browser (or install it as a PWA via the browser's "Add to Home Screen" / install prompt).
 - Connect with your `BATUTA_CONTROL_TOKEN` (or ephemeral localhost token / signed `btk.*` token) to use:
-  - **Live SSE Auto-Refresh & Unread Badges:** Incoming HITL interrupts, decisions, worker cycles, and backlog counts stream automatically over `/sse` and `/api/v1/overview`.
-  - **Pending Approvals + Diff & Spec Drawer:** Expand any card to inspect color-coded unified `git diff` with clickable file-jump chips, one-click Copy Diff, verification gate badges, `ImplementationSpec`, and `TestPlan`. Two-step confirmations protect Abort and Prune actions.
-  - **Backlog & Active Workers:** View live `IN_PROGRESS` workers, filter/search Track A & Track B queues, and dispatch a Track B preemption signal.
+  - **Live SSE Auto-Refresh & Global Execution Banner:** Incoming HITL interrupts, decisions, live node progress (`node_progress`), and sub-step logs (`execution_log`) stream automatically over `/sse`.
+  - **Pending Approvals + Previous Decisions:** Expand any approval card to inspect color-coded unified `git diff`, coding blockers, verification diagnostics, `ImplementationSpec`, and `TestPlan`, and browse the searchable **Previous Decisions** table (with reviewer identity, outcome, and one-click **Inspect**).
+  - **Backlog, Workers & Live Execution Inspector:** View live worker pool slots (`Online · N slots · X busy, Y idle`), click **Inspect** on up to **3 workers** (with desktop **Split Side-by-Side** view), click any of the 10 workflow stages (`Hydrate` → `Retro`) to inspect step artifacts (`worker_log`, per-gate verification commands & output, deliberation spec, peer review), follow the real-time **Live Log** stream, and refresh live workspace **File Changes** (`git diff`).
   - **Telemetry & Budget / Knowledge Hygiene Search / Inject Feature / Light & Dark Theme Toggle.**
 
 ### Stdio MCP Server (Claude Code, Gemini CLI, Codex, IDE Agents)
