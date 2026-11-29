@@ -266,12 +266,12 @@ You can swap in any other headless coding CLI (e.g., OpenCode, Codex CLI, Claude
    coding_worker: custom_cli
    custom_worker_cli:
      name: opencode
-     command_template: ["opencode", "run", "--model", "{model}", "{prompt}", "{files}"]
+     command_template: ["opencode", "run", "--model", "batuta/active", "{prompt}", "{files}"]
    drivers:
      docker:
        image: batuta-sandbox-opencode:latest
    ```
-   Batuta automatically injects `OPENAI_API_BASE` (local metered gateway proxy) and `OPENAI_API_KEY` (ephemeral session token) into the sandbox. Because `/workspace/.git` is mounted read-only and `--network=none` is enforced, ensure your CLI uses `OPENAI_API_BASE` and does not write to `.git/`.
+   **How other providers (Gemini, Anthropic, DeepSeek, Ollama) work with OpenCode:** Batuta never injects `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY` into the air-gapped sandbox. Instead, it injects `OPENAI_BASE_URL` / `OPENAI_API_BASE` (`http://127.0.0.1:8080/v1`) and an ephemeral `OPENAI_API_KEY`. Point OpenCode at a single OpenAI-compatible `batuta` provider (see the copy-paste `opencode.json` snippet in [docs/configuration.md](configuration.md#replacing-aider-with-a-custom-coding-cli-custom_cli-or-plugin)), and Batuta's host proxy automatically routes every request to whichever provider (`google`, `anthropic`, `deepseek`, `openai`, or `ollama`) is configured for the current rank in `models.yaml`.
 3. **Verify and test:**
    ```bash
    batuta config show

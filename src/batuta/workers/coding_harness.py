@@ -300,6 +300,7 @@ class HeadlessCodingHarness:
             use_host_url = session.driver == "arapuca_process" or not has_unix_socket
             proxy_url = host_url if use_host_url else container_url
             extra_env["OPENAI_API_BASE"] = proxy_url
+            extra_env["OPENAI_BASE_URL"] = proxy_url
             extra_env["OPENAI_API_KEY"] = token
 
         prompt = self.build_implementer_prompt(

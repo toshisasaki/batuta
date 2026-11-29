@@ -118,6 +118,11 @@ Batuta's coding layer is pluggable (`auto`, `aider`, `native_patch`, `custom_cli
 
 #### Step 1: Configure `coding_worker: custom_cli` in `.batuta/config/sandbox.yaml` (or `config/sandbox.yaml`)
 
+> **Important — How Multi-Provider Routing Works Inside the Sandbox (Gemini, Anthropic, DeepSeek, Ollama, OpenAI):**
+> Regardless of which provider (`google`, `anthropic`, `deepseek`, `openai`, or `openai_compatible`) you configure in `models.yaml`, the container runs with `--network=none` and **never receives raw provider API keys**. Instead, Batuta's host-side `ModelGatewayProxy` exposes a single **OpenAI-compatible** endpoint (`http://127.0.0.1:8080/v1` inside Docker, injected as both `OPENAI_API_BASE` and `OPENAI_BASE_URL`, with an ephemeral session token in `OPENAI_API_KEY`).
+>
+> Your custom CLI (including **OpenCode**) should **always** be configured to talk to that single local OpenAI-compatible proxy — **not** directly to `google`, `anthropic`, or `deepseek` endpoints (which are blocked by `--network=none`). Batuta's host proxy then translates and routes every request to whichever provider/model is active for the current rank in `models.yaml` (with failover, step-up, and cost metering).
+
 ```yaml
 default_driver: docker
 coding_worker: custom_cli
@@ -128,10 +133,38 @@ custom_worker_cli:
     - opencode
     - run
     - --model
-    - "{model}"
+    - "batuta/{model}"
     - "{prompt}"
     - "{files}"
 ```
+
+For **OpenCode**, define a `batuta` OpenAI-compatible provider inside your derived sandbox image (e.g. `/etc/batuta/opencode.json`, exported via `ENV OPENCODE_CONFIG=/etc/batuta/opencode.json` in your `Dockerfile`) so OpenCode routes **every** rank/provider (`gemini`, `deepseek`, `anthropic`, `openai`, `ollama`) through Batuta's local proxy:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "batuta": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Batuta Gateway Proxy",
+      "options": {
+        "baseURL": "{env:OPENAI_BASE_URL}",
+        "apiKey": "{env:OPENAI_API_KEY}"
+      },
+      "models": {
+        "deepseek-chat": { "name": "DeepSeek Chat (via Batuta)" },
+        "deepseek-reasoner": { "name": "DeepSeek Reasoner (via Batuta)" },
+        "gemini-2.5-flash": { "name": "Gemini 2.5 Flash (via Batuta)" },
+        "gemini-2.5-pro": { "name": "Gemini 2.5 Pro (via Batuta)" },
+        "claude-3-7-sonnet-20250219": { "name": "Claude 3.7 Sonnet (via Batuta)" },
+        "gpt-4o": { "name": "GPT-4o (via Batuta)" }
+      }
+    }
+  }
+}
+```
+
+*(Any model name listed in `models.yaml` should have a matching key under `provider.batuta.models` — or pass a single fixed alias like `--model batuta/active` and register `"active": { "name": "Active Batuta Rank" }`, because Batuta's host proxy routes by the session's active N-tier rank rather than the client's model string!)*
 
 **Supported template placeholders:**
 - `{prompt}` — The full task prompt (spec, test plan, hydrated memory invariants, and previous verification failure diagnostics).
@@ -187,7 +220,8 @@ custom_worker_cli:
 #### Step 3: Proxy & Sandbox Environment Rules Your CLI Must Follow
 
 Inside the sandbox, Batuta enforces zero-trust boundaries:
-- **No direct internet access (`--network=none`):** Batuta injects `OPENAI_API_BASE` (pointing to Batuta's local metered proxy, `http://127.0.0.1:8080/v1` inside Docker via UDS bridge) and `OPENAI_API_KEY` (an ephemeral per-session token). Configure your CLI to call the OpenAI-compatible `OPENAI_API_BASE` endpoint rather than direct cloud hosts — raw provider API keys never enter sandboxes.
+- **No direct internet access (`--network=none`):** Batuta injects `OPENAI_API_BASE` and `OPENAI_BASE_URL` (pointing to Batuta's local metered proxy, `http://127.0.0.1:8080/v1` inside Docker via UDS bridge) and `OPENAI_API_KEY` (an ephemeral per-session token). Configure your CLI to call this OpenAI-compatible proxy rather than direct cloud hosts (Gemini, Anthropic, DeepSeek, OpenAI) — Batuta's host proxy handles the real provider protocol and credentials automatically so raw API keys never enter sandboxes.
+- **Tool-calling note:** Batuta's proxy currently translates standard OpenAI `/v1/chat/completions` (`messages`, `temperature`, `response_format`, `stream`). If a CLI requires native OpenAI `tools`/`tool_choice` function-calling payloads, use `coding_worker: auto` / `aider` / `native_patch` (or extend `ModelGatewayProxy` to forward tool schemas).
 - **Read-only root filesystem & read-only `.git` (`/workspace/.git:ro`):** Your CLI must edit files inside `/workspace` without mutating `.git/` (pass `--no-git` / disable auto-commits if your CLI attempts git operations). Write caches/state under `$HOME` (`/home/batuta`, backed by writable tmpfs) or `/tmp` (note `/tmp` is `noexec`).
 - **Scope & exit code:** Exit `0` when edits succeed; Batuta automatically reverts edits outside `target_files` (except tests under `tests/`) and captures combined stdout/stderr into `worker_log` for the Execution Inspector.
 
