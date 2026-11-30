@@ -54,8 +54,10 @@ def test_dockerfile_sandbox_multiarch_checksummed_and_pinned(tmp_path: Path) -> 
         "semgrep==",
         "typescript@",
         "eslint@",
+        "rust-clippy",
     ):
         assert marker in repo_df
+    assert "cargo rustc clippy" not in repo_df
 
     # Bundled fallback build context also succeeds in dry-run mode
     fallback_res = build_sandbox_image(profile="python", docker_dir=tmp_path, dry_run=True)
