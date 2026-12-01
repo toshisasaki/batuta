@@ -1,13 +1,16 @@
+from __future__ import annotations
+
 import importlib
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from batuta.backlog.store import BacklogStore
-from batuta.governance.audit_log import GovernanceAuditLog
-from batuta.knowledge.store import KnowledgeStore
-from batuta.telemetry.exporters import SpanExporter
-from batuta.telemetry.store import TelemetryStore
+if TYPE_CHECKING:
+    from batuta.backlog.store import BacklogStore
+    from batuta.governance.audit_log import GovernanceAuditLog
+    from batuta.knowledge.store import KnowledgeStore
+    from batuta.telemetry.exporters import SpanExporter
+    from batuta.telemetry.store import TelemetryStore
 
 _POSTGRES_EXTRA_HINT = (
     'PostgreSQL backend requires the optional extra: pip install "batuta[postgres]"'
@@ -47,6 +50,8 @@ def create_backlog_store(
     if dsn:
         cls = _import_pg_attr("PostgresBacklogStore")
         return cls(dsn)
+    from batuta.backlog.store import BacklogStore
+
     return BacklogStore(db_path)
 
 
@@ -59,6 +64,8 @@ def create_telemetry_store(
     if dsn:
         cls = _import_pg_attr("PostgresTelemetryStore")
         return cls(dsn, exporters=exporters)
+    from batuta.telemetry.store import TelemetryStore
+
     return TelemetryStore(db_path, exporters=exporters)
 
 
@@ -70,6 +77,8 @@ def create_audit_log(
     if dsn:
         cls = _import_pg_attr("PostgresGovernanceAuditLog")
         return cls(dsn)
+    from batuta.governance.audit_log import GovernanceAuditLog
+
     return GovernanceAuditLog(db_path)
 
 
@@ -81,6 +90,8 @@ def create_knowledge_store(
     if dsn:
         cls = _import_pg_attr("PostgresKnowledgeStore")
         return cls(dsn, knowledge_dir=knowledge_dir)
+    from batuta.knowledge.store import KnowledgeStore
+
     return KnowledgeStore(knowledge_dir)
 
 

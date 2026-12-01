@@ -1,87 +1,32 @@
+from __future__ import annotations
+
 import argparse
-import asyncio
 import inspect
 import json
 import math
 import os
-import secrets
 import shutil
-import subprocess
 import sys
-import tempfile
-import uuid
-import webbrowser
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-
-import yaml
-from langgraph.types import Command
+from typing import TYPE_CHECKING, Any
 
 from batuta import __version__ as BATUTA_VERSION
-from batuta.backlog.github_sync import GitHubIssueSync
-from batuta.backlog.scheduler import (
-    DualTrackScheduler,
-    PreemptionCoordinator,
-    default_worker_concurrency,
-    run_worker_loop,
-)
-from batuta.benchmark.runner import BenchmarkSuiteRunner
-from batuta.cli_completion import generate_completion_script
-from batuta.cli_diagnostics import (
-    collect_pending_interrupts_detailed,
-    detect_default_reviewer,
-    format_config_show_text,
-    format_doctor_text,
-    format_status_text,
-    run_config_show,
-    run_doctor,
-    run_init,
-    run_interactive_init,
-    run_status,
-)
 from batuta.cli_style import format_friendly_error, heading, status_badge
-from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
-from batuta.deliberation.peer_review import PostImplementationPeerReviewer
 from batuta.env_loader import load_dotenv_files
-from batuta.gateway.model_registry import ModelRegistry
-from batuta.gateway.proxy import ModelGatewayProxy
-from batuta.governance.auth import ReviewerTokenManager
-from batuta.governance.circuit_breaker import TicketCircuitBreaker
-from batuta.governance.config import GovernanceConfig, load_governance_config
-from batuta.governance.notifications import InterruptNotifier
-from batuta.governance.policies import GovernancePolicyEngine
-from batuta.graph.state import BatutaWorkflowState, HumanApprovalDecision, TaskInput
-from batuta.graph.workflow import (
-    WorkflowDependencies,
-    WorkflowOptions,
-    build_workflow_graph,
-    create_checkpointer,
-)
-from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
 from batuta.logging_config import configure_logging
-from batuta.mcp_server.http_server import BatutaControlHttpServer
-from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
-from batuta.mcp_server.service import BatutaControlService
-from batuta.sandbox.manager import DriverKind, SandboxManager
-from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
-from batuta.scanner.analyzer import ScannerAnalyzerAgent
-from batuta.scanner.static_collectors import StaticAnalysisCollector
-from batuta.storage import (
-    create_audit_log,
-    create_backlog_store,
-    create_knowledge_store,
-    create_telemetry_store,
-)
-from batuta.telemetry.exporters import build_exporters_from_config
-from batuta.telemetry.store import TelemetryStore
-from batuta.triage.file_finder import discover_relevant_files
-from batuta.triage.router import TriageRouterAgent
-from batuta.triage.schemas import IncomingWorkItem
-from batuta.vcs.pr_publisher import DraftPRPublisher
-from batuta.verification.gate_runner import VerificationGateRunner
-from batuta.workers.coding_harness import HeadlessCodingHarness
+
+if TYPE_CHECKING:
+    from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.gateway.proxy import ModelGatewayProxy
+    from batuta.governance.config import GovernanceConfig
+    from batuta.governance.notifications import InterruptNotifier
+    from batuta.graph.state import BatutaWorkflowState, TaskInput
+    from batuta.graph.workflow import WorkflowDependencies, WorkflowOptions
+    from batuta.sandbox.manager import DriverKind
+    from batuta.telemetry.store import TelemetryStore
 
 
 def _positive_int(raw: str) -> int:
@@ -149,6 +94,25 @@ def _build_deps(
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
 ) -> WorkflowDependencies:
+    from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
+    from batuta.deliberation.peer_review import PostImplementationPeerReviewer
+    from batuta.governance.circuit_breaker import TicketCircuitBreaker
+    from batuta.governance.config import load_governance_config
+    from batuta.governance.notifications import InterruptNotifier
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.graph.workflow import WorkflowDependencies
+    from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
+    from batuta.sandbox.manager import SandboxManager
+    from batuta.storage import (
+        create_audit_log,
+        create_knowledge_store,
+        create_telemetry_store,
+    )
+    from batuta.telemetry.exporters import build_exporters_from_config
+    from batuta.vcs.pr_publisher import DraftPRPublisher
+    from batuta.verification.gate_runner import VerificationGateRunner
+    from batuta.workers.coding_harness import HeadlessCodingHarness
+
     knowledge_store = create_knowledge_store(knowledge_dir, postgres_dsn=postgres_dsn)
     effective_gov = gov_cfg or load_governance_config(governance_config_path)
     telemetry_store = create_telemetry_store(
@@ -195,6 +159,8 @@ def _build_deps(
 
 
 def _workflow_options(fast_path: bool = False) -> WorkflowOptions:
+    from batuta.graph.workflow import WorkflowOptions
+
     if fast_path:
         return WorkflowOptions(enable_deliberation=False, enable_peer_review=False)
     return WorkflowOptions()
@@ -228,6 +194,14 @@ async def _managed_workflow_runtime(
     preemption: PreemptionCoordinator | None = None,
     fast_path: bool = False,
 ) -> AsyncIterator[tuple[WorkflowDependencies, Any, GovernanceConfig]]:
+    import tempfile
+    import uuid
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.gateway.proxy import ModelGatewayProxy
+    from batuta.governance.config import load_governance_config
+    from batuta.graph.workflow import build_workflow_graph, create_checkpointer
+
     proxy_base = (
         Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
     )
@@ -271,6 +245,13 @@ async def _managed_workflow_runtime(
 def _build_scheduler_stack(
     args: argparse.Namespace,
 ) -> tuple[ModelRegistry, GovernanceConfig, Any, PreemptionCoordinator, DualTrackScheduler]:
+    from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.config import load_governance_config
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.storage import create_backlog_store
+    from batuta.triage.router import TriageRouterAgent
+
     registry = ModelRegistry(args.models_config)
     gov_cfg = load_governance_config(args.governance_config)
     backlog_store = create_backlog_store(
@@ -317,6 +298,8 @@ async def _stream_workflow_events(
 
 
 async def _run_task(args: argparse.Namespace) -> int:
+    from batuta.graph.state import TaskInput
+
     raw_task = json.loads(Path(args.task_file).read_text(encoding="utf-8"))
     task = TaskInput(**raw_task)
     thread_id = f"batuta-{task.ticket_id}"
@@ -366,6 +349,10 @@ async def _resume_task(args: argparse.Namespace) -> int:
         print("Error: --instructions is required when --decision is REVISE", file=sys.stderr)
         return 1
 
+    from langgraph.types import Command
+
+    from batuta.graph.state import HumanApprovalDecision
+
     decision = HumanApprovalDecision(
         thread_id=args.thread_id,
         decision=args.decision,
@@ -410,6 +397,23 @@ async def _resume_task(args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    from batuta.backlog.github_sync import GitHubIssueSync
+    from batuta.backlog.scheduler import DualTrackScheduler
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.circuit_breaker import TicketCircuitBreaker
+    from batuta.governance.config import load_governance_config
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.scanner.analyzer import ScannerAnalyzerAgent
+    from batuta.scanner.static_collectors import StaticAnalysisCollector
+    from batuta.storage import (
+        create_backlog_store,
+        create_knowledge_store,
+        create_telemetry_store,
+    )
+    from batuta.telemetry.exporters import build_exporters_from_config
+    from batuta.triage.router import TriageRouterAgent
+    from batuta.triage.schemas import IncomingWorkItem
+
     registry = ModelRegistry(args.models_config)
     gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
@@ -506,6 +510,18 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_inject_feature(args: argparse.Namespace) -> int:
+    import uuid
+
+    from batuta.backlog.scheduler import DualTrackScheduler
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.circuit_breaker import TicketCircuitBreaker
+    from batuta.governance.config import load_governance_config
+    from batuta.governance.policies import GovernancePolicyEngine
+    from batuta.storage import create_backlog_store, create_telemetry_store
+    from batuta.telemetry.exporters import build_exporters_from_config
+    from batuta.triage.router import TriageRouterAgent
+    from batuta.triage.schemas import IncomingWorkItem
+
     registry = ModelRegistry(args.models_config)
     gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
@@ -581,6 +597,8 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
 
 
 async def _cmd_worker(args: argparse.Namespace) -> int:
+    from batuta.backlog.scheduler import run_worker_loop
+
     registry, gov_cfg, _, preemption, scheduler = _build_scheduler_stack(args)
 
     def _emit_cycle(outcome: dict[str, Any]) -> None:
@@ -601,6 +619,10 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
 
 
 def _cmd_post_merge(args: argparse.Namespace) -> int:
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
+    from batuta.storage import create_backlog_store, create_knowledge_store
+
     registry = ModelRegistry(args.models_config)
     knowledge_store = create_knowledge_store(args.knowledge_dir, postgres_dsn=args.postgres_dsn)
     backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=args.postgres_dsn)
@@ -630,6 +652,8 @@ def _cmd_post_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_telemetry(args: argparse.Namespace) -> int:
+    from batuta.storage import create_telemetry_store
+
     store = create_telemetry_store(args.telemetry_db, postgres_dsn=args.postgres_dsn)
     metrics = store.get_dashboard_metrics()
     out = metrics.model_dump()
@@ -658,6 +682,11 @@ def _cmd_telemetry(args: argparse.Namespace) -> int:
 
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
+    import yaml
+
+    from batuta.benchmark.runner import BenchmarkSuiteRunner
+    from batuta.gateway.model_registry import ModelRegistry
+
     registry = ModelRegistry(args.models_config)
     runner = BenchmarkSuiteRunner(registry)
     if args.live:
@@ -696,6 +725,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
+    from batuta.mcp_server.protocol import McpJsonRpcHandler, arun_stdio_server
+    from batuta.mcp_server.service import BatutaControlService
+
     registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
     async with _managed_workflow_runtime(
         args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
@@ -731,6 +763,9 @@ def _is_wsl() -> bool:
 
 def _open_browser_url(url: str) -> bool:
     """Opens a URL in the host browser cleanly across Windows, macOS, Linux, and WSL2."""
+    import subprocess
+    import webbrowser
+
     if _is_wsl():
         wslview = shutil.which("wslview")
         if wslview:
@@ -774,6 +809,8 @@ def _resolve_serve_auth_token(
     explicit_token: str | None,
 ) -> tuple[str, bool]:
     """Resolves control server token; auto-generates an ephemeral token on loopback hosts only."""
+    import secrets
+
     configured = (explicit_token or os.environ.get("BATUTA_CONTROL_TOKEN") or "").strip()
     if configured:
         return configured, False
@@ -793,6 +830,13 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+    import asyncio
+
+    from batuta.backlog.github_sync import GitHubIssueSync
+    from batuta.backlog.scheduler import default_worker_concurrency, run_worker_loop
+    from batuta.mcp_server.http_server import BatutaControlHttpServer
+    from batuta.mcp_server.service import BatutaControlService
 
     registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
     async with _managed_workflow_runtime(
@@ -931,6 +975,8 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from batuta.cli_diagnostics import run_init, run_interactive_init
+
     interactive = bool(getattr(args, "interactive", False))
     report = (
         run_interactive_init(args.repo, force=args.force)
@@ -959,6 +1005,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from batuta.cli_diagnostics import format_doctor_text, run_doctor
+
     report = run_doctor(
         args.repo,
         models_config=args.models_config,
@@ -974,6 +1022,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    from batuta.cli_diagnostics import format_status_text, run_status
+
     report = run_status(
         args.repo,
         backlog_db=args.backlog_db,
@@ -996,6 +1046,11 @@ async def _run_interactive_approve(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> int:
+    from batuta.cli_diagnostics import (
+        collect_pending_interrupts_detailed,
+        detect_default_reviewer,
+    )
+
     pending = collect_pending_interrupts_detailed(
         args.repo,
         checkpoints_db=args.checkpoints_db,
@@ -1008,6 +1063,10 @@ async def _run_interactive_approve(
         else:
             output_fn("No pending HITL approvals.")
         return 0
+
+    from langgraph.types import Command
+
+    from batuta.graph.state import HumanApprovalDecision
 
     reviewer = args.reviewer or detect_default_reviewer(args.repo)
     decisions_made: list[dict[str, Any]] = []
@@ -1106,6 +1165,8 @@ async def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_config(args: argparse.Namespace) -> int:
     if args.config_command == "show":
+        from batuta.cli_diagnostics import format_config_show_text, run_config_show
+
         report = run_config_show(
             args.repo,
             models_config=args.models_config,
@@ -1122,11 +1183,19 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
 
 def _cmd_completion(args: argparse.Namespace) -> int:
+    from batuta.cli_completion import generate_completion_script
+
     print(generate_completion_script(build_parser(), args.shell), end="")
     return 0
 
 
 async def _cmd_fix(args: argparse.Namespace) -> int:
+    import uuid
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.graph.state import TaskInput
+    from batuta.triage.file_finder import discover_relevant_files
+
     prompt_text = args.prompt.strip()
     ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
     title = (args.title or prompt_text[:72]).strip()
@@ -1205,6 +1274,8 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
 
 def _cmd_token(args: argparse.Namespace) -> int:
     if args.token_command == "issue":
+        from batuta.governance.auth import ReviewerTokenManager
+
         secret = args.auth_token or os.environ.get("BATUTA_CONTROL_TOKEN") or ""
         if not secret:
             print(
@@ -1235,6 +1306,8 @@ def _cmd_token(args: argparse.Namespace) -> int:
             print(tok)
         return 0
     if args.token_command == "revoke":
+        from batuta.storage import create_audit_log
+
         audit_log = create_audit_log(args.audit_db, postgres_dsn=args.postgres_dsn)
         audit_log.revoke_token(args.jti, revoked_by=args.reviewer, reason=args.reason or "")
         print(
@@ -1253,6 +1326,8 @@ def _cmd_token(args: argparse.Namespace) -> int:
 
 
 def _cmd_sandbox(args: argparse.Namespace) -> int:
+    from batuta.sandbox.profiles import build_sandbox_image, inspect_sandbox_config
+
     if args.sandbox_command == "build":
         res = build_sandbox_image(
             profile=args.profile,
@@ -1294,7 +1369,7 @@ def _cmd_sandbox(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+    from batuta.storage import create_audit_log, create_backlog_store, create_telemetry_store
 
     dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     active_threads: set[str] = set()
@@ -1304,6 +1379,8 @@ def _cmd_gc(args: argparse.Namespace) -> int:
 
     pruned_threads: list[str] = []
     if not dsn and Path(args.checkpoints_db).exists():
+        from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
         saver = SqliteCheckpointSaver(args.checkpoints_db)
         pruned_threads = saver.prune_older_than(
             args.older_than_days,
@@ -1675,6 +1752,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_friendly_cli_error(exc: BaseException) -> bool:
+    if isinstance(exc, (FileNotFoundError, ValueError, RuntimeError)):
+        return True
+    yaml_mod = sys.modules.get("yaml")
+    return yaml_mod is not None and isinstance(exc, yaml_mod.YAMLError)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1690,13 +1774,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = handler(args)
         if inspect.iscoroutine(result):
+            import asyncio
+
             return int(asyncio.run(result))
         return int(result)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
-    except (FileNotFoundError, yaml.YAMLError, ValueError, RuntimeError) as exc:
-        if verbose:
+    except Exception as exc:
+        if not _is_friendly_cli_error(exc) or verbose:
             raise
         print(format_friendly_error(exc, stream=sys.stderr), file=sys.stderr)
         return 1

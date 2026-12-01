@@ -1,12 +1,19 @@
 import hashlib
 import logging
 import math
+import os
 import re
-from typing import Protocol
-
-import litellm
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
+
+
+def _get_litellm() -> Any:
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    import litellm
+
+    return litellm
+
 
 _STOPWORDS = frozenset(
     {
@@ -115,6 +122,7 @@ class LiteLLMEmbedder:
     def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]:
         combined = f"{text}\n{' '.join(file_paths or [])}".strip()
         try:
+            litellm = _get_litellm()
             resp = litellm.embedding(model=self.model, input=[combined])
             data = resp.get("data") if isinstance(resp, dict) else getattr(resp, "data", None)
             if data and len(data) > 0:

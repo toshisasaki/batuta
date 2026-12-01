@@ -12,9 +12,6 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-
-import litellm
 import yaml
 from pydantic import BaseModel, Field
 
@@ -22,6 +19,14 @@ from batuta.defaults import resolve_config_path
 from batuta.execution_trace import emit_trace_log
 
 logger = logging.getLogger(__name__)
+
+
+def _get_litellm() -> Any:
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    import litellm
+
+    return litellm
+
 
 ProviderType = Literal["google", "openai", "anthropic", "deepseek", "openai_compatible"]
 
@@ -119,7 +124,7 @@ def estimate_call_cost_usd(
         if host in ("localhost", "127.0.0.1", "::1"):
             return 0.0
 
-    cost_map = getattr(litellm, "model_cost", None)
+    cost_map = getattr(_get_litellm(), "model_cost", None)
     if isinstance(cost_map, dict):
         lookup_keys = [f"{endpoint.provider}/{endpoint.model}", endpoint.model]
         if endpoint.provider == "google":
@@ -602,17 +607,8 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
-            raw = litellm.completion(
-                **self._build_completion_kwargs(
-                    endpoint,
-                    messages,
-                    temperature,
-                    response_format,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    parallel_tool_calls=parallel_tool_calls,
-                    max_tokens=max_tokens,
-                )
+            raw = _get_litellm().completion(
+                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
             )
             return _normalize_litellm_response(raw)
 
@@ -656,17 +652,8 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
-            raw = await litellm.acompletion(
-                **self._build_completion_kwargs(
-                    endpoint,
-                    messages,
-                    temperature,
-                    response_format,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    parallel_tool_calls=parallel_tool_calls,
-                    max_tokens=max_tokens,
-                )
+            raw = await _get_litellm().acompletion(
+                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
             )
             return _normalize_litellm_response(raw)
 
@@ -713,19 +700,17 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> Any:
-            kwargs = self._build_completion_kwargs(
-                endpoint,
-                messages,
-                temperature,
-                response_format,
-                tools=tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-                max_tokens=max_tokens,
-            )
-            kwargs["stream"] = True
-            kwargs["stream_options"] = {"include_usage": True}
-            return await litellm.acompletion(**kwargs)
+            params = self.format_litellm_params(endpoint)
+            kwargs: dict[str, Any] = {
+                **params,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+            return await _get_litellm().acompletion(**kwargs)
 
         raw_stream, meta = await self.invoke_with_failover_async(
             requested_rank=effective_rank,

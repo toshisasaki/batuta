@@ -6,8 +6,6 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from langgraph.types import Command
-
 from batuta.backlog.store import BacklogStore, BacklogTicket, TicketQueueStatus
 from batuta.execution_trace import ExecutionTraceTracker, active_execution_trace
 from batuta.triage.deduplicator import BacklogDeduplicator
@@ -198,6 +196,8 @@ class DualTrackScheduler:
         config = {"configurable": {"thread_id": ticket.thread_id}}
 
         if prior_status == "PAUSED_PREEMPTED":
+            from langgraph.types import Command
+
             result_state: dict[str, Any] = graph.invoke(
                 Command(resume={"action": "RESUME_PREEMPTED"}),
                 config=config,
@@ -222,11 +222,12 @@ class DualTrackScheduler:
                 self.preemption.clear_preemption_flag()
 
         config = {"configurable": {"thread_id": ticket.thread_id}}
-        graph_input: Any = (
-            Command(resume={"action": "RESUME_PREEMPTED"})
-            if prior_status == "PAUSED_PREEMPTED"
-            else self._build_initial_state(ticket)
-        )
+        if prior_status == "PAUSED_PREEMPTED":
+            from langgraph.types import Command
+
+            graph_input: Any = Command(resume={"action": "RESUME_PREEMPTED"})
+        else:
+            graph_input = self._build_initial_state(ticket)
 
         hb_interval = max(1.0, min(30.0, self.lease_ttl_seconds / 3.0))
 

@@ -1,4 +1,5 @@
-import asyncio
+from __future__ import annotations
+
 import json
 import os
 import secrets
@@ -8,27 +9,16 @@ import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
-
-import yaml
 
 from batuta.cli_style import dim, heading, status_badge
 from batuta.defaults import get_bundled_default_path, resolve_config_path
 from batuta.env_loader import write_dotenv_file
-from batuta.gateway.model_registry import ModelRegistry
-from batuta.governance.config import load_governance_config
-from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
-from batuta.graph.workflow import create_checkpointer
-from batuta.sandbox.manager import resolve_container_runtime_binary
-from batuta.sandbox.profiles import SandboxProfile, default_image_tag_for_profile
-from batuta.storage import (
-    create_backlog_store,
-    create_knowledge_store,
-    create_telemetry_store,
-)
 from batuta.vcs.git_safe import safe_host_git_cmd
-from batuta.verification.project_detector import detect_project_toolchain
+
+if TYPE_CHECKING:
+    from batuta.sandbox.profiles import SandboxProfile
 
 
 def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, Any]:
@@ -305,6 +295,8 @@ def _build_models_preset(preset: str) -> dict[str, Any]:
 
 
 def _detect_default_profile(repo: Path) -> SandboxProfile:
+    from batuta.verification.project_detector import detect_project_toolchain
+
     detected = detect_project_toolchain(repo)
     lang = str(detected.get("language") or "python").lower()
     mapping: dict[str, SandboxProfile] = {
@@ -341,6 +333,10 @@ def run_interactive_init(
     output_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """Guided interactive setup wizard tailoring .batuta/config/ and .batuta/.env."""
+    import yaml
+
+    from batuta.sandbox.profiles import default_image_tag_for_profile
+
     repo = Path(repo_path).resolve()
     base = run_init(repo, force=force)
     config_dir = repo / ".batuta" / "config"
@@ -519,6 +515,8 @@ def run_doctor(
         }
 
     def _check_models() -> dict[str, str]:
+        from batuta.gateway.model_registry import ModelRegistry
+
         resolved_models = resolve_config_path(models_config, "models.yaml")
         try:
             registry = ModelRegistry(resolved_models)
@@ -560,6 +558,8 @@ def run_doctor(
             }
 
     def _check_sandbox_and_worker() -> list[dict[str, str]]:
+        import yaml
+
         out: list[dict[str, str]] = []
         resolved_sandbox = resolve_config_path(sandbox_config, "sandbox.yaml")
         sandbox_cfg: dict[str, Any] = {}
@@ -882,6 +882,8 @@ def _extract_interrupts_from_tuple(
 async def _acollect_postgres_pending_interrupts(
     dsn: str, *, include_details: bool = False
 ) -> list[dict[str, Any]]:
+    from batuta.graph.workflow import create_checkpointer
+
     pending: list[dict[str, Any]] = []
     seen_threads: set[str] = set()
     async with create_checkpointer(postgres_dsn=dsn, sqlite_path=None) as saver:
@@ -903,6 +905,8 @@ async def _acollect_postgres_pending_interrupts(
 def _collect_postgres_pending_interrupts(
     dsn: str, *, include_details: bool = False
 ) -> list[dict[str, Any]]:
+    import asyncio
+
     try:
         return asyncio.run(
             _acollect_postgres_pending_interrupts(dsn, include_details=include_details)
@@ -929,6 +933,8 @@ def collect_pending_interrupts_detailed(
         if not cp_path.is_absolute():
             cp_path = repo / cp_path
         if cp_path.exists():
+            from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
             saver = SqliteCheckpointSaver(cp_path)
             for tid in saver.list_thread_ids():
                 if thread_id and tid != thread_id:
@@ -1003,6 +1009,12 @@ def run_config_show(
         rpath, src = _resolve_config_with_source(req, default_name, repo)
         resolved_paths[key] = rpath
         files[key] = {"path": str(rpath), "source": src}
+
+    import yaml
+
+    from batuta.gateway.model_registry import ModelRegistry
+    from batuta.governance.config import load_governance_config
+    from batuta.sandbox.manager import resolve_container_runtime_binary
 
     registry = ModelRegistry(resolved_paths["models"])
     tiers = [
@@ -1107,6 +1119,13 @@ def run_status(
         path = Path(p)
         return path if path.is_absolute() else repo / path
 
+    from batuta.governance.config import load_governance_config
+    from batuta.storage import (
+        create_backlog_store,
+        create_knowledge_store,
+        create_telemetry_store,
+    )
+
     gov_cfg = load_governance_config(governance_config)
 
     # Backlog
@@ -1128,6 +1147,8 @@ def run_status(
     if use_pg and effective_dsn:
         pending_interrupts.extend(_collect_postgres_pending_interrupts(effective_dsn))
     elif cp_path.exists():
+        from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
         saver = SqliteCheckpointSaver(cp_path)
         for tid in saver.list_thread_ids():
             tup = saver.get_tuple({"configurable": {"thread_id": tid}})

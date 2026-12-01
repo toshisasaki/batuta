@@ -333,3 +333,51 @@ def test_cli_numeric_validation_subcommand_flags_and_failed_exit_code(
     out_abort = capsys.readouterr().out
     assert rc_abort == 1
     assert '"status": "FAILED"' in out_abort
+
+
+def test_cli_startup_defers_heavy_imports() -> None:
+    import os
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    env = {**os.environ, "PYTHONPATH": src_dir}
+
+    # 1. Importing batuta.cli must not eagerly import litellm, langgraph, pydantic, httpx, yaml, or asyncio
+    proc_cli = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, batuta.cli; "
+                "loaded = [m for m in ('litellm', 'langgraph', 'openai', 'pydantic', 'httpx', 'yaml', 'asyncio') "
+                "if m in sys.modules]; "
+                "assert not loaded, f'Unexpected eager imports: {loaded}'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_cli.returncode == 0, proc_cli.stderr
+
+    # 2. Instantiating ModelRegistry and BacklogStore must not eagerly import litellm or langgraph
+    proc_reg = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from batuta.gateway.model_registry import ModelRegistry; "
+                "from batuta.backlog import BacklogStore, DeterministicHashEmbedder; "
+                "ModelRegistry('config/models.yaml'); "
+                "loaded = [m for m in ('litellm', 'langgraph') if m in sys.modules]; "
+                "assert not loaded, f'Unexpected eager imports: {loaded}'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_reg.returncode == 0, proc_reg.stderr
