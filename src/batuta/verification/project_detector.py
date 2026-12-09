@@ -102,11 +102,16 @@ def _commands_for_package(pkg_dir: Path, root: Path, kind: _ToolchainKind) -> di
         }
 
     if kind == "go":
-        pkg_pattern = "./..." if is_root else shlex.quote(f"./{rel_path}/...")
+        if is_root:
+            return {
+                "build_commands": ["go build ./..."],
+                "lint_commands": ["go vet ./..."],
+                "test_commands": ["go test ./..."],
+            }
         return {
-            "build_commands": [f"go build {pkg_pattern}"],
-            "lint_commands": [f"go vet {pkg_pattern}"],
-            "test_commands": [f"go test {pkg_pattern}"],
+            "build_commands": [f"go -C {quoted_rel} build ./..."],
+            "lint_commands": [f"go -C {quoted_rel} vet ./..."],
+            "test_commands": [f"go -C {quoted_rel} test ./..."],
         }
 
     # Node / TypeScript

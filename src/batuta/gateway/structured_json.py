@@ -1,3 +1,4 @@
+import copy
 import json
 import re
 from typing import Any, TypeVar
@@ -57,6 +58,18 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             continue
 
+    # 5. Scan `{` offsets via JSONDecoder.raw_decode for prose containing stray braces
+    decoder = json.JSONDecoder()
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = text.find("{", pos + 1)
+
     raise ValueError("Model output did not contain valid JSON object")
 
 
@@ -101,7 +114,7 @@ def invoke_structured_json(
             parsed = extract_json_object(raw_content)
             if default_fields:
                 for key, val in default_fields.items():
-                    parsed.setdefault(key, val)
+                    parsed.setdefault(key, copy.deepcopy(val))
             if extra_fields:
                 parsed.update(extra_fields)
             if inject_model_routing:
@@ -110,7 +123,7 @@ def invoke_structured_json(
         except (ValueError, ValidationError) as exc:
             last_err = exc
             if attempt + 1 < attempts:
-                convo.append({"role": "assistant", "content": raw_content})
+                convo.append({"role": "assistant", "content": raw_content[:6000]})
                 hint = repair_hint or (
                     "Your previous response failed JSON/schema validation with error:\n"
                     "{exc}\n\n"

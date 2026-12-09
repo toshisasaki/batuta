@@ -1,3 +1,5 @@
+import logging
+import re
 from contextlib import nullcontext
 from typing import Any, Literal
 
@@ -15,16 +17,20 @@ from batuta.triage.deduplicator import DeduplicationMatch
 from batuta.triage.prompts import TRIAGE_ROUTER_SYSTEM_PROMPT, build_triage_prompt
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
 
+logger = logging.getLogger(__name__)
+
 _SENSITIVE_PATH_PATTERNS = (
+    "migrations/",
     "migration",
-    "schema",
-    "auth",
-    "crypto",
-    "security",
-    "billing",
-    ".github/workflows",
+    "schema.sql",
+    "alembic/",
+    ".github/workflows/",
     "dockerfile",
     "docker-compose",
+)
+_SENSITIVE_SEGMENT_RE = re.compile(
+    r"(?:^|[/_.-])(?:auth|crypto|rbac|jwt|oauth|security|billing|secrets)(?:$|[/_.-])",
+    re.IGNORECASE,
 )
 
 
@@ -33,11 +39,11 @@ def is_sensitive_governance_target(
     policy_engine: GovernancePolicyEngine | None = None,
 ) -> bool:
     """Returns True if any target file matches governance policies or sensitive defaults."""
-    if policy_engine is not None and policy_engine.evaluate_pre_flight_targets(paths):
-        return True
+    if policy_engine is not None:
+        return bool(policy_engine.evaluate_pre_flight_targets(paths))
     for raw in paths:
         low = raw.replace("\\", "/").lower()
-        if any(pat in low for pat in _SENSITIVE_PATH_PATTERNS):
+        if any(pat in low for pat in _SENSITIVE_PATH_PATTERNS) or _SENSITIVE_SEGMENT_RE.search(low):
             return True
     return False
 
@@ -113,7 +119,8 @@ class TriageRouterAgent:
         requested_rank = min(2, self.model_registry.max_rank) if needs_step_up else 1
         escalated_from = 1 if (needs_step_up and requested_rank > 1) else None
 
-        if self.dry_run:
+        # Short-circuit confirmed deterministic duplicates before spending an LLM call
+        if self.dry_run or (dedup_match is not None and dedup_match.is_duplicate):
             ep = self.model_registry.get_candidates(requested_rank)[0]
             routing = ModelBindingMetadata(
                 requested_rank=requested_rank,
@@ -180,7 +187,8 @@ class TriageRouterAgent:
 
         try:
             parsed = extract_json_object(raw_text)
-        except ValueError:
+        except ValueError as exc:
+            logger.warning("TriageRouterAgent JSON parse fallback for %s: %s", item.ticket_id, exc)
             parsed = {}
 
         # Enforce hard deterministic guardrails over LLM output
@@ -198,6 +206,11 @@ class TriageRouterAgent:
             rank_int = default_rank
         clamped_rank = max(1, min(rank_int, self.model_registry.max_rank))
 
+        valid_active_ids = {
+            str(s.get("ticket_id"))
+            for s in (active_backlog_summaries or [])
+            if s.get("ticket_id") and str(s.get("ticket_id")) != item.ticket_id
+        }
         if dedup_match is not None and dedup_match.is_duplicate:
             is_dup = True
             dup_id = dedup_match.duplicate_of_id
@@ -209,6 +222,12 @@ class TriageRouterAgent:
         else:
             is_dup = bool(parsed.get("is_duplicate", False))
             dup_id = parsed.get("duplicate_of_id") if is_dup else None
+        if is_dup and dup_id and valid_active_ids and dup_id not in valid_active_ids:
+            if dedup_match and dedup_match.duplicate_of_id in valid_active_ids:
+                dup_id = dedup_match.duplicate_of_id
+            else:
+                is_dup = False
+                dup_id = None
 
         rationale = str(parsed.get("routing_rationale") or f"Routed {item.ticket_id} to {track}")[
             :300
@@ -221,6 +240,12 @@ class TriageRouterAgent:
         else:
             target_modules = list(item.target_files)
 
+        # Re-evaluate governance sensitivity against LLM-discovered target_modules too
+        sensitive = sensitive or is_sensitive_governance_target(
+            target_modules, policy_engine=self.policy_engine
+        )
+        effective_hitl = sensitive or bool(parsed.get("requires_hitl_gate", False))
+
         try:
             return TriageDecision(
                 model_routing=metadata,
@@ -231,13 +256,14 @@ class TriageRouterAgent:
                 is_duplicate=is_dup,
                 duplicate_of_id=dup_id,
                 assigned_rank=clamped_rank,
-                requires_hitl_gate=sensitive or bool(parsed.get("requires_hitl_gate", False)),
+                requires_hitl_gate=effective_hitl,
                 routing_rationale=rationale,
                 target_modules=list(target_modules),
                 discovered_insights=parsed.get("discovered_insights") or [],
                 invalidated_knowledge_ids=parsed.get("invalidated_knowledge_ids") or [],
             )
-        except ValidationError:
+        except ValidationError as exc:
+            logger.warning("TriageRouterAgent schema fallback for %s: %s", item.ticket_id, exc)
             return TriageDecision(
                 model_routing=metadata,
                 ticket_id=item.ticket_id,
@@ -247,7 +273,7 @@ class TriageRouterAgent:
                 is_duplicate=is_dup,
                 duplicate_of_id=dup_id,
                 assigned_rank=clamped_rank,
-                requires_hitl_gate=sensitive,
+                requires_hitl_gate=effective_hitl,
                 routing_rationale=rationale,
-                target_modules=list(item.target_files),
+                target_modules=list(target_modules),
             )

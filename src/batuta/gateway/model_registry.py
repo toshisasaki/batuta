@@ -360,8 +360,8 @@ class ModelRegistry:
         rank = max(1, min(requested_rank, self.max_rank))
         if agent_name and agent_name in self.config.agent_overrides:
             override = self.config.agent_overrides[agent_name]
-            min_r = override.get("min_rank", 1)
-            max_r = min(override.get("max_rank", self.max_rank), self.max_rank)
+            max_r = max(1, min(override.get("max_rank", self.max_rank), self.max_rank))
+            min_r = min(max(1, override.get("min_rank", 1)), max_r)
             rank = max(min_r, min(rank, max_r))
         return rank
 
@@ -407,9 +407,13 @@ class ModelRegistry:
         else:
             raise ValueError(f"Unsupported provider: {endpoint.provider}")
 
-        api_key_env = endpoint.api_key_env or (
-            "DEEPSEEK_API_KEY" if endpoint.provider == "deepseek" else ""
-        )
+        default_env_by_provider = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "google": "GEMINI_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+        }
+        api_key_env = endpoint.api_key_env or default_env_by_provider.get(endpoint.provider, "")
         api_key = os.environ.get(api_key_env, "")
         if not api_key:
             raise RuntimeError(
@@ -449,6 +453,7 @@ class ModelRegistry:
         fallback_index: int,
         agent_name: str | None,
         exc: Exception,
+        ctx_override: dict[str, Any] | None = None,
     ) -> None:
         logger.warning(
             "Model candidate %s/%s failed (%s), failing over: %s",
@@ -457,13 +462,52 @@ class ModelRegistry:
             classify_gateway_error(exc),
             exc,
         )
-        self._record_failover_error_span(
+        try:
+            if ctx_override is not None:
+                with active_telemetry_context(
+                    ticket_id=str(ctx_override.get("ticket_id", "")),
+                    thread_id=str(ctx_override.get("thread_id", "")),
+                    phase=str(ctx_override.get("phase", "LLM")),
+                ):
+                    self._record_failover_error_span(
+                        endpoint=endpoint,
+                        requested_rank=reported_req_rank,
+                        resolved_rank=resolved_rank,
+                        fallback_index=fallback_index,
+                        agent_name=agent_name,
+                        error_message=str(exc),
+                    )
+            else:
+                self._record_failover_error_span(
+                    endpoint=endpoint,
+                    requested_rank=reported_req_rank,
+                    resolved_rank=resolved_rank,
+                    fallback_index=fallback_index,
+                    agent_name=agent_name,
+                    error_message=str(exc),
+                )
+        except Exception as tel_exc:
+            logger.warning("Failed to record failover telemetry span: %s", tel_exc)
+
+    def _on_failover_exception_with_ctx(
+        self,
+        *,
+        endpoint: ModelEndpointConfig,
+        reported_req_rank: int,
+        resolved_rank: int,
+        fallback_index: int,
+        agent_name: str | None,
+        exc: Exception,
+        ctx_override: dict[str, Any] | None,
+    ) -> None:
+        self._on_failover_exception(
             endpoint=endpoint,
-            requested_rank=reported_req_rank,
+            reported_req_rank=reported_req_rank,
             resolved_rank=resolved_rank,
             fallback_index=fallback_index,
             agent_name=agent_name,
-            error_message=str(exc),
+            exc=exc,
+            ctx_override=ctx_override,
         )
 
     def _build_completion_kwargs(
@@ -574,13 +618,16 @@ class ModelRegistry:
                 raise
             except Exception as exc:
                 last_error = exc
-                self._on_failover_exception(
+                captured_ctx = get_active_telemetry_context()
+                await asyncio.to_thread(
+                    self._on_failover_exception_with_ctx,
                     endpoint=endpoint,
                     reported_req_rank=reported_req_rank,
                     resolved_rank=resolved_rank,
                     fallback_index=idx,
                     agent_name=agent_name,
                     exc=exc,
+                    ctx_override=captured_ctx,
                 )
                 continue
 
@@ -777,15 +824,25 @@ class ModelRegistry:
                 stream_error = str(exc)
                 raise
             finally:
+                aclose = getattr(raw_stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
                 accumulated_text = "".join(accumulated_parts)
                 prompt_tokens = int(seen_usage.get("prompt_tokens") or 0)
                 completion_tokens = int(seen_usage.get("completion_tokens") or 0)
                 if prompt_tokens == 0 and completion_tokens == 0:
-                    prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
-                    prompt_tokens = max(1, prompt_chars // 4) if prompt_chars else 0
-                    completion_tokens = (
-                        max(1, len(accumulated_text) // 4) if accumulated_text else 0
-                    )
+                    total_seen = int(seen_usage.get("total_tokens") or 0)
+                    if total_seen > 0:
+                        completion_tokens = total_seen
+                    else:
+                        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                        prompt_tokens = max(1, prompt_chars // 4) if prompt_chars else 0
+                        completion_tokens = (
+                            max(1, len(accumulated_text) // 4) if accumulated_text else 0
+                        )
                 synthetic_resp = {
                     "choices": [{"message": {"content": accumulated_text}}],
                     "usage": {
@@ -793,17 +850,20 @@ class ModelRegistry:
                         "completion_tokens": completion_tokens,
                     },
                 }
-                await asyncio.to_thread(
-                    self._record_completion_telemetry,
-                    messages=messages,
-                    response=synthetic_resp,
-                    metadata=meta,
-                    agent_name=agent_name,
-                    started_iso=started_iso,
-                    duration_ms=(time.monotonic() - t0) * 1000.0,
-                    status="ERROR" if stream_error is not None else "OK",
-                    error_message=stream_error,
-                    ctx_override=captured_ctx,
-                )
+                try:
+                    await asyncio.to_thread(
+                        self._record_completion_telemetry,
+                        messages=messages,
+                        response=synthetic_resp,
+                        metadata=meta,
+                        agent_name=agent_name,
+                        started_iso=started_iso,
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                        status="ERROR" if stream_error is not None else "OK",
+                        error_message=stream_error,
+                        ctx_override=captured_ctx,
+                    )
+                except Exception as tel_exc:
+                    logger.warning("Failed to record stream completion telemetry: %s", tel_exc)
 
         return _metered_stream(), meta

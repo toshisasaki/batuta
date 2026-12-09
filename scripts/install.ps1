@@ -4,6 +4,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($PSVersionTable.PSVersion.Major -ge 7 -and $PSVersionTable.PSVersion.Minor -ge 4) {
+    $PSNativeCommandUseErrorActionPreference = $true
+}
+
+function Invoke-Checked {
+    param([scriptblock]$Command, [string]$Label)
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed ($Label) with exit code $LASTEXITCODE"
+    }
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ExtraSpec = if ($Extras -eq "dev") { "[dev,postgres]" } elseif ($Extras) { "[$Extras]" } else { "" }
 $Target = "$RepoRoot$ExtraSpec"
@@ -11,22 +23,22 @@ $Target = "$RepoRoot$ExtraSpec"
 Write-Host "==> Installing Batuta from $Target..." -ForegroundColor Cyan
 
 if ($Extras -ne "dev" -and (Get-Command uv -ErrorAction SilentlyContinue)) {
-    uv tool install --force $Target
+    Invoke-Checked { uv tool install --force $Target } "uv tool install"
     $BinHint = "batuta"
 } elseif ($Extras -ne "dev" -and (Get-Command pipx -ErrorAction SilentlyContinue)) {
-    pipx install --force $Target
+    Invoke-Checked { pipx install --force $Target } "pipx install"
     $BinHint = "batuta"
 } else {
+    Invoke-Checked { python -c "import sys; assert sys.version_info >= (3, 11), 'Python >=3.11 required'" } "python version check"
     $VenvDir = Join-Path $RepoRoot ".venv"
     if (-not (Test-Path $VenvDir)) {
-        python -m venv $VenvDir
+        Invoke-Checked { python -m venv $VenvDir } "python -m venv"
     }
     $PipBin = Join-Path $VenvDir "Scripts\pip.exe"
-    & $PipBin install --upgrade pip | Out-Null
     if ($Extras -eq "dev") {
-        & $PipBin install -e $Target
+        Invoke-Checked { & $PipBin install -e $Target } "pip install -e"
     } else {
-        & $PipBin install $Target
+        Invoke-Checked { & $PipBin install $Target } "pip install"
     }
     $BinHint = Join-Path $VenvDir "Scripts\batuta.exe"
 }

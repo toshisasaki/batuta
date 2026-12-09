@@ -1,11 +1,14 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import time
 from collections import deque
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, unquote, urlparse
+
+logger = logging.getLogger(__name__)
 
 from batuta.backlog.github_sync import (
     GitHubIssueSync,
@@ -125,6 +128,8 @@ class BatutaControlHttpServer:
         max_auth_failures: int = 20,
         auth_window_seconds: float = 60.0,
         trust_proxy_headers: bool = False,
+        max_concurrent_connections: int = 256,
+        max_sse_subscribers: int = 64,
     ) -> None:
         self.service = service
         self.rpc_handler = McpJsonRpcHandler(service)
@@ -151,6 +156,8 @@ class BatutaControlHttpServer:
         self.trust_proxy_headers = trust_proxy_headers
         self.header_timeout_seconds = header_timeout_seconds
         self.max_body_bytes = max_body_bytes
+        self.max_concurrent_connections = max(1, int(max_concurrent_connections))
+        self.max_sse_subscribers = max(1, int(max_sse_subscribers))
         self._auth_rate_limiter = _AuthRateLimiter(
             max_failures=max_auth_failures,
             window_seconds=auth_window_seconds,
@@ -165,9 +172,14 @@ class BatutaControlHttpServer:
             tuple(self.previous_auth_tokens),
         )
         self._server: asyncio.AbstractServer | None = None
+        self._shutdown_event: asyncio.Event = asyncio.Event()
+        self._active_client_tasks: set[asyncio.Task[Any]] = set()
+        self._active_sse_tasks: set[asyncio.Task[Any]] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self.bound_port: int | None = None
 
     async def start(self) -> None:
+        self._shutdown_event = asyncio.Event()
         self._server = await asyncio.start_server(
             self._handle_client, host=self.host, port=self.port
         )
@@ -176,11 +188,29 @@ class BatutaControlHttpServer:
             self.bound_port = int(sockets[0].getsockname()[1])
 
     async def stop(self) -> None:
+        self._shutdown_event.set()
+        for task in list(self._active_sse_tasks):
+            task.cancel()
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            close_clients = getattr(self._server, "close_clients", None)
+            if callable(close_clients):
+                close_clients()
+            if self._active_sse_tasks:
+                await asyncio.gather(*list(self._active_sse_tasks), return_exceptions=True)
+            for task in list(self._active_client_tasks):
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=5.0)
+            except TimeoutError:
+                pass
             self._server = None
             self.bound_port = None
+        if self._background_tasks:
+            for bg in list(self._background_tasks):
+                bg.cancel()
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -249,9 +279,10 @@ class BatutaControlHttpServer:
         if self.trust_proxy_headers:
             xff = headers.get("x-forwarded-for", "").strip()
             if xff:
-                first_hop = xff.split(",")[0].strip()
-                if first_hop:
-                    return first_hop
+                # Use the rightmost entry appended by our trusted reverse proxy (not spoofable leftmost)
+                last_hop = xff.split(",")[-1].strip()
+                if last_hop:
+                    return last_hop
         peer = writer.get_extra_info("peername")
         return str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
 
@@ -274,7 +305,10 @@ class BatutaControlHttpServer:
         inner = path[len(prefix) : len(path) - len(suffix)]
         if not inner or "/" in inner:
             return None
-        return unquote(inner)
+        decoded = unquote(inner)
+        if not decoded or "/" in decoded or "\\" in decoded or "\x00" in decoded:
+            return None
+        return decoded
 
     def _authenticate_request(
         self, headers: dict[str, str], method: str = "GET"
@@ -292,11 +326,10 @@ class BatutaControlHttpServer:
             return self._verify_supplied_token(cookie_tok)
         return False, None
 
-    @staticmethod
     def _build_session_cookie_header(
-        headers: dict[str, str], token: str = "", *, clear: bool = False
+        self, headers: dict[str, str], token: str = "", *, clear: bool = False
     ) -> str:
-        is_https = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        is_https = headers.get("x-forwarded-proto", "").split(",")[-1].strip().lower() == "https"
         secure_attr = "; Secure" if is_https else ""
         if clear:
             return f"batuta_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/{secure_attr}"
@@ -317,7 +350,17 @@ class BatutaControlHttpServer:
         provider: Literal["github", "gitlab", "forgejo"],
         headers: dict[str, str],
         body_bytes: bytes,
+        client_ip: str = "unknown",
     ) -> None:
+        retry_after = self._auth_rate_limiter.retry_after_seconds(client_ip)
+        if retry_after is not None:
+            await self._send_json(
+                writer,
+                429,
+                {"error": "Too many failed webhook attempts"},
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+            return
         if provider == "github":
             sig_ok = verify_github_signature(
                 body_bytes, headers.get("x-hub-signature-256"), self.github_webhook_secret
@@ -338,8 +381,10 @@ class BatutaControlHttpServer:
             event_type = headers.get("x-forgejo-event") or headers.get("x-gitea-event") or "issues"
 
         if not sig_ok:
+            self._auth_rate_limiter.record_failure(client_ip)
             await self._send_json(writer, 401, {"error": err_msg})
             return
+        self._auth_rate_limiter.reset(client_ip)
         if self.github_sync is None:
             await self._send_json(writer, 503, {"error": unavail_msg})
             return
@@ -361,6 +406,21 @@ class BatutaControlHttpServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        current_task = asyncio.current_task()
+        if len(self._active_client_tasks) >= self.max_concurrent_connections:
+            try:
+                await self._send_json(writer, 503, {"error": "Too many concurrent connections"})
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except Exception:
+                    pass
+            return
+        if current_task is not None:
+            self._active_client_tasks.add(current_task)
         try:
             try:
                 parsed_req = await read_bounded_http_request(
@@ -387,7 +447,8 @@ class BatutaControlHttpServer:
             }
             if method == "GET" and path in static_assets:
                 data, ctype = load_static_asset(static_assets[path])
-                await self._send_bytes(writer, 200, data, ctype)
+                extra_hdrs = {"Cache-Control": "no-cache"} if path in ("/", "/sw.js") else None
+                await self._send_bytes(writer, 200, data, ctype, extra_headers=extra_hdrs)
                 return
             if method == "GET" and path == "/favicon.ico":
                 await self._send_bytes(writer, 204, b"", "image/x-icon")
@@ -454,7 +515,9 @@ class BatutaControlHttpServer:
                 "/webhooks/forgejo": "forgejo",
             }
             if method == "POST" and path in webhook_providers:
-                await self._handle_webhook(writer, webhook_providers[path], headers, body_bytes)
+                await self._handle_webhook(
+                    writer, webhook_providers[path], headers, body_bytes, client_ip=client_ip
+                )
                 return
 
             # All MCP, SSE, and /api/v1/* routes require Bearer token or HttpOnly session cookie
@@ -481,6 +544,19 @@ class BatutaControlHttpServer:
                 return
             self._auth_rate_limiter.reset(client_ip)
 
+            if method == "GET" and path == "/api/v1/auth/session":
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "authenticated": True,
+                        "auth_mode": "signed_token" if claims is not None else "master",
+                        "reviewer_identity": claims.sub if claims is not None else "",
+                        "role": claims.role if claims is not None else "admin",
+                    },
+                )
+                return
+
             if method == "POST" and path == "/mcp":
                 try:
                     req_json = self._parse_json_object(body_bytes)
@@ -496,9 +572,36 @@ class BatutaControlHttpServer:
                     )
                     return
                 if claims is not None and req_json.get("method") == "tools/call":
-                    params = req_json.get("params") or {}
+                    raw_params = req_json.get("params")
+                    if raw_params is not None and not isinstance(raw_params, dict):
+                        await self._send_json(
+                            writer,
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_json.get("id"),
+                                "error": {"code": -32602, "message": "params must be an object"},
+                            },
+                        )
+                        return
+                    params = dict(raw_params or {})
+                    raw_args = params.get("arguments")
+                    if raw_args is not None and not isinstance(raw_args, dict):
+                        await self._send_json(
+                            writer,
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_json.get("id"),
+                                "error": {
+                                    "code": -32602,
+                                    "message": "params.arguments must be an object",
+                                },
+                            },
+                        )
+                        return
                     tool_name = str(params.get("name") or "")
-                    args = dict(params.get("arguments") or {})
+                    args = dict(raw_args or {})
                     if tool_name == "submit_human_decision" and not _check_role_permission(
                         claims, "reviewer"
                     ):
@@ -538,7 +641,10 @@ class BatutaControlHttpServer:
                         params["arguments"] = args
                         req_json["params"] = params
                 resp_json = await self.rpc_handler.ahandle_message(req_json)
-                await self._send_json(writer, 200, resp_json or {"jsonrpc": "2.0", "result": None})
+                if resp_json is None:
+                    await self._send_bytes(writer, 202, b"", "application/json")
+                else:
+                    await self._send_json(writer, 200, resp_json)
                 return
 
             if method == "GET" and path == "/sse":
@@ -556,6 +662,8 @@ class BatutaControlHttpServer:
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: text/event-stream\r\n"
                         "Cache-Control: no-cache\r\n"
+                        "X-Accel-Buffering: no\r\n"
+                        "X-Content-Type-Options: nosniff\r\n"
                         f"Content-Length: {len(initial_events)}\r\n"
                         "Connection: close\r\n\r\n"
                     ).encode("latin-1")
@@ -563,8 +671,14 @@ class BatutaControlHttpServer:
                     await asyncio.wait_for(writer.drain(), timeout=10.0)
                     return
 
+                if len(self._active_sse_tasks) >= self.max_sse_subscribers:
+                    await self._send_json(writer, 503, {"error": "Too many active SSE streams"})
+                    return
+
                 # Subscribe BEFORE fetching initial snapshot to eliminate TOCTOU dropped events
                 queue = self.service.subscribe_events()
+                if current_task is not None:
+                    self._active_sse_tasks.add(current_task)
                 try:
                     pending = await self.service.acall_tool("list_pending_approvals", {})
                     initial_events = (
@@ -575,12 +689,24 @@ class BatutaControlHttpServer:
                         "HTTP/1.1 200 OK\r\n"
                         "Content-Type: text/event-stream\r\n"
                         "Cache-Control: no-cache\r\n"
+                        "X-Accel-Buffering: no\r\n"
+                        "X-Content-Type-Options: nosniff\r\n"
                         "Connection: keep-alive\r\n\r\n"
                     ).encode("latin-1")
                     writer.write(head + initial_events)
                     await asyncio.wait_for(writer.drain(), timeout=10.0)
 
-                    while True:
+                    while not self._shutdown_event.is_set():
+                        # Re-check reviewer token expiration & revocation on live SSE streams
+                        if claims is not None:
+                            if time.time() >= claims.exp:
+                                break
+                            if claims.jti:
+                                revoked = await asyncio.to_thread(
+                                    self.service.audit_log.is_token_revoked, claims.jti
+                                )
+                                if revoked:
+                                    break
                         try:
                             evt = await asyncio.wait_for(queue.get(), timeout=15.0)
                             safe_evt = (
@@ -588,9 +714,11 @@ class BatutaControlHttpServer:
                                 .replace("\r", "")
                                 .replace("\n", "")
                             )
-                            frame = (
-                                f"event: {safe_evt}\ndata: {json.dumps(evt.get('data'))}\n\n"
-                            ).encode()
+                            try:
+                                serialized = json.dumps(evt.get("data"), default=str)
+                            except Exception:
+                                serialized = "{}"
+                            frame = f"event: {safe_evt}\ndata: {serialized}\n\n".encode()
                             writer.write(frame)
                         except TimeoutError:
                             writer.write(b": keepalive\n\n")
@@ -598,6 +726,8 @@ class BatutaControlHttpServer:
                 except (ConnectionError, OSError, TimeoutError, asyncio.CancelledError):
                     pass
                 finally:
+                    if current_task is not None:
+                        self._active_sse_tasks.discard(current_task)
                     self.service.unsubscribe_events(queue)
                 return
 
@@ -676,7 +806,7 @@ class BatutaControlHttpServer:
                 return
 
             if method == "GET" and path.startswith("/api/v1/interrupts/"):
-                thread_id = unquote(path.removeprefix("/api/v1/interrupts/"))
+                thread_id = self._extract_path_segment(path, "/api/v1/interrupts/", "")
                 if not thread_id:
                     await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
                     return
@@ -708,9 +838,47 @@ class BatutaControlHttpServer:
                 body["thread_id"] = decide_thread_id
                 if claims is not None:
                     body["reviewer_identity"] = claims.sub
+                async_mode = query_params.get("async", ["0"])[0] in ("1", "true", "yes")
+                if async_mode:
+                    if decide_thread_id in self.service._resuming_threads:
+                        await self._send_json(
+                            writer,
+                            409,
+                            {
+                                "error": f"Decision resume already in progress for {decide_thread_id}"
+                            },
+                        )
+                        return
+                    try:
+                        # Validate payload synchronously before accepting
+                        self.service._validate_and_build_decision(body)
+                    except ValueError as exc:
+                        await self._send_json(writer, 400, {"error": str(exc)})
+                        return
+
+                    async def _bg_resume(payload: dict[str, Any]) -> None:
+                        try:
+                            await self.service.acall_tool("submit_human_decision", payload)
+                        except Exception as bg_exc:
+                            logger.warning("Background HITL resume failed: %s", bg_exc)
+
+                    task = asyncio.create_task(_bg_resume(dict(body)))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                    await self._send_json(
+                        writer,
+                        202,
+                        {"accepted": True, "thread_id": decide_thread_id},
+                    )
+                    return
                 try:
                     res = await self.service.acall_tool("submit_human_decision", body)
                     await self._send_json(writer, 200, res)
+                except RuntimeError as exc:
+                    if "already in progress" in str(exc):
+                        await self._send_json(writer, 409, {"error": str(exc)})
+                    else:
+                        raise
                 except ValueError as exc:
                     await self._send_json(writer, 400, {"error": str(exc)})
                 return
@@ -779,17 +947,22 @@ class BatutaControlHttpServer:
                 return
 
             await self._send_json(writer, 404, {"error": f"Not found: {method} {path}"})
-        except Exception as exc:
+        except Exception:
+            logger.exception("Unhandled error in BatutaControlHttpServer")
             try:
-                await self._send_json(writer, 500, {"error": str(exc)})
+                await self._send_json(writer, 500, {"error": "Internal server error"})
             except Exception:
                 pass
         finally:
+            if current_task is not None:
+                self._active_client_tasks.discard(current_task)
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
             except Exception:
-                pass
+                transport = getattr(writer, "transport", None)
+                if transport is not None:
+                    transport.abort()
 
     @staticmethod
     async def _send_bytes(
@@ -801,12 +974,14 @@ class BatutaControlHttpServer:
     ) -> None:
         reasons = {
             200: "OK",
+            202: "Accepted",
             204: "No Content",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
             408: "Request Timeout",
+            409: "Conflict",
             413: "Payload Too Large",
             414: "URI Too Long",
             429: "Too Many Requests",
@@ -836,7 +1011,7 @@ class BatutaControlHttpServer:
         header_lines.append("Connection: close")
         head = ("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1")
         writer.write(head + body)
-        await writer.drain()
+        await asyncio.wait_for(writer.drain(), timeout=10.0)
 
     @classmethod
     async def _send_json(

@@ -14,6 +14,7 @@ from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import SandboxManager
 from batuta.vcs.git_safe import (
     parse_porcelain_changes,
+    safe_git_env,
     safe_host_git_cmd,
     snapshot_git_metadata,
     verify_git_metadata_unchanged,
@@ -185,10 +186,10 @@ class HeadlessCodingHarness:
         norm = path.replace("\\", "/")
         parts = Path(norm).parts
         name = Path(norm).name
+        if name in {"conftest.py", "__init__.py"}:
+            return False
         return (
-            "tests" in parts
-            or "__tests__" in parts
-            or name.startswith("test_")
+            name.startswith("test_")
             or name.endswith(
                 (
                     "_test.py",
@@ -203,6 +204,10 @@ class HeadlessCodingHarness:
                     ".spec.js",
                     ".spec.jsx",
                 )
+            )
+            or (
+                ("tests" in parts or "__tests__" in parts)
+                and name.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"))
             )
         )
 
@@ -243,8 +248,9 @@ class HeadlessCodingHarness:
         test_plan: dict[str, Any] | None = None,
         thread_id: str | None = None,
     ) -> PatchExecutionResult:
-        session = sandbox_manager._active_sessions[session_id]
-        candidates = model_registry.get_candidates(current_rank)
+        session = sandbox_manager.get_session(session_id)
+        resolved_rank = model_registry.resolve_rank_for_agent(current_rank, "implementer_coder")
+        candidates = model_registry.get_candidates(resolved_rank)
         primary_model = candidates[0]
 
         planned_non_delete = [
@@ -274,6 +280,7 @@ class HeadlessCodingHarness:
 
         extra_env: dict[str, str] = {}
         if proxy is not None:
+            sandbox_manager.set_proxy(proxy)
             token = proxy.set_session_routing(
                 session_id=session_id,
                 rank=current_rank,
@@ -359,37 +366,57 @@ class HeadlessCodingHarness:
         git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
 
         checklist: list[str] = []
-        tracked, untracked = self._collect_git_changes(session.workspace_path)
-        all_changed = list(dict.fromkeys([*tracked, *untracked]))
-        unauthorized = self.validate_diff_scope(all_changed, allowed_scope_files)
+        if git_tamper_errors:
+            # Abort immediately without running further host git commands against tampered .git
+            all_changed = []
+            unauthorized = []
+            authorized_changes = []
+            added_test_files = []
+            modified_files = []
+        else:
+            tracked, untracked = self._collect_git_changes(session.workspace_path)
+            all_changed = list(dict.fromkeys([*tracked, *untracked]))
+            unauthorized = self.validate_diff_scope(all_changed, allowed_scope_files)
 
-        tracked_set = set(tracked)
-        untracked_set = set(untracked)
-        for bad_path in unauthorized:
-            subprocess.run(
-                safe_host_git_cmd(session.workspace_path, "reset", "HEAD", "--", bad_path),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if bad_path in tracked_set:
+            tracked_set = set(tracked)
+            untracked_set = set(untracked)
+            ws_root = Path(session.workspace_path).resolve()
+            git_env = safe_git_env()
+            for bad_path in unauthorized:
                 subprocess.run(
-                    safe_host_git_cmd(session.workspace_path, "checkout", "--", bad_path),
+                    safe_host_git_cmd(session.workspace_path, "reset", "HEAD", "--", bad_path),
                     capture_output=True,
                     text=True,
+                    env=git_env,
+                    timeout=15,
                     check=False,
                 )
-            if bad_path in untracked_set:
-                target = Path(session.workspace_path) / bad_path
-                if target.is_dir():
-                    shutil.rmtree(target, ignore_errors=True)
-                else:
-                    target.unlink(missing_ok=True)
-            checklist.append(f"Reverted unauthorized edit outside target_files: {bad_path}")
+                if bad_path in tracked_set:
+                    subprocess.run(
+                        safe_host_git_cmd(session.workspace_path, "checkout", "--", bad_path),
+                        capture_output=True,
+                        text=True,
+                        env=git_env,
+                        timeout=15,
+                        check=False,
+                    )
+                if bad_path in untracked_set:
+                    target = Path(session.workspace_path) / bad_path
+                    if target.is_symlink():
+                        if target.parent.resolve().is_relative_to(ws_root):
+                            target.unlink(missing_ok=True)
+                    elif target.exists():
+                        resolved_target = target.resolve()
+                        if resolved_target != ws_root and resolved_target.is_relative_to(ws_root):
+                            if target.is_dir():
+                                shutil.rmtree(target, ignore_errors=True)
+                            else:
+                                target.unlink(missing_ok=True)
+                checklist.append(f"Reverted unauthorized edit outside target_files: {bad_path}")
 
-        authorized_changes = [p for p in all_changed if p not in set(unauthorized)]
-        added_test_files = [p for p in authorized_changes if self._is_test_path(p)]
-        modified_files = [p for p in authorized_changes if p not in set(added_test_files)]
+            authorized_changes = [p for p in all_changed if p not in set(unauthorized)]
+            added_test_files = [p for p in authorized_changes if self._is_test_path(p)]
+            modified_files = [p for p in authorized_changes if p not in set(added_test_files)]
 
         routing = run_outcome.model_routing or (
             proxy.get_last_routing_metadata(session_id) if proxy is not None else None

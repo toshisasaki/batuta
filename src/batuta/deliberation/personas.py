@@ -201,6 +201,7 @@ class SecurityStandardsAuditorAgent:
         spec: ImplementationSpec,
         test_plan: TestPlan,
         round_number: int = 1,
+        prior_audit_verdict: AuditVerdict | None = None,
     ) -> AuditVerdict:
         user_prompt = build_security_design_turn_prompt(
             ticket_id=ticket_id,
@@ -210,6 +211,7 @@ class SecurityStandardsAuditorAgent:
             spec=spec,
             test_plan=test_plan,
             round_number=round_number,
+            prior_audit_verdict=prior_audit_verdict,
         )
         return _invoke_structured(
             registry=self.model_registry,

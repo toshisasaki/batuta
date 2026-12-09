@@ -17,11 +17,13 @@ ARG SEMGREP_VERSION=1.116.0
 RUN pip install --no-cache-dir \
     "ruff==${RUFF_VERSION}" \
     "mypy==${MYPY_VERSION}" \
-    "pytest==${PYTEST_VERSION}" \
-    && python3 -m venv /opt/aider-venv \
+    "pytest==${PYTEST_VERSION}"
+
+RUN python3 -m venv /opt/aider-venv \
     && /opt/aider-venv/bin/pip install --no-cache-dir "aider-chat==${AIDER_VERSION}" \
-    && ln -sf /opt/aider-venv/bin/aider /usr/local/bin/aider \
-    && python3 -m venv /opt/semgrep-venv \
+    && ln -sf /opt/aider-venv/bin/aider /usr/local/bin/aider
+
+RUN python3 -m venv /opt/semgrep-venv \
     && /opt/semgrep-venv/bin/pip install --no-cache-dir "semgrep==${SEMGREP_VERSION}" "setuptools<81" \
     && ln -sf /opt/semgrep-venv/bin/semgrep /usr/local/bin/semgrep \
     && if [ -x /opt/semgrep-venv/bin/pysemgrep ]; then ln -sf /opt/semgrep-venv/bin/pysemgrep /usr/local/bin/pysemgrep; fi
@@ -57,15 +59,16 @@ ARG PROFILE=python
 ARG TYPESCRIPT_VERSION=5.8.2
 ARG ESLINT_VERSION=9.22.0
 RUN set -eux; \
+    PKGS=""; \
+    if [ "$PROFILE" = "node" ] || [ "$PROFILE" = "polyglot" ]; then PKGS="$PKGS nodejs npm"; fi; \
+    if [ "$PROFILE" = "go" ] || [ "$PROFILE" = "polyglot" ]; then PKGS="$PKGS golang-go"; fi; \
+    if [ "$PROFILE" = "rust" ] || [ "$PROFILE" = "polyglot" ]; then PKGS="$PKGS cargo rustc rust-clippy"; fi; \
+    if [ -n "$PKGS" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends $PKGS && rm -rf /var/lib/apt/lists/*; \
+    fi; \
     if [ "$PROFILE" = "node" ] || [ "$PROFILE" = "polyglot" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends nodejs npm && rm -rf /var/lib/apt/lists/*; \
-        npm install -g "typescript@${TYPESCRIPT_VERSION}" "eslint@${ESLINT_VERSION}"; \
-    fi; \
-    if [ "$PROFILE" = "go" ] || [ "$PROFILE" = "polyglot" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*; \
-    fi; \
-    if [ "$PROFILE" = "rust" ] || [ "$PROFILE" = "polyglot" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends cargo rustc rust-clippy && rm -rf /var/lib/apt/lists/*; \
+        npm install -g "typescript@${TYPESCRIPT_VERSION}" "eslint@${ESLINT_VERSION}" \
+        && npm cache clean --force; \
     fi
 
 RUN groupadd -g 10001 batuta && useradd -u 10001 -g batuta -m -s /bin/bash batuta

@@ -53,10 +53,11 @@ class BatutaControlService:
         self.worker_concurrency = max(0, int(worker_concurrency))
         self._tracked_threads: set[str] = set()
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
-        self.trace_tracker = trace_tracker or ExecutionTraceTracker()
-        self.trace_tracker.add_listener(
-            lambda evt, payload: self.publish_event(evt, payload, relay_cluster=False)
-        )
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        self._instance_id: str = uuid.uuid4().hex
+        self._resuming_threads: set[str] = set()
+        self._live_executions: dict[str, dict[str, Any]] = {}
+        self._recent_activity: list[dict[str, Any]] = []
 
     def set_worker_pool_status(self, *, enabled: bool, concurrency: int) -> None:
         """Records embedded background worker pool configuration for dashboard visibility."""
@@ -369,12 +370,32 @@ class BatutaControlService:
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         """Registers an async queue to receive live control-plane events for SSE streaming."""
+        try:
+            self._event_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         self._event_subscribers.add(q)
         return q
 
     def unsubscribe_events(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._event_subscribers.discard(q)
+
+    def _fanout_local(self, message: dict[str, Any]) -> None:
+        event_type = str(message.get("event") or "message")
+        for q in list(self._event_subscribers):
+            try:
+                q.put_nowait(message)
+            except asyncio.QueueFull:
+                logger.debug("Dropping SSE event %s for saturated subscriber queue", event_type)
+
+    def _relay_cluster_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if hasattr(self.backlog_store, "notify_event"):
+            try:
+                payload_with_origin = {**data, "_origin": self._instance_id}
+                self.backlog_store.notify_event(event_type, payload_with_origin)
+            except Exception as exc:
+                logger.warning("PostgreSQL NOTIFY relay failed for %s: %s", event_type, exc)
 
     def publish_event(
         self,
@@ -383,18 +404,32 @@ class BatutaControlService:
         *,
         relay_cluster: bool = True,
     ) -> None:
-        """Broadcasts an event to all active SSE subscribers (and Postgres LISTEN/NOTIFY if configured)."""
+        """Broadcasts an event safely across threads to active SSE subscribers and PG LISTEN/NOTIFY."""
         message = {"event": event_type, "data": data}
-        for q in list(self._event_subscribers):
-            try:
-                q.put_nowait(message)
-            except asyncio.QueueFull:
-                logger.debug("Dropping SSE event %s for saturated subscriber queue", event_type)
-        if relay_cluster and hasattr(self.backlog_store, "notify_event"):
-            try:
-                self.backlog_store.notify_event(event_type, data)
-            except Exception as exc:
-                logger.warning("PostgreSQL NOTIFY relay failed for %s: %s", event_type, exc)
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+            self._event_loop = running_loop
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None:
+            self._fanout_local(message)
+            if relay_cluster and hasattr(self.backlog_store, "notify_event"):
+                # Offload blocking psycopg pg_notify so the event loop is never stalled
+                running_loop.create_task(
+                    asyncio.to_thread(self._relay_cluster_event, event_type, data)
+                )
+        else:
+            if self._event_loop is not None and not self._event_loop.is_closed():
+                try:
+                    self._event_loop.call_soon_threadsafe(self._fanout_local, message)
+                except RuntimeError:
+                    pass
+            else:
+                self._fanout_local(message)
+            if relay_cluster:
+                self._relay_cluster_event(event_type, data)
 
     async def listen_cluster_events(
         self,
@@ -420,7 +455,10 @@ class BatutaControlService:
                             evt_type = str(payload.get("event") or "cluster_event")
                             evt_data = payload.get("data")
                             if isinstance(evt_data, dict):
-                                self.publish_event(evt_type, evt_data, relay_cluster=False)
+                                if evt_data.get("_origin") == self._instance_id:
+                                    continue
+                                clean_data = {k: v for k, v in evt_data.items() if k != "_origin"}
+                                self.publish_event(evt_type, clean_data, relay_cluster=False)
                         except Exception as exc:
                             logger.debug("Ignoring malformed cluster NOTIFY payload: %s", exc)
             except asyncio.CancelledError:
@@ -463,7 +501,7 @@ class BatutaControlService:
         try:
             snapshot = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
         except Exception:
-            return self._extract_interrupt_payload(thread_id)
+            return await asyncio.to_thread(self._extract_interrupt_payload, thread_id)
         return self._payload_from_snapshot(snapshot)
 
     @staticmethod
@@ -779,25 +817,28 @@ class BatutaControlService:
 
         if name == "submit_human_decision":
             thread_id, decision = self._validate_and_build_decision(arguments)
-            self.register_thread(thread_id)
-            ticket_id = thread_id.removeprefix("batuta-")
-            ticket = await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id)
-            self.record_execution_progress(
-                {
-                    "thread_id": thread_id,
-                    "ticket_id": ticket_id,
-                    "title": ticket.title if ticket else "",
-                    "track": ticket.track if ticket else "",
-                    "worker_id": f"hitl:{decision.reviewer_identity}",
-                    "current_node": f"hitl_{decision.decision.lower()}",
-                    "status": f"RESUMING_{decision.decision}",
-                    "active": True,
-                }
-            )
-            cfg = {"configurable": {"thread_id": thread_id}}
-            cmd = Command(resume=decision.model_dump())
+            if thread_id in self._resuming_threads:
+                raise RuntimeError(f"Decision resume already in progress for thread_id={thread_id}")
+            self._resuming_threads.add(thread_id)
             try:
-                with active_execution_trace(self.trace_tracker, thread_id):
+                self.register_thread(thread_id)
+                ticket_id = thread_id.removeprefix("batuta-")
+                ticket = await asyncio.to_thread(self.backlog_store.get_ticket, ticket_id)
+                self.record_execution_progress(
+                    {
+                        "thread_id": thread_id,
+                        "ticket_id": ticket_id,
+                        "title": ticket.title if ticket else "",
+                        "track": ticket.track if ticket else "",
+                        "worker_id": f"hitl:{decision.reviewer_identity}",
+                        "current_node": f"hitl_{decision.decision.lower()}",
+                        "status": f"RESUMING_{decision.decision}",
+                        "active": True,
+                    }
+                )
+                cfg = {"configurable": {"thread_id": thread_id}}
+                cmd: Command[Any] = Command(resume=decision.model_dump())
+                try:
                     if hasattr(self.graph, "astream") and hasattr(self.graph, "aget_state"):
                         async for event in self.graph.astream(cmd, config=cfg):
                             if isinstance(event, dict):
@@ -819,11 +860,6 @@ class BatutaControlService:
                                         if isinstance(node_out, dict)
                                         else None
                                     )
-                                    ws_p = (
-                                        node_out.get("workspace_path")
-                                        if isinstance(node_out, dict)
-                                        else None
-                                    )
                                     self.record_execution_progress(
                                         {
                                             "thread_id": thread_id,
@@ -832,7 +868,6 @@ class BatutaControlService:
                                             "status": st,
                                             "rank": rk,
                                             "attempt": att,
-                                            "workspace_path": ws_p,
                                             "active": True,
                                         }
                                     )
@@ -848,32 +883,38 @@ class BatutaControlService:
                         resumed = await self.graph.ainvoke(cmd, config=cfg)
                     else:
                         resumed = await asyncio.to_thread(self.graph.invoke, cmd, cfg)
-            except Exception as exc:
+                except Exception as exc:
+                    self.record_execution_progress(
+                        {
+                            "thread_id": thread_id,
+                            "ticket_id": ticket_id,
+                            "current_node": "error",
+                            "status": "FAILED",
+                            "active": False,
+                            "detail": str(exc),
+                        }
+                    )
+                    raise
+                finalized = await asyncio.to_thread(
+                    self._finalize_human_decision, thread_id, resumed
+                )
                 self.record_execution_progress(
                     {
                         "thread_id": thread_id,
-                        "ticket_id": ticket_id,
-                        "current_node": "error",
-                        "status": "FAILED",
+                        "ticket_id": finalized["ticket_id"],
+                        "current_node": (
+                            "hitl_paused" if finalized.get("re_interrupted") else "completed"
+                        ),
+                        "status": str(finalized.get("status") or "DONE"),
                         "active": False,
-                        "detail": str(exc),
+                        "detail": str(
+                            finalized.get("pr_url") or finalized.get("trigger_reason") or ""
+                        ),
                     }
                 )
-                raise
-            finalized = await asyncio.to_thread(self._finalize_human_decision, thread_id, resumed)
-            self.record_execution_progress(
-                {
-                    "thread_id": thread_id,
-                    "ticket_id": finalized["ticket_id"],
-                    "current_node": (
-                        "hitl_paused" if finalized.get("re_interrupted") else "completed"
-                    ),
-                    "status": str(finalized.get("status") or "DONE"),
-                    "active": False,
-                    "detail": str(finalized.get("pr_url") or finalized.get("trigger_reason") or ""),
-                }
-            )
-            return finalized
+                return finalized
+            finally:
+                self._resuming_threads.discard(thread_id)
 
         return await asyncio.to_thread(self.call_tool, name, arguments)
 
@@ -906,7 +947,13 @@ class BatutaControlService:
         if name == "inject_priority_feature":
             title = str(arguments.get("title") or "").strip()
             spec = str(arguments.get("spec") or "").strip()
-            target_files = [str(f) for f in (arguments.get("target_files") or [])]
+            raw_files = arguments.get("target_files")
+            if raw_files is None:
+                target_files: list[str] = []
+            elif isinstance(raw_files, list):
+                target_files = [str(f) for f in raw_files if str(f).strip()]
+            else:
+                raise ValueError("target_files must be a list of file paths")
             raw_prio = int(arguments.get("priority", 90))
             clamped_prio = max(80, min(raw_prio, 100))
             ticket_id = str(arguments.get("ticket_id") or f"FEAT-{uuid.uuid4().hex[:6].upper()}")
@@ -918,13 +965,13 @@ class BatutaControlService:
                 target_files=target_files,
                 labels=["type:feature"],
             )
-            ticket, decision = self.scheduler.submit_work_item(item)
+            ticket, triage_decision = self.scheduler.submit_work_item(item)
             if "priority" in arguments or ticket.priority_score != clamped_prio:
                 ticket = self.backlog_store.update_priority(ticket.ticket_id, clamped_prio)
             self.register_thread(ticket.thread_id)
             feat_out = {
                 "ticket": ticket.model_dump(exclude={"embedding"}),
-                "preempt_active_track_b": decision.preempt_active_track_b,
+                "preempt_active_track_b": triage_decision.preempt_active_track_b,
             }
             self.publish_event("feature_injected", feat_out)
             return feat_out
@@ -969,9 +1016,11 @@ class BatutaControlService:
                 decision=action,
                 reviewer_identity=reviewer,
             )
-            return {
+            review_out = {
                 "action": retro_action.model_dump(),
                 "attestation_sha256": audit_rec.attestation_sha256,
             }
+            self.publish_event("knowledge_reviewed", review_out)
+            return review_out
 
         raise ValueError(f"Unknown MCP tool: {name}")

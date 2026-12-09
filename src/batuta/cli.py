@@ -194,18 +194,15 @@ async def _managed_workflow_runtime(
     preemption: PreemptionCoordinator | None = None,
     fast_path: bool = False,
 ) -> AsyncIterator[tuple[WorkflowDependencies, Any, GovernanceConfig]]:
+    import shutil
     import tempfile
-    import uuid
 
     from batuta.gateway.model_registry import ModelRegistry
     from batuta.gateway.proxy import ModelGatewayProxy
     from batuta.governance.config import load_governance_config
     from batuta.graph.workflow import build_workflow_graph, create_checkpointer
 
-    proxy_base = (
-        Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path(tempfile.gettempdir())
-    )
-    socket_dir = proxy_base / f"batuta-proxy-{uuid.uuid4().hex[:8]}"
+    socket_dir = Path(tempfile.mkdtemp(prefix="batuta-proxy-"))
     effective_registry = registry or ModelRegistry(args.models_config)
     effective_gov = gov_cfg or load_governance_config(args.governance_config)
     deps: WorkflowDependencies | None = None
@@ -1047,11 +1044,11 @@ async def _run_interactive_approve(
     output_fn: Callable[[str], None] = print,
 ) -> int:
     from batuta.cli_diagnostics import (
-        collect_pending_interrupts_detailed,
+        acollect_pending_interrupts_detailed,
         detect_default_reviewer,
     )
 
-    pending = collect_pending_interrupts_detailed(
+    pending = await acollect_pending_interrupts_detailed(
         args.repo,
         checkpoints_db=args.checkpoints_db,
         postgres_dsn=args.postgres_dsn,

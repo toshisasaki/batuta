@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -14,6 +15,7 @@ import httpx
 
 from batuta import __version__
 from batuta.governance.config import TelemetryExportConfig
+from batuta.security import allow_insecure_outbound_env, validate_outbound_url
 from batuta.telemetry.schemas import SpanRecord
 
 logger = logging.getLogger(__name__)
@@ -130,7 +132,7 @@ class OtlpHttpSpanExporter:
     def _get_client(self) -> httpx.Client:
         with self._lock:
             if self._client is None or self._client.is_closed:
-                self._client = httpx.Client(timeout=self.timeout_seconds)
+                self._client = httpx.Client(timeout=self.timeout_seconds, follow_redirects=False)
             return self._client
 
     def close(self) -> None:
@@ -148,8 +150,17 @@ class OtlpHttpSpanExporter:
             else f"{self.endpoint_url}/v1/traces"
         )
         payload = spans_to_otlp_payload(spans)
+        allow_insecure = (
+            allow_insecure_outbound_env("BATUTA_ALLOW_INSECURE_TELEMETRY")
+            or allow_insecure_outbound_env()
+        )
         try:
-            resp = self._get_client().post(url, json=payload, headers=self.headers)
+            safe_url = validate_outbound_url(
+                url,
+                allow_http=allow_insecure,
+                allow_private_ips=allow_insecure,
+            )
+            resp = self._get_client().post(safe_url, json=payload, headers=self.headers)
             if not resp.is_success:
                 logger.warning(
                     "OTLP span export returned HTTP %d (%s): %s",
@@ -184,7 +195,7 @@ class LangfuseHttpExporter:
     def _get_client(self) -> httpx.Client:
         with self._lock:
             if self._client is None or self._client.is_closed:
-                self._client = httpx.Client(timeout=self.timeout_seconds)
+                self._client = httpx.Client(timeout=self.timeout_seconds, follow_redirects=False)
             return self._client
 
     def close(self) -> None:
@@ -232,8 +243,17 @@ class LangfuseHttpExporter:
             ]
         }
         url = f"{self.host}/api/public/ingestion"
+        allow_insecure = (
+            allow_insecure_outbound_env("BATUTA_ALLOW_INSECURE_TELEMETRY")
+            or allow_insecure_outbound_env()
+        )
         try:
-            resp = self._get_client().post(url, json=payload, headers=headers)
+            safe_url = validate_outbound_url(
+                url,
+                allow_http=allow_insecure,
+                allow_private_ips=allow_insecure,
+            )
+            resp = self._get_client().post(safe_url, json=payload, headers=headers)
             if not resp.is_success:
                 logger.warning(
                     "Langfuse span export returned HTTP %d (%s): %s",
@@ -246,6 +266,12 @@ class LangfuseHttpExporter:
 
     def export_span(self, span: SpanRecord) -> None:
         self.export_batch([span])
+
+
+def _weak_close_exporter(ref: weakref.ReferenceType["BatchedAsyncSpanExporter"]) -> None:
+    inst = ref()
+    if inst is not None:
+        inst.close()
 
 
 class BatchedAsyncSpanExporter:
@@ -266,6 +292,7 @@ class BatchedAsyncSpanExporter:
             maxsize=max(1, int(max_queue_size))
         )
         self._closed = False
+        self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._worker_loop,
@@ -273,7 +300,13 @@ class BatchedAsyncSpanExporter:
             daemon=True,
         )
         self._thread.start()
-        atexit.register(self.close)
+        self_ref = weakref.ref(self)
+
+        def _on_exit() -> None:
+            _weak_close_exporter(self_ref)
+
+        self._atexit_cb = _on_exit
+        atexit.register(self._atexit_cb)
 
     def _deliver_batch(self, batch: list[SpanRecord]) -> None:
         if not batch:
@@ -296,7 +329,7 @@ class BatchedAsyncSpanExporter:
             if batch:
                 remaining = max(0.01, self.flush_interval_seconds - (time.monotonic() - last_flush))
             else:
-                remaining = self.flush_interval_seconds
+                remaining = min(0.25, self.flush_interval_seconds)
             try:
                 item = self._queue.get(timeout=remaining)
             except queue.Empty:
@@ -304,7 +337,7 @@ class BatchedAsyncSpanExporter:
                     self._deliver_batch(batch)
                     batch = []
                 last_flush = time.monotonic()
-                if self._closed:
+                if self._stop_event.is_set():
                     return
                 continue
 
@@ -323,10 +356,12 @@ class BatchedAsyncSpanExporter:
                 continue
 
             batch.append(item)
-            if len(batch) >= self.batch_size:
+            if len(batch) >= self.batch_size or self._stop_event.is_set():
                 self._deliver_batch(batch)
                 batch = []
                 last_flush = time.monotonic()
+                if self._stop_event.is_set() and self._queue.empty():
+                    return
 
     def export_span(self, span: SpanRecord) -> None:
         with self._lock:
@@ -340,8 +375,9 @@ class BatchedAsyncSpanExporter:
                 )
 
     def flush(self, timeout: float = 5.0) -> None:
-        if self._closed or not self._thread.is_alive():
-            return
+        with self._lock:
+            if self._closed or not self._thread.is_alive():
+                return
         done = threading.Event()
         try:
             self._queue.put(done, timeout=timeout)
@@ -354,19 +390,21 @@ class BatchedAsyncSpanExporter:
             if self._closed:
                 return
             self._closed = True
-        atexit.unregister(self.close)
+            self._stop_event.set()
+        atexit.unregister(self._atexit_cb)
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
         if self._thread.is_alive():
             self._thread.join(timeout=3.0)
-        inner_close = getattr(self.inner, "close", None)
-        if callable(inner_close):
-            try:
-                inner_close()
-            except Exception:
-                pass
+        if not self._thread.is_alive():
+            inner_close = getattr(self.inner, "close", None)
+            if callable(inner_close):
+                try:
+                    inner_close()
+                except Exception:
+                    pass
 
 
 def _parse_otlp_headers(raw: str) -> dict[str, str]:

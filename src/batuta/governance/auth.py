@@ -77,7 +77,7 @@ class ReviewerTokenManager:
             role=role,
             iat=now,
             exp=now + max(1, int(ttl_seconds)),
-            jti=f"jti-{secrets.token_hex(8)}",
+            jti=f"jti-{secrets.token_hex(16)}",
             kid=self.key_id,
         )
         payload_bytes = json.dumps(
@@ -102,10 +102,12 @@ class ReviewerTokenManager:
             raise PermissionError("Malformed signed reviewer token.")
         payload_b64, supplied_sig = parts
         candidate_secrets = [self.signing_secret, *self.previous_secrets]
-        if not any(
-            hmac.compare_digest(supplied_sig, self._sign_with_secret(sec, payload_b64))
-            for sec in candidate_secrets
-        ):
+        # Evaluate all candidate secrets without short-circuiting to avoid timing leakage
+        matched = False
+        for sec in candidate_secrets:
+            if hmac.compare_digest(supplied_sig, self._sign_with_secret(sec, payload_b64)):
+                matched = True
+        if not matched:
             raise PermissionError("Invalid reviewer token signature.")
 
         try:
@@ -114,12 +116,17 @@ class ReviewerTokenManager:
         except Exception as exc:
             raise PermissionError(f"Invalid reviewer token payload: {exc}") from exc
 
+        if not claims.sub.strip():
+            raise PermissionError("Reviewer token has empty subject claim.")
+
         current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        if claims.iat > current_ts + 60 or claims.iat > claims.exp:
+            raise PermissionError("Reviewer token has invalid iat claim.")
         if claims.exp <= current_ts:
             raise PermissionError("Reviewer token has expired.")
         if revoked_check is not None:
-            if not claims.jti:
+            if not claims.jti.strip():
                 raise PermissionError("Reviewer token is missing required jti claim.")
-            if revoked_check(claims.jti):
+            if revoked_check(claims.jti.strip()):
                 raise PermissionError("Reviewer token has been revoked.")
         return claims

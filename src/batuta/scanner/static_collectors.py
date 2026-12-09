@@ -11,7 +11,8 @@ from pathlib import Path
 from batuta.defaults import resolve_config_path
 from batuta.sandbox.manager import SandboxManager
 from batuta.scanner.schemas import FindingCategory, FindingSeverity, RawStaticFinding
-from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.security import validate_cli_arg
+from batuta.vcs.git_safe import safe_git_env, safe_host_git_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,7 @@ _POLYGLOT_PATTERNS: dict[
             "POLY-RS-SHELL",
             "SECURITY",
             "HIGH",
-            re.compile(r'Command::new\s*\(\s*"(?:sh|bash)"\s*\).*\.arg\s*\(\s*"-c"'),
+            re.compile(r'Command::new\s*\(\s*"(?:sh|bash)"\s*\)[^;\n]{0,200}\.arg\s*\(\s*"-c"'),
             'Shell invocation via Command::new("sh") detected in Rust.',
         ),
         (
@@ -145,19 +146,27 @@ class StaticAnalysisCollector:
         root = Path(repo_path)
         if not (root / ".git").exists():
             return []
+        safe_ref = validate_cli_arg(since_ref, name="since_ref")
+        git_env = safe_git_env()
         proc = subprocess.run(
             safe_host_git_cmd(
-                root, "diff", "--name-only", "--diff-filter=ACMR", f"{since_ref}...HEAD"
+                root, "diff", "--name-only", "--diff-filter=ACMR", f"{safe_ref}...HEAD", "--"
             ),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15,
             check=False,
         )
         if proc.returncode != 0:
             proc = subprocess.run(
-                safe_host_git_cmd(root, "diff", "--name-only", "--diff-filter=ACMR", since_ref),
+                safe_host_git_cmd(
+                    root, "diff", "--name-only", "--diff-filter=ACMR", safe_ref, "--"
+                ),
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=15,
                 check=False,
             )
         if proc.returncode != 0:

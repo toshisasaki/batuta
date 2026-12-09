@@ -17,6 +17,7 @@ from batuta.knowledge.store import KnowledgeStore
 from batuta.scanner.prompts import SCANNER_SYSTEM_PROMPT, build_scanner_slice_prompt
 from batuta.scanner.schemas import CodeLocation, FindingReport, RawStaticFinding, ScanSummary
 from batuta.scanner.static_collectors import StaticAnalysisCollector
+from batuta.security import resolve_repo_path
 
 logger = logging.getLogger(__name__)
 
@@ -198,8 +199,12 @@ class ScannerAnalyzerAgent:
                 try:
                     rank = 1
                     escalated_from: int | None = None
+                    try:
+                        safe_target = resolve_repo_path(root, file_path)
+                    except ValueError:
+                        continue
                     code_slice = self._numbered_slice(
-                        root / file_path,
+                        safe_target,
                         raw.start_line,
                         raw.end_line,
                         lines_cache=lines_cache,

@@ -1,4 +1,6 @@
+import threading
 import time
+from collections import OrderedDict
 from typing import Literal
 
 from batuta.governance.config import CircuitBreakerConfig
@@ -28,7 +30,9 @@ class CircuitBreakerTrippedError(RuntimeError):
 
 
 class TicketCircuitBreaker:
-    """Enforces per-ticket token, cost, wall-time, and daily spend circuit breakers."""
+    """Thread-safe per-ticket token, cost, wall-time, and daily spend circuit breakers."""
+
+    _MAX_TRACKED_TICKETS = 512
 
     def __init__(
         self,
@@ -37,31 +41,51 @@ class TicketCircuitBreaker:
     ) -> None:
         self.config = config
         self.telemetry_store = telemetry_store
-        self._ticket_started_at: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._ticket_started_at: OrderedDict[str, float] = OrderedDict()
         self._ticket_token_offsets: dict[str, int] = {}
         self._ticket_cost_offsets: dict[str, float] = {}
 
+    def _evict_if_needed_locked(self) -> None:
+        while len(self._ticket_started_at) > self._MAX_TRACKED_TICKETS:
+            oldest, _ = self._ticket_started_at.popitem(last=False)
+            self._ticket_token_offsets.pop(oldest, None)
+            self._ticket_cost_offsets.pop(oldest, None)
+
     def start_ticket_timer(self, ticket_id: str, *, reset: bool = False) -> None:
-        if reset or ticket_id not in self._ticket_started_at:
-            self._ticket_started_at[ticket_id] = time.monotonic()
+        with self._lock:
+            if reset or ticket_id not in self._ticket_started_at:
+                self._ticket_started_at[ticket_id] = time.monotonic()
+            self._ticket_started_at.move_to_end(ticket_id)
+            self._evict_if_needed_locked()
 
     def clear_ticket_timer(self, ticket_id: str) -> None:
-        self._ticket_started_at.pop(ticket_id, None)
-        self._ticket_token_offsets.pop(ticket_id, None)
-        self._ticket_cost_offsets.pop(ticket_id, None)
+        with self._lock:
+            self._ticket_started_at.pop(ticket_id, None)
+            self._ticket_token_offsets.pop(ticket_id, None)
+            self._ticket_cost_offsets.pop(ticket_id, None)
 
     def reset_ticket_budget_window(self, ticket_id: str) -> None:
         """Grants a fresh per-ticket token/cost/wall-time window after human HITL REVISE."""
-        self.start_ticket_timer(ticket_id, reset=True)
         usage = self.telemetry_store.get_ticket_usage(ticket_id)
-        self._ticket_token_offsets[ticket_id] = usage.total_tokens
-        self._ticket_cost_offsets[ticket_id] = usage.total_cost_usd
+        with self._lock:
+            self._ticket_started_at[ticket_id] = time.monotonic()
+            self._ticket_started_at.move_to_end(ticket_id)
+            self._ticket_token_offsets[ticket_id] = usage.total_tokens
+            self._ticket_cost_offsets[ticket_id] = usage.total_cost_usd
+            self._evict_if_needed_locked()
 
     def check_before_step(self, ticket_id: str) -> None:
-        started = self._ticket_started_at.get(ticket_id)
-        if started is None:
-            self._ticket_started_at[ticket_id] = time.monotonic()
-            started = self._ticket_started_at[ticket_id]
+        with self._lock:
+            started = self._ticket_started_at.get(ticket_id)
+            if started is None:
+                started = time.monotonic()
+                self._ticket_started_at[ticket_id] = started
+                self._evict_if_needed_locked()
+            else:
+                self._ticket_started_at.move_to_end(ticket_id)
+            token_offset = self._ticket_token_offsets.get(ticket_id, 0)
+            cost_offset = self._ticket_cost_offsets.get(ticket_id, 0.0)
 
         elapsed = time.monotonic() - started
         if elapsed > self.config.max_wall_time_seconds_per_ticket:
@@ -73,7 +97,7 @@ class TicketCircuitBreaker:
             )
 
         usage = self.telemetry_store.get_ticket_usage(ticket_id)
-        effective_tokens = max(0, usage.total_tokens - self._ticket_token_offsets.get(ticket_id, 0))
+        effective_tokens = max(0, usage.total_tokens - token_offset)
         if effective_tokens >= self.config.max_tokens_per_ticket:
             raise CircuitBreakerTrippedError(
                 ticket_id=ticket_id,
@@ -81,9 +105,7 @@ class TicketCircuitBreaker:
                 observed_value=float(effective_tokens),
                 limit_value=float(self.config.max_tokens_per_ticket),
             )
-        effective_cost = max(
-            0.0, usage.total_cost_usd - self._ticket_cost_offsets.get(ticket_id, 0.0)
-        )
+        effective_cost = max(0.0, usage.total_cost_usd - cost_offset)
         if effective_cost >= self.config.max_cost_usd_per_ticket:
             raise CircuitBreakerTrippedError(
                 ticket_id=ticket_id,

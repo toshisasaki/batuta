@@ -114,13 +114,25 @@ class SqliteCheckpointSaver(InMemorySaver):
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_lg_cp_thread_seq
+                ON lg_checkpoints (thread_id, checkpoint_ns, created_seq DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_lg_cp_created_at
+                ON lg_checkpoints (created_at)
+                """
+            )
 
     def _evict_thread_from_memory(self, thread_id: str) -> None:
         self.storage.pop(thread_id, None)
-        for k in [k for k in self.writes if k[0] == thread_id]:
-            del self.writes[k]
-        for k in [k for k in self.blobs if k[0] == thread_id]:
-            del self.blobs[k]
+        for wk in [wk for wk in self.writes if wk[0] == thread_id]:
+            del self.writes[wk]
+        for bk in [bk for bk in self.blobs if bk[0] == thread_id]:
+            del self.blobs[bk]
         self._cached_thread_order.pop(thread_id, None)
 
     def _touch_cached_thread(self, thread_id: str) -> None:
@@ -168,10 +180,10 @@ class SqliteCheckpointSaver(InMemorySaver):
                     ).fetchall()
                 else:
                     self.storage.pop(thread_id, None)
-                    for k in [k for k in self.writes if k[0] == thread_id]:
-                        del self.writes[k]
-                    for k in [k for k in self.blobs if k[0] == thread_id]:
-                        del self.blobs[k]
+                    for wk in [wk for wk in self.writes if wk[0] == thread_id]:
+                        del self.writes[wk]
+                    for bk in [bk for bk in self.blobs if bk[0] == thread_id]:
+                        del self.blobs[bk]
 
                     cp_rows = conn.execute(
                         """
@@ -328,10 +340,17 @@ class SqliteCheckpointSaver(InMemorySaver):
                 now_iso = datetime.now(UTC).isoformat()
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO lg_checkpoints
+                    INSERT INTO lg_checkpoints
                     (thread_id, checkpoint_ns, checkpoint_id, cp_type, cp_bytes,
                      meta_type, meta_bytes, parent_checkpoint_id, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
+                        cp_type = excluded.cp_type,
+                        cp_bytes = excluded.cp_bytes,
+                        meta_type = excluded.meta_type,
+                        meta_bytes = excluded.meta_bytes,
+                        parent_checkpoint_id = excluded.parent_checkpoint_id,
+                        created_at = excluded.created_at
                     """,
                     (
                         thread_id,
@@ -479,32 +498,45 @@ class SqliteCheckpointSaver(InMemorySaver):
         now: datetime | None = None,
     ) -> builtins.list[str]:
         """Prunes completed checkpoint threads older than `days`, preserving active/interrupted ones."""
-        ref_time = now or datetime.now(UTC)
+        ref_time = (now or datetime.now(UTC)).astimezone(UTC)
         cutoff = (ref_time - timedelta(days=max(0, int(days)))).isoformat()
         protected = set(active_thread_ids or ())
 
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT thread_id, MAX(created_at) AS latest_at
-                FROM lg_checkpoints
-                GROUP BY thread_id
-                """
-            ).fetchall()
+        # Perform eligibility selection + interrupt exclusion + deletion atomically under _lock
+        with self._lock:
+            with self._connect(immediate=not dry_run) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT c.thread_id
+                    FROM lg_checkpoints c
+                    GROUP BY c.thread_id
+                    HAVING MAX(c.created_at) < ?
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM lg_writes w
+                           JOIN (
+                               SELECT c1.checkpoint_ns, c1.checkpoint_id
+                               FROM lg_checkpoints c1
+                               WHERE c1.thread_id = c.thread_id
+                                 AND c1.created_seq = (
+                                     SELECT MAX(c2.created_seq)
+                                     FROM lg_checkpoints c2
+                                     WHERE c2.thread_id = c1.thread_id
+                                       AND c2.checkpoint_ns = c1.checkpoint_ns
+                                 )
+                           ) latest
+                             ON w.checkpoint_ns = latest.checkpoint_ns
+                            AND w.checkpoint_id = latest.checkpoint_id
+                           WHERE w.thread_id = c.thread_id
+                             AND w.channel = '__interrupt__'
+                       )
+                    ORDER BY c.thread_id ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                eligible = [str(r[0]) for r in rows if str(r[0]) not in protected]
 
-        eligible: list[str] = []
-        for tid_raw, latest_at in rows:
-            tid = str(tid_raw)
-            if tid in protected or not latest_at or str(latest_at) >= cutoff:
-                continue
-            if self._has_pending_interrupt(tid):
-                continue
-            eligible.append(tid)
-
-        eligible.sort()
-        if not dry_run and eligible:
-            with self._lock:
-                with self._connect(immediate=True) as conn:
+                if not dry_run and eligible:
                     chunk_size = 500
                     for idx in range(0, len(eligible), chunk_size):
                         chunk = eligible[idx : idx + chunk_size]
@@ -521,8 +553,9 @@ class SqliteCheckpointSaver(InMemorySaver):
                             f"DELETE FROM lg_blobs WHERE thread_id IN ({placeholders})",
                             chunk,
                         )
+            if not dry_run and eligible:
                 for tid in eligible:
                     self._evict_thread_from_memory(tid)
-            with self._connect() as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                with self._connect() as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return eligible

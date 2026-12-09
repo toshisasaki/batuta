@@ -7,7 +7,7 @@ tiers:
   - rank: 1
     primary:
       provider: openai_compatible
-      model: qwen2.5-coder-7b
+      model: qwen2.5-coder:7b
       base_url: http://localhost:11434/v1
     fallbacks:
       - provider: google
@@ -20,7 +20,7 @@ tiers:
       api_key_env: GEMINI_API_KEY
     fallbacks:
       - provider: openai_compatible
-        model: qwen2.5-coder-32b
+        model: qwen2.5-coder:32b
         base_url: http://localhost:11434/v1
   - rank: 3
     primary:

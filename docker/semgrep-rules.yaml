@@ -14,8 +14,13 @@ rules:
     severity: ERROR
 
   - id: batuta-unsafe-yaml-load
-    pattern: yaml.load($X)
-    message: Use yaml.safe_load() instead of yaml.load().
+    pattern-either:
+      - pattern: yaml.load($X)
+      - pattern: yaml.load($X, Loader=yaml.Loader, ...)
+      - pattern: yaml.load($X, Loader=yaml.UnsafeLoader, ...)
+      - pattern: yaml.load($X, Loader=yaml.FullLoader, ...)
+      - pattern: yaml.unsafe_load(...)
+    message: Use yaml.safe_load() instead of yaml.load() / yaml.unsafe_load().
     languages: [python]
     severity: ERROR
 
@@ -103,7 +108,7 @@ rules:
     severity: ERROR
 
   - id: batuta-js-tls-reject-unauthorized-false
-    pattern: "rejectUnauthorized: false"
+    pattern: "{ ..., rejectUnauthorized: false, ... }"
     message: TLS certificate verification must not be disabled (CWE-295).
     languages: [typescript, javascript]
     severity: ERROR
@@ -118,7 +123,10 @@ rules:
     severity: ERROR
 
   - id: batuta-go-tls-insecure-skip-verify
-    pattern: "InsecureSkipVerify: true"
+    pattern-either:
+      - pattern: "&tls.Config{..., InsecureSkipVerify: true, ...}"
+      - pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+      - pattern: "$CFG.InsecureSkipVerify = true"
     message: TLS InsecureSkipVerify must not be enabled in production (CWE-295).
     languages: [go]
     severity: ERROR
@@ -133,8 +141,12 @@ rules:
 
   # --- Rust Polyglot SAST Rules ---
   - id: batuta-rust-shell-exec
-    pattern: Command::new("sh").arg("-c")
-    message: Avoid spawning sh -c from Rust; invoke target executables directly (CWE-78).
+    pattern-either:
+      - pattern: Command::new("sh")
+      - pattern: Command::new("bash")
+      - pattern: std::process::Command::new("sh")
+      - pattern: std::process::Command::new("bash")
+    message: Avoid spawning sh/bash from Rust; invoke target executables directly (CWE-78).
     languages: [rust]
     severity: ERROR
 

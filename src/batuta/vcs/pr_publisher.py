@@ -3,8 +3,9 @@ from pathlib import Path
 from typing import Any
 
 from batuta.gateway.model_registry import ModelBindingMetadata
-from batuta.vcs.git_safe import safe_host_git_cmd
-from batuta.vcs.rest_clients import create_pull_request_via_rest
+from batuta.security import validate_cli_arg
+from batuta.vcs.git_safe import safe_git_env, safe_host_git_cmd
+from batuta.vcs.rest_clients import create_pull_request_via_rest, parse_git_remote
 
 
 class DraftPRPublisher:
@@ -168,44 +169,65 @@ class DraftPRPublisher:
         if dry_run:
             return f"https://github.com/dry-run/repo/pull/{ticket_id}"
 
+        safe_branch = validate_cli_arg(branch_name, name="branch_name")
+        safe_base = validate_cli_arg(base_branch, name="base_branch")
+        git_env = safe_git_env()
+
         subprocess.run(
-            safe_host_git_cmd(workspace_path, "checkout", "-B", branch_name),
+            safe_host_git_cmd(workspace_path, "checkout", "-B", safe_branch),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=30,
             check=True,
         )
         subprocess.run(
             safe_host_git_cmd(workspace_path, "add", "-A"),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=30,
             check=True,
         )
         staged_proc = subprocess.run(
-            safe_host_git_cmd(workspace_path, "diff", "--cached", "--name-only"),
+            safe_host_git_cmd(workspace_path, "diff", "--cached", "--name-only", "-z"),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15,
             check=False,
         )
-        cache_dirs = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+        ignored_dirs = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+        ignored_prefixes = (".aider", ".coverage")
+        ignored_names = {".env", ".env.local"}
         cache_paths = [
-            p.strip()
-            for p in staged_proc.stdout.splitlines()
-            if p.strip() and cache_dirs.intersection(Path(p.strip()).parts)
+            p
+            for p in staged_proc.stdout.split("\x00")
+            if p
+            and (
+                ignored_dirs.intersection(Path(p).parts)
+                or Path(p).name in ignored_names
+                or Path(p).name.startswith(ignored_prefixes)
+            )
         ]
         if cache_paths:
             subprocess.run(
                 safe_host_git_cmd(workspace_path, "reset", "-q", "HEAD", "--", *cache_paths),
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=15,
                 check=False,
             )
-        status_proc = subprocess.run(
-            safe_host_git_cmd(workspace_path, "status", "--porcelain"),
+        has_staged = subprocess.run(
+            safe_host_git_cmd(workspace_path, "diff", "--cached", "--quiet"),
             capture_output=True,
             text=True,
-            check=True,
+            env=git_env,
+            timeout=15,
+            check=False,
         )
-        if status_proc.stdout.strip():
+        if has_staged.returncode != 0:
             subprocess.run(
                 safe_host_git_cmd(
                     workspace_path,
@@ -219,6 +241,8 @@ class DraftPRPublisher:
                 ),
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=30,
                 check=True,
             )
 
@@ -228,11 +252,13 @@ class DraftPRPublisher:
                 "push",
                 "-u",
                 "origin",
-                branch_name,
+                f"refs/heads/{safe_branch}",
                 disable_ssh_command=True,
             ),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=60,
             check=True,
         )
 
@@ -249,14 +275,22 @@ class DraftPRPublisher:
             safe_host_git_cmd(workspace_path, "remote", "get-url", "origin"),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15,
             check=False,
         )
+        remote_provider: str | None = None
         if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+            remote_url = remote_proc.stdout.strip()
+            try:
+                remote_provider = parse_git_remote(remote_url).provider
+            except ValueError:
+                remote_provider = None
             try:
                 rest_url = create_pull_request_via_rest(
-                    remote_proc.stdout.strip(),
-                    head_branch=branch_name,
-                    base_branch=base_branch,
+                    remote_url,
+                    head_branch=safe_branch,
+                    base_branch=safe_base,
                     title=f"[{ticket_id}] {title}",
                     body=body,
                     draft=draft,
@@ -266,9 +300,15 @@ class DraftPRPublisher:
             if rest_url:
                 return rest_url
 
+        if remote_provider is not None and remote_provider != "github":
+            raise RuntimeError(
+                f"No REST API token configured for {remote_provider} remote and gh CLI "
+                "cannot publish non-GitHub merge requests."
+            )
+
         gh_cmd = self.build_gh_pr_command(
-            branch_name=branch_name,
-            base_branch=base_branch,
+            branch_name=safe_branch,
+            base_branch=safe_base,
             ticket_id=ticket_id,
             title=title,
             routing=routing,
@@ -281,6 +321,8 @@ class DraftPRPublisher:
             cwd=workspace_path,
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=60,
             check=True,
         )
         return gh_proc.stdout.strip()

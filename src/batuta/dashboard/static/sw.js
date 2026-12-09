@@ -33,17 +33,21 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/sse") ||
     url.pathname.startsWith("/mcp") ||
-    url.pathname.startsWith("/webhooks/")
+    url.pathname.startsWith("/webhooks/") ||
+    url.pathname === "/healthz"
   ) {
     return;
   }
-  if (event.request.mode === "navigate" || url.pathname === "/") {
+  if ((event.request.mode === "navigate" && url.pathname === "/") || url.pathname === "/") {
     event.respondWith(
       fetch(event.request)
         .then((resp) => {
-          if (resp && resp.ok) {
+          const ct = (resp && resp.headers && resp.headers.get("content-type")) || "";
+          if (resp && resp.ok && ct.includes("text/html")) {
             const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put("/", copy)).catch(() => {})
+            );
           }
           return resp;
         })

@@ -237,6 +237,7 @@ def build_security_design_turn_prompt(
     spec: ImplementationSpec,
     test_plan: TestPlan,
     round_number: int,
+    prior_audit_verdict: AuditVerdict | None = None,
 ) -> str:
     sections = [
         f"# Ticket {ticket_id}: {title}",
@@ -244,19 +245,27 @@ def build_security_design_turn_prompt(
         f"## Repository Map & Pre-Hydrated Knowledge\n{repo_context}",
         f"## Deliberation Round: {round_number} of 2 (Phase: PRE_IMPLEMENTATION_DESIGN)",
         "## Lead Architect ImplementationSpec\n"
-        + json.dumps(spec.model_dump(exclude={"model_routing"}), indent=2),
+        + json.dumps(spec.model_dump(exclude={"model_routing"}), separators=(",", ":")),
         "## QA Strategist TestPlan\n"
-        + json.dumps(test_plan.model_dump(exclude={"model_routing"}), indent=2),
-        (
-            "## Required JSON Keys\n"
-            '{"audit_id": str, "ticket_id": str, "phase": "PRE_IMPLEMENTATION_DESIGN", '
-            '"verdict": "APPROVED"|"CHANGES_REQUIRED"|"REJECTED_VETO", '
-            '"findings": [{"rule_id": str, "severity": "CRITICAL"|"HIGH"|"MEDIUM"|"LOW", '
-            '"location": str, "description": str, "remediation_requirement": str}], '
-            '"standards_compliance_notes": str, "veto_reason": str, '
-            '"discovered_insights": [], "invalidated_knowledge_ids": []}'
-        ),
+        + json.dumps(test_plan.model_dump(exclude={"model_routing"}), separators=(",", ":")),
     ]
+    if prior_audit_verdict is not None:
+        sections.append(
+            "## Your Prior Round 1 AuditVerdict (verify all prior findings were resolved)\n"
+            + json.dumps(
+                prior_audit_verdict.model_dump(exclude={"model_routing"}),
+                separators=(",", ":"),
+            )
+        )
+    sections.append(
+        "## Required JSON Keys\n"
+        '{"audit_id": str, "ticket_id": str, "phase": "PRE_IMPLEMENTATION_DESIGN", '
+        '"verdict": "APPROVED"|"CHANGES_REQUIRED"|"REJECTED_VETO", '
+        '"findings": [{"rule_id": str, "severity": "CRITICAL"|"HIGH"|"MEDIUM"|"LOW", '
+        '"location": str, "description": str, "remediation_requirement": str}], '
+        '"standards_compliance_notes": str, "veto_reason": str, '
+        '"discovered_insights": [], "invalidated_knowledge_ids": []}'
+    )
     return "\n\n".join(sections)
 
 

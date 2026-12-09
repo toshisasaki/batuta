@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
 import os
 import secrets
+import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
+
+logger = logging.getLogger(__name__)
 
 from batuta.gateway.http_limits import (
     DEFAULT_HEADER_TIMEOUT_SECONDS,
@@ -53,6 +57,7 @@ class ModelGatewayProxy:
         self.header_timeout_seconds = header_timeout_seconds
         self.max_body_bytes = max_body_bytes
 
+        self._lock = threading.Lock()
         self._sessions_by_token: dict[str, _SessionRouting] = {}
         self._sessions_by_id: dict[str, _SessionRouting] = {}
         self._last_metadata: dict[str, ModelBindingMetadata] = {}
@@ -70,38 +75,41 @@ class ModelGatewayProxy:
         ticket_id: str | None = None,
         thread_id: str | None = None,
     ) -> str:
-        existing = self._sessions_by_id.get(session_id)
-        active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
-        if existing is not None and existing.token != active_token:
-            self._sessions_by_token.pop(existing.token, None)
-        effective_ticket_id = (
-            ticket_id if ticket_id is not None else (existing.ticket_id if existing else None)
-        )
-        effective_thread_id = (
-            thread_id if thread_id is not None else (existing.thread_id if existing else None)
-        )
-        routing = _SessionRouting(
-            session_id=session_id,
-            token=active_token,
-            rank=rank,
-            agent_name=agent_name,
-            escalated_from_rank=escalated_from_rank,
-            ticket_id=effective_ticket_id,
-            thread_id=effective_thread_id,
-        )
-        self._sessions_by_id[session_id] = routing
-        self._sessions_by_token[active_token] = routing
-        self._last_metadata.pop(session_id, None)
-        return active_token
+        with self._lock:
+            existing = self._sessions_by_id.get(session_id)
+            active_token = token or (existing.token if existing else secrets.token_urlsafe(24))
+            if existing is not None and existing.token != active_token:
+                self._sessions_by_token.pop(existing.token, None)
+            effective_ticket_id = (
+                ticket_id if ticket_id is not None else (existing.ticket_id if existing else None)
+            )
+            effective_thread_id = (
+                thread_id if thread_id is not None else (existing.thread_id if existing else None)
+            )
+            routing = _SessionRouting(
+                session_id=session_id,
+                token=active_token,
+                rank=rank,
+                agent_name=agent_name,
+                escalated_from_rank=escalated_from_rank,
+                ticket_id=effective_ticket_id,
+                thread_id=effective_thread_id,
+            )
+            self._sessions_by_id[session_id] = routing
+            self._sessions_by_token[active_token] = routing
+            self._last_metadata.pop(session_id, None)
+            return active_token
 
     def clear_session(self, session_id: str) -> None:
-        routing = self._sessions_by_id.pop(session_id, None)
-        if routing:
-            self._sessions_by_token.pop(routing.token, None)
-        self._last_metadata.pop(session_id, None)
+        with self._lock:
+            routing = self._sessions_by_id.pop(session_id, None)
+            if routing:
+                self._sessions_by_token.pop(routing.token, None)
+            self._last_metadata.pop(session_id, None)
 
     def get_last_routing_metadata(self, session_id: str) -> ModelBindingMetadata | None:
-        return self._last_metadata.get(session_id)
+        with self._lock:
+            return self._last_metadata.get(session_id)
 
     async def start(self) -> None:
         effective_tcp_port = self.tcp_port
@@ -178,7 +186,8 @@ class ModelGatewayProxy:
             if auth_header.lower().startswith("bearer "):
                 token = auth_header[7:].strip()
 
-            routing = self._sessions_by_token.get(token)
+            with self._lock:
+                routing = self._sessions_by_token.get(token)
             if routing is None:
                 await self._send_json(writer, 401, {"error": "Unauthorized sandbox proxy token"})
                 return
@@ -206,6 +215,11 @@ class ModelGatewayProxy:
                     await self._send_json(writer, 400, {"error": "JSON body must be an object"})
                     return
                 messages = payload.get("messages", [])
+                if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+                    await self._send_json(
+                        writer, 400, {"error": "messages must be a list of objects"}
+                    )
+                    return
                 raw_temp = payload.get("temperature", 0.0)
                 try:
                     temperature = 0.0 if raw_temp is None else float(raw_temp)
@@ -213,25 +227,11 @@ class ModelGatewayProxy:
                     await self._send_json(writer, 400, {"error": "Invalid temperature value"})
                     return
                 response_format = payload.get("response_format")
-                tools = payload.get("tools")
-                if tools is not None and not isinstance(tools, list):
-                    await self._send_json(writer, 400, {"error": "tools must be a list"})
+                if response_format is not None and not isinstance(response_format, dict):
+                    await self._send_json(
+                        writer, 400, {"error": "response_format must be an object"}
+                    )
                     return
-                tool_choice = payload.get("tool_choice")
-                raw_parallel = payload.get("parallel_tool_calls")
-                parallel_tool_calls = bool(raw_parallel) if raw_parallel is not None else None
-                raw_max_tokens = payload.get("max_tokens")
-                if raw_max_tokens is None:
-                    raw_max_tokens = payload.get("max_completion_tokens")
-                max_tokens: int | None = None
-                if raw_max_tokens is not None:
-                    try:
-                        max_tokens = int(raw_max_tokens)
-                        if max_tokens < 1:
-                            raise ValueError("must be >= 1")
-                    except (TypeError, ValueError):
-                        await self._send_json(writer, 400, {"error": "Invalid max_tokens value"})
-                        return
                 stream = bool(payload.get("stream", False))
 
                 tel_cm = (
@@ -262,7 +262,8 @@ class ModelGatewayProxy:
                                 parallel_tool_calls=parallel_tool_calls,
                                 max_tokens=max_tokens,
                             )
-                            self._last_metadata[routing.session_id] = metadata
+                            with self._lock:
+                                self._last_metadata[routing.session_id] = metadata
                             sse_headers_sent = True
                             await self._send_sse_stream(writer, chunk_iter)
                         else:
@@ -278,17 +279,25 @@ class ModelGatewayProxy:
                                 parallel_tool_calls=parallel_tool_calls,
                                 max_tokens=max_tokens,
                             )
-                            self._last_metadata[routing.session_id] = metadata
+                            with self._lock:
+                                self._last_metadata[routing.session_id] = metadata
                             await self._send_json(writer, 200, response_json)
                 except Exception as exc:
+                    logger.warning("Gateway proxy upstream error (%s): %s", type(exc).__name__, exc)
                     if not sse_headers_sent:
-                        await self._send_json(writer, 502, {"error": str(exc)})
+                        err_msg = (
+                            str(exc)
+                            if type(exc).__name__ == "CircuitBreakerTrippedError"
+                            else f"Upstream model gateway error ({type(exc).__name__})"
+                        )
+                        await self._send_json(writer, 502, {"error": err_msg})
                 return
 
             await self._send_json(writer, 404, {"error": f"Unknown route: {method} {path}"})
-        except Exception as exc:
+        except Exception:
+            logger.exception("Gateway proxy unhandled error")
             try:
-                await self._send_json(writer, 500, {"error": str(exc)})
+                await self._send_json(writer, 500, {"error": "Internal gateway proxy error"})
             except Exception:
                 pass
         finally:
@@ -306,33 +315,45 @@ class ModelGatewayProxy:
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n"
         ).encode("latin-1")
-        try:
-            writer.write(head)
-            await writer.drain()
-        except (ConnectionError, OSError):
-            return
-
         client_gone = False
         try:
-            async for chunk in chunk_iter:
-                frame = f"data: {json.dumps(chunk)}\n\n".encode()
-                writer.write(frame)
-                await writer.drain()
-        except (ConnectionError, OSError):
-            client_gone = True
-        except Exception as exc:
             try:
-                err_frame = f"data: {json.dumps({'error': str(exc)})}\n\n".encode()
-                writer.write(err_frame)
+                writer.write(head)
                 await writer.drain()
             except (ConnectionError, OSError):
                 client_gone = True
-        finally:
-            if not client_gone:
+                return
+
+            try:
+                async for chunk in chunk_iter:
+                    frame = f"data: {json.dumps(chunk, default=str)}\n\n".encode()
+                    writer.write(frame)
+                    await writer.drain()
+            except (ConnectionError, OSError):
+                client_gone = True
+            except Exception as exc:
+                logger.warning("Gateway proxy stream error (%s): %s", type(exc).__name__, exc)
                 try:
-                    writer.write(b"data: [DONE]\n\n")
+                    err_frame = (
+                        f"data: {json.dumps({'error': f'Upstream stream error ({type(exc).__name__})'})}\n\n"
+                    ).encode()
+                    writer.write(err_frame)
                     await writer.drain()
                 except (ConnectionError, OSError):
+                    client_gone = True
+            finally:
+                if not client_gone:
+                    try:
+                        writer.write(b"data: [DONE]\n\n")
+                        await writer.drain()
+                    except (ConnectionError, OSError):
+                        pass
+        finally:
+            aclose = getattr(chunk_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
                     pass
 
     @staticmethod

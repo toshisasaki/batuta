@@ -1,9 +1,12 @@
 import hashlib
 import hmac
+import logging
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
@@ -147,15 +150,26 @@ class GitHubIssueSync:
         event_name: str,
         provider: str | None = None,
     ) -> dict[str, Any]:
+        candidate_ids: list[str] = []
+        if head_ref.startswith("batuta/"):
+            branch_tid = head_ref.split("batuta/", 1)[1].strip()
+            if branch_tid and "/" not in branch_tid:
+                candidate_ids.append(branch_tid)
         match = _TICKET_TITLE_RE.search(title)
         if match:
-            ticket_id = match.group(1)
-        elif head_ref.startswith("batuta/"):
-            ticket_id = head_ref.split("batuta/", 1)[1]
-        else:
-            ticket_id = fallback_ticket_id
+            candidate_ids.append(match.group(1))
 
-        self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
+        ticket_id: str | None = None
+        for cid in candidate_ids:
+            if self.scheduler.backlog_store.get_ticket(cid) is not None:
+                ticket_id = cid
+                break
+
+        if ticket_id is not None:
+            self.scheduler.backlog_store.update_status(ticket_id, "MERGED")
+        else:
+            ticket_id = candidate_ids[0] if candidate_ids else fallback_ticket_id
+
         retro_dict: dict[str, Any] | None = None
         if self.curator_agent is not None:
             report = self.curator_agent.sync_merged_pr(
@@ -182,7 +196,12 @@ class GitHubIssueSync:
 
         if event_type == "issues" and action in ("opened", "labeled", "reopened"):
             issue = payload.get("issue") or {}
-            issue_num = int(issue.get("number", 0))
+            try:
+                issue_num = int(issue.get("number") or 0)
+            except (TypeError, ValueError):
+                return {"handled": False, "reason": "Invalid issue number"}
+            if issue_num <= 0:
+                return {"handled": False, "reason": "Missing positive issue number"}
             labels = [str(lbl.get("name", "")) for lbl in (issue.get("labels") or [])]
             return self._ingest_webhook_issue(
                 ticket_id=f"GH-{issue_num}",
@@ -217,7 +236,12 @@ class GitHubIssueSync:
         if kind == "issue" or event_type.lower() == "issue hook":
             if action not in ("open", "reopen", "update"):
                 return {"handled": False, "reason": f"Ignored GitLab issue action {action}"}
-            issue_iid = int(attrs.get("iid", 0))
+            try:
+                issue_iid = int(attrs.get("iid") or 0)
+            except (TypeError, ValueError):
+                return {"handled": False, "reason": "Invalid GitLab issue iid"}
+            if issue_iid <= 0:
+                return {"handled": False, "reason": "Missing positive GitLab issue iid"}
             raw_labels = payload.get("labels") or attrs.get("labels") or []
             labels = [
                 str(lbl.get("title", "")) if isinstance(lbl, dict) else str(lbl)
@@ -251,6 +275,24 @@ class GitHubIssueSync:
         self, event_type: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         """Handles Forgejo / Gitea issues and pull_request webhook payloads."""
+        action = str(payload.get("action") or "")
+        if event_type == "issues" and action in ("opened", "labeled", "reopened"):
+            issue = payload.get("issue") or {}
+            try:
+                issue_num = int(issue.get("number") or 0)
+            except (TypeError, ValueError):
+                return {"handled": False, "reason": "Invalid Forgejo issue number"}
+            if issue_num <= 0:
+                return {"handled": False, "reason": "Missing positive Forgejo issue number"}
+            labels = [str(lbl.get("name", "")) for lbl in (issue.get("labels") or [])]
+            return self._ingest_webhook_issue(
+                ticket_id=f"FJ-{issue_num}",
+                issue_num=issue_num,
+                title=str(issue.get("title") or ""),
+                body=str(issue.get("body") or ""),
+                labels=labels,
+                provider="forgejo",
+            )
         res = self.handle_webhook_event(event_type, payload)
         if res.get("handled"):
             res["provider"] = "forgejo"
@@ -288,17 +330,22 @@ class GitHubIssueSync:
                 safe_host_git_cmd(repo_path, "remote", "get-url", "origin"),
                 capture_output=True,
                 text=True,
+                timeout=15,
                 check=False,
             )
             if remote_proc.returncode == 0 and remote_proc.stdout.strip():
                 remote_or_slug = remote_proc.stdout.strip()
         if remote_or_slug:
-            rest_num = create_issue_via_rest(
-                remote_or_slug,
-                title=issue_title,
-                body=body,
-                labels=["type:bug", "agent:queued"],
-            )
+            try:
+                rest_num = create_issue_via_rest(
+                    remote_or_slug,
+                    title=issue_title,
+                    body=body,
+                    labels=["type:bug", "agent:queued"],
+                )
+            except Exception as exc:
+                logger.warning("REST issue publishing failed, falling back to gh CLI: %s", exc)
+                rest_num = None
             if rest_num is not None:
                 return rest_num
 
@@ -317,6 +364,8 @@ class GitHubIssueSync:
         ]
         if repo_slug:
             cmd.extend(["--repo", repo_slug])
-        proc = subprocess.run(cmd, cwd=str(repo_path), capture_output=True, text=True, check=True)
+        proc = subprocess.run(
+            cmd, cwd=str(repo_path), capture_output=True, text=True, timeout=60, check=True
+        )
         match = _ISSUE_URL_NUM_RE.search(proc.stdout.strip())
         return int(match.group(1)) if match else None

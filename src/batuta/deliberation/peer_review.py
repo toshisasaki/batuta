@@ -93,7 +93,8 @@ class PostImplementationPeerReviewer:
         git_diff = self.diff_validator.extract_workspace_diff(workspace_path)
         sec_ctx = contextvars.copy_context()
         qa_ctx = contextvars.copy_context()
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
             sec_future = pool.submit(
                 sec_ctx.run,
                 self.security_auditor.audit_diff,
@@ -116,6 +117,11 @@ class PostImplementationPeerReviewer:
             )
             audit_verdict = sec_future.result()
             qa_verdict = qa_future.result()
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
         vetoed = audit_verdict.verdict == "REJECTED_VETO"
         approved = (
@@ -137,10 +143,13 @@ class PostImplementationPeerReviewer:
         for item in qa_verdict.missing_or_weak_tests:
             remediation.append(f"[QA_REVIEW]: {item}")
 
-        discovered_insights = [
-            *audit_verdict.discovered_insights,
-            *qa_verdict.discovered_insights,
-        ]
+        seen_insights: set[tuple[str, str, tuple[str, ...]]] = set()
+        discovered_insights = []
+        for ins in (*audit_verdict.discovered_insights, *qa_verdict.discovered_insights):
+            key = (ins.category, ins.summary.strip().lower(), tuple(sorted(ins.target_files)))
+            if key not in seen_insights:
+                seen_insights.add(key)
+                discovered_insights.append(ins)
         invalidated_ids = list(
             dict.fromkeys(
                 [

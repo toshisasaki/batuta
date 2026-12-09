@@ -253,7 +253,7 @@ class BacklogStore:
                 WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 ORDER BY
-                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  track ASC,
                   priority_score DESC,
                   created_at ASC
                 LIMIT 1
@@ -274,7 +274,7 @@ class BacklogStore:
                 WHERE status IN ('QUEUED', 'PAUSED_PREEMPTED')
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 ORDER BY
-                  CASE WHEN track = 'TRACK_A_FEATURE' THEN 0 ELSE 1 END ASC,
+                  track ASC,
                   priority_score DESC,
                   created_at ASC
                 LIMIT 1
@@ -371,16 +371,11 @@ class BacklogStore:
                 "SELECT retry_count, claimed_by FROM backlog_tickets WHERE ticket_id = ?",
                 (ticket_id,),
             ).fetchone()
-            if (
-                expected_worker_id is not None
-                and row is not None
-                and row["claimed_by"] is not None
-                and row["claimed_by"] != expected_worker_id
-            ):
+            if row is None:
+                return False, 0
+            if expected_worker_id is not None and row["claimed_by"] != expected_worker_id:
                 return False, int(row["retry_count"] or 0)
-            current_retries = (
-                int(row["retry_count"]) if row and row["retry_count"] is not None else 0
-            )
+            current_retries = int(row["retry_count"]) if row["retry_count"] is not None else 0
             new_retries = current_retries + 1
             requeued = new_retries <= max_retries
             where_clause = "WHERE ticket_id = ?"
@@ -392,9 +387,9 @@ class BacklogStore:
                 ticket_id,
             ]
             if expected_worker_id is not None:
-                where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+                where_clause += " AND status = 'IN_PROGRESS' AND claimed_by = ?"
                 params.append(expected_worker_id)
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 UPDATE backlog_tickets
                 SET status = ?,
@@ -409,17 +404,19 @@ class BacklogStore:
                 """,
                 tuple(params),
             )
+            if cur.rowcount == 0:
+                return False, current_retries
             return requeued, new_retries
 
-    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> None:
+    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> bool:
         now = datetime.now(UTC).isoformat()
         where_clause = "WHERE ticket_id = ?"
         params: list[object] = [now, ticket_id]
         if expected_worker_id is not None:
-            where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+            where_clause += " AND status = 'IN_PROGRESS' AND claimed_by = ?"
             params.append(expected_worker_id)
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 UPDATE backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
@@ -433,6 +430,7 @@ class BacklogStore:
                 """,
                 tuple(params),
             )
+            return cur.rowcount > 0
 
     def update_status(
         self,
@@ -441,7 +439,7 @@ class BacklogStore:
         pr_url: str | None = None,
         *,
         expected_worker_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = datetime.now(UTC).isoformat()
         set_clauses = [
             "status = ?",
@@ -458,13 +456,22 @@ class BacklogStore:
         where_clause = "WHERE ticket_id = ?"
         params.append(ticket_id)
         if expected_worker_id is not None:
-            where_clause += " AND (claimed_by = ? OR claimed_by IS NULL)"
+            where_clause += " AND status = 'IN_PROGRESS' AND claimed_by = ?"
             params.append(expected_worker_id)
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"UPDATE backlog_tickets SET {', '.join(set_clauses)} {where_clause}",
                 tuple(params),
             )
+            return cur.rowcount > 0
+
+    def count_by_track(self) -> dict[str, int]:
+        """Returns exact counts per track across the entire backlog (un-truncated)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT track, COUNT(*) AS cnt FROM backlog_tickets GROUP BY track"
+            ).fetchall()
+            return {str(r["track"]): int(r["cnt"]) for r in rows}
 
     def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
         clamped = max(1, min(int(priority_score), 100))

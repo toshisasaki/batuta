@@ -221,21 +221,28 @@ class TelemetryStore:
     ) -> int:
         exporter = JsonlFileExporter(output_path)
         exported = 0
-        offset = 0
-        where_clause = "WHERE ticket_id = ?" if ticket_id else ""
+        last_started_at: str | None = None
+        last_span_id: str | None = None
         with self._connect() as conn:
             while True:
-                params: tuple[object, ...] = (
-                    (ticket_id, batch_size, offset) if ticket_id else (batch_size, offset)
-                )
+                clauses: list[str] = []
+                params: list[object] = []
+                if ticket_id:
+                    clauses.append("ticket_id = ?")
+                    params.append(ticket_id)
+                if last_started_at is not None and last_span_id is not None:
+                    clauses.append("(started_at > ? OR (started_at = ? AND span_id > ?))")
+                    params.extend([last_started_at, last_started_at, last_span_id])
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                params.append(batch_size)
                 rows = conn.execute(
                     f"""
                     SELECT * FROM telemetry_spans
-                    {where_clause}
+                    {where_sql}
                     ORDER BY started_at ASC, span_id ASC
-                    LIMIT ? OFFSET ?
+                    LIMIT ?
                     """,
-                    params,
+                    tuple(params),
                 ).fetchall()
                 if not rows:
                     break
@@ -243,7 +250,8 @@ class TelemetryStore:
                 exported += len(rows)
                 if len(rows) < batch_size:
                     break
-                offset += batch_size
+                last_started_at = str(rows[-1]["started_at"])
+                last_span_id = str(rows[-1]["span_id"])
         return exported
 
     def get_dashboard_metrics(self) -> TelemetryDashboardMetrics:

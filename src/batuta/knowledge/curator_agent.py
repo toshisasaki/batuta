@@ -157,6 +157,7 @@ class RetrospectiveCuratorAgent:
             ),
             capture_output=True,
             text=True,
+            timeout=15,
             check=False,
         )
         if proc.returncode != 0:
@@ -170,12 +171,19 @@ class RetrospectiveCuratorAgent:
             if len(parts) < 2:
                 continue
             status = parts[0]
+            if status.startswith("R") and len(parts) >= 3:
+                old_path = parts[1].replace("\\", "/")
+                new_path = parts[2].replace("\\", "/")
+                deleted.append(old_path)
+                added.append(new_path)
+                modified.append(new_path)
+                continue
             rel_path = parts[-1].replace("\\", "/")
             if status.startswith("A"):
                 added.append(rel_path)
             elif status.startswith("D"):
                 deleted.append(rel_path)
-            elif status.startswith(("M", "R")):
+            elif status.startswith("M"):
                 modified.append(rel_path)
         return added, modified, deleted
 
@@ -195,7 +203,12 @@ class RetrospectiveCuratorAgent:
 
     @staticmethod
     def _summarize_new_module(repo_path: Path, rel_path: str) -> str:
-        full = repo_path / rel_path
+        from batuta.security import resolve_repo_path
+
+        try:
+            full = resolve_repo_path(repo_path, rel_path)
+        except ValueError:
+            return f"New module {rel_path}"
         if not full.is_file():
             return f"New module {rel_path}"
         source = full.read_text(encoding="utf-8", errors="replace")

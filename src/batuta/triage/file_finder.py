@@ -5,7 +5,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
+from batuta.backlog.embeddings import (
+    DeterministicHashEmbedder,
+    _tokenize,
+    batch_embed,
+    cosine_similarity,
+)
 from batuta.vcs.git_safe import safe_host_git_cmd
 
 _SKIP_DIRS = frozenset(
@@ -95,13 +100,13 @@ def _prerank_candidates_by_path(
     """Pre-ranks candidate paths without opening files so large repos stay O(max_candidates) I/O."""
     if len(source_files) <= max_candidates:
         return source_files
-    query_tokens = set(re.findall(r"[a-z0-9]{2,}", prompt_text.lower()))
+    query_tokens = set(_tokenize(prompt_text))
     fast_embedder = DeterministicHashEmbedder()
     q_vec = fast_embedder.embed(prompt_text)
 
     ranked: list[tuple[int, float, str]] = []
     for rel in source_files:
-        path_tokens = set(re.findall(r"[a-z0-9]{2,}", rel.lower()))
+        path_tokens = set(_tokenize(rel))
         overlap = len(query_tokens & path_tokens)
         p_vec = fast_embedder.embed(rel, file_paths=[rel])
         sim = cosine_similarity(q_vec, p_vec)
@@ -129,16 +134,20 @@ def discover_relevant_files(
 
     source_files = [f for f in all_files if Path(f).suffix.lower() in _SOURCE_EXTS] or all_files
 
-    # 1. Explicit file path or basename mentions in prompt
-    explicit_hits: list[str] = []
+    # 1. Explicit file path or basename mentions across ALL files (including Dockerfile, migrations, etc.)
+    full_path_hits: list[str] = []
+    basename_hits: list[str] = []
     prompt_lower = prompt_text.lower()
-    for rel in source_files:
+    for rel in all_files:
         rel_lower = rel.lower()
         base_lower = Path(rel).name.lower()
-        if rel_lower in prompt_lower or (
-            len(base_lower) >= 5 and re.search(rf"\b{re.escape(base_lower)}\b", prompt_lower)
+        if re.search(rf"(?<![a-z0-9_./-]){re.escape(rel_lower)}(?![a-z0-9_./-])", prompt_lower):
+            full_path_hits.append(rel)
+        elif len(base_lower) >= 5 and re.search(
+            rf"(?<![a-z0-9_.-]){re.escape(base_lower)}(?![a-z0-9_.-])", prompt_lower
         ):
-            explicit_hits.append(rel)
+            basename_hits.append(rel)
+    explicit_hits = list(dict.fromkeys([*full_path_hits, *basename_hits]))
     if explicit_hits:
         return explicit_hits[:max_files]
 
@@ -147,14 +156,18 @@ def discover_relevant_files(
         source_files, prompt_text, max_candidates=max(1, int(max_symbol_reads))
     )
 
-    # 3. Semantic scoring using configured embedder (or DeterministicHashEmbedder fallback)
+    # 3. Batched semantic scoring (single batch HTTP call instead of N+1 sequential calls)
     active_embedder = embedder or DeterministicHashEmbedder()
-    query_vec = active_embedder.embed(prompt_text)
-
-    scored: list[tuple[float, str]] = []
+    embed_inputs: list[tuple[str, list[str] | None]] = [(prompt_text, None)]
     for rel in candidates:
         symbols = _extract_symbol_summary(repo / rel)
-        doc_vec = active_embedder.embed(f"{rel} {symbols}", file_paths=[rel])
+        embed_inputs.append((f"{rel} {symbols}", [rel]))
+    vectors = batch_embed(active_embedder, embed_inputs)
+    query_vec = vectors[0]
+    doc_vecs = vectors[1:]
+
+    scored: list[tuple[float, str]] = []
+    for rel, doc_vec in zip(candidates, doc_vecs, strict=True):
         sim = cosine_similarity(query_vec, doc_vec)
         scored.append((sim, rel))
 

@@ -38,7 +38,14 @@ class GovernancePolicyEngine:
         return False
 
     def _matches_security(self, path_norm: str) -> bool:
-        return any(pat.lower() in path_norm for pat in self.config.security_module_patterns)
+        for pat in self.config.security_module_patterns:
+            p_low = pat.lower()
+            if "/" in p_low or "." in p_low:
+                if p_low in path_norm:
+                    return True
+            elif re.search(rf"(?:^|[/_.-]){re.escape(p_low)}(?:$|[/_.-])", path_norm):
+                return True
+        return False
 
     def evaluate_pre_flight_targets(self, target_files: list[str]) -> list[str]:
         triggers: list[str] = []
@@ -58,13 +65,14 @@ class GovernancePolicyEngine:
         triggers = self.evaluate_pre_flight_targets(modified_files)
 
         if self.config.require_approval_on_schema_migration and git_diff:
+            added_lines: list[str] = []
             for line in git_diff.splitlines():
                 if not line.startswith("+") or line.startswith("+++"):
                     continue
-                added = line[1:]
-                for label, pattern in _SQL_DDL_PATTERNS:
-                    if pattern.search(added):
-                        triggers.append(f"High-impact SQL/schema DDL detected in diff: {label}")
-                        break
+                added_lines.append(line[1:])
+            added_block = "\n".join(added_lines)
+            for label, pattern in _SQL_DDL_PATTERNS:
+                if pattern.search(added_block):
+                    triggers.append(f"High-impact SQL/schema DDL detected in diff: {label}")
 
         return list(dict.fromkeys(triggers))

@@ -17,7 +17,7 @@ def test_litellm_provider_normalization_and_missing_key_failover(monkeypatch):
     # Verify parameter normalization across providers
     r1_candidates = registry.get_candidates(1)
     p_local = registry.format_litellm_params(r1_candidates[0])
-    assert p_local["model"] == "openai/qwen2.5-coder-7b"
+    assert p_local["model"] == "openai/qwen2.5-coder:7b"
     assert p_local["api_base"] == "http://localhost:11434/v1"
 
     p_google = registry.format_litellm_params(r1_candidates[1])

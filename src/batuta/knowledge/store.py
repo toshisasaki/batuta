@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +20,8 @@ from batuta.knowledge.schemas import (
     SessionAnnotation,
 )
 from batuta.polyglot_utils import strip_c_style_comments
-from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.security import resolve_repo_path
+from batuta.vcs.git_safe import safe_git_env, safe_host_git_cmd
 
 
 @contextlib.contextmanager
@@ -77,6 +79,7 @@ class KnowledgeStore:
     ) -> None:
         self.knowledge_dir = Path(knowledge_dir)
         self.embedder = embedder
+        self._lock = threading.RLock()
         self.entries: dict[str, KnowledgeEntry] = {}
         self.quarantined: dict[str, KnowledgeEntry] = {}
         self._embedding_cache: dict[tuple[str, str], list[float]] = {}
@@ -137,10 +140,13 @@ class KnowledgeStore:
             norm_to_orig.setdefault(norm, []).append(rel_path)
 
         norm_paths = list(norm_to_orig.keys())
+        git_env = safe_git_env()
         proc = subprocess.run(
             safe_host_git_cmd(root, "ls-tree", "-z", "HEAD", "--", *norm_paths),
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout:
@@ -158,7 +164,10 @@ class KnowledgeStore:
         for rel_path in target_files:
             if rel_path in shas:
                 continue
-            full_file = root / rel_path
+            try:
+                full_file = resolve_repo_path(root, rel_path)
+            except ValueError:
+                continue
             if full_file.is_file():
                 missing_files.append((rel_path, str(full_file)))
 
@@ -169,6 +178,8 @@ class KnowledgeStore:
                 input=stdin_payload,
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=15,
                 check=False,
             )
             if hash_proc.returncode == 0:
@@ -221,7 +232,10 @@ class KnowledgeStore:
             suffix = Path(rel_path).suffix.lower()
             if suffix != ".py" and suffix not in polyglot_exts:
                 continue
-            full_file = root / rel_path
+            try:
+                full_file = resolve_repo_path(root, rel_path)
+            except ValueError:
+                continue
             if not full_file.is_file():
                 continue
             source = full_file.read_text(encoding="utf-8", errors="replace")
@@ -234,12 +248,15 @@ class KnowledgeStore:
                 signatures: list[str] = []
                 for node in tree.body:
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        args = ",".join(a.arg for a in node.args.args)
-                        signatures.append(f"func:{node.name}({args})")
+                        prefix = "async_func" if isinstance(node, ast.AsyncFunctionDef) else "func"
+                        ret = f"->{ast.unparse(node.returns)}" if node.returns else ""
+                        signatures.append(f"{prefix}:{node.name}({ast.unparse(node.args)}){ret}")
                     elif isinstance(node, ast.ClassDef):
                         bases = ",".join(ast.unparse(b) for b in node.bases)
                         methods = sorted(
-                            f"{item.name}({','.join(a.arg for a in item.args.args)})"
+                            f"{'async ' if isinstance(item, ast.AsyncFunctionDef) else ''}"
+                            f"{item.name}({ast.unparse(item.args)})"
+                            f"{f'->{ast.unparse(item.returns)}' if item.returns else ''}"
                             for item in node.body
                             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
                         )
@@ -303,23 +320,57 @@ class KnowledgeStore:
         """Retrieves top-K ACTIVE knowledge entries semantically related to query_text."""
         if not query_text.strip() or top_k <= 0:
             return []
-        from batuta.backlog.embeddings import DeterministicHashEmbedder, cosine_similarity
+        from batuta.backlog.embeddings import (
+            DeterministicHashEmbedder,
+            batch_embed,
+            cosine_similarity,
+            embedder_signature,
+        )
 
         excluded = exclude_ids or set()
         active_embedder = embedder or self.embedder or DeterministicHashEmbedder()
-        embedder_key = type(active_embedder).__name__
+        embedder_key = embedder_signature(active_embedder)
         query_vec = active_embedder.embed(query_text)
 
-        scored: list[tuple[float, KnowledgeEntry]] = []
-        for entry in self.entries.values():
-            if entry.state != "ACTIVE" or entry.entry_id in excluded:
-                continue
-            cache_key = (f"{embedder_key}:{entry.entry_id}", entry.content)
+        with self._lock:
+            candidates = [
+                entry
+                for entry in self.entries.values()
+                if entry.state == "ACTIVE" and entry.entry_id not in excluded
+            ]
+
+        uncached_entries: list[tuple[tuple[str, str], KnowledgeEntry]] = []
+        entry_vecs: dict[str, list[float]] = {}
+        for entry in candidates:
+            files_sig = ",".join(sorted(entry.target_files))
+            cache_key = (
+                f"{embedder_key}:{entry.entry_id}:{entry.category}:{files_sig}",
+                entry.content,
+            )
             doc_vec = self._embedding_cache.get(cache_key)
-            if doc_vec is None:
-                doc_text = f"{entry.category} {' '.join(entry.target_files)} {entry.content}"
-                doc_vec = active_embedder.embed(doc_text, file_paths=entry.target_files)
-                self._embedding_cache[cache_key] = doc_vec
+            if doc_vec is not None and len(doc_vec) == len(query_vec):
+                entry_vecs[entry.entry_id] = doc_vec
+            else:
+                uncached_entries.append((cache_key, entry))
+
+        if uncached_entries:
+            batch_inputs = [
+                (f"{e.category} {' '.join(e.target_files)} {e.content}", e.target_files)
+                for _, e in uncached_entries
+            ]
+            computed = batch_embed(active_embedder, batch_inputs)
+            with self._lock:
+                for (cache_key, entry), doc_vec in zip(uncached_entries, computed, strict=True):
+                    self._embedding_cache[cache_key] = doc_vec
+                    entry_vecs[entry.entry_id] = doc_vec
+                if len(self._embedding_cache) > 2048:
+                    self._embedding_cache.clear()
+
+        scored: list[tuple[float, KnowledgeEntry]] = []
+        for entry in candidates:
+            doc_vec = entry_vecs.get(entry.entry_id)
+            if not doc_vec:
+                continue
             sim = cosine_similarity(query_vec, doc_vec)
             if sim >= min_similarity:
                 scored.append((sim, entry))
@@ -481,10 +532,11 @@ class KnowledgeStore:
 
     def save(self) -> None:
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
-        with _advisory_file_lock(self.knowledge_dir / ".lock"):
+        with self._lock, _advisory_file_lock(self.knowledge_dir / ".lock"):
             disk_entries, disk_quarantined = self._read_disk_state()
 
             # Merge concurrent additions on disk with this instance's mutations and prunes
+            # (never resurrect unmodified entries that another process quarantined or pruned)
             merged_entries = dict(disk_entries)
             merged_quarantined = dict(disk_quarantined)
 
@@ -496,15 +548,11 @@ class KnowledgeStore:
                 if eid in self._dirty_ids or eid not in self._loaded_entry_ids:
                     merged_entries[eid] = entry
                     merged_quarantined.pop(eid, None)
-                elif eid not in merged_entries:
-                    merged_entries[eid] = entry
 
             for qid, qentry in self.quarantined.items():
                 if qid in self._dirty_ids or qid not in self._loaded_quarantined_ids:
                     merged_quarantined[qid] = qentry
                     merged_entries.pop(qid, None)
-                elif qid not in merged_quarantined:
-                    merged_quarantined[qid] = qentry
 
             self.entries = merged_entries
             self.quarantined = merged_quarantined

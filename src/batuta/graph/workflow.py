@@ -2,7 +2,9 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -187,7 +189,7 @@ async def create_checkpointer(
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
             open=False,
         ) as pool:
-            saver = AsyncPostgresSaver(pool)
+            saver = AsyncPostgresSaver(pool)  # type: ignore[arg-type]
             await saver.setup()
             yield saver
     elif sqlite_path and str(sqlite_path) != ":memory:":
@@ -364,9 +366,12 @@ class WorkflowNodes:
         if self.telemetry_store is not None or self.circuit_breaker is not None:
             deps.model_registry.attach_telemetry(self.telemetry_store, self.circuit_breaker)
 
+        self._state_lock = threading.Lock()
         self._notified_interrupts: set[tuple[str, str, int, int]] = set()
         self._snapshotted_diffs: dict[tuple[str, str, int, int], tuple[str, str]] = {}
-        self._cached_full_diffs: dict[tuple[str, int, int], tuple[str, str, str]] = {}
+        self._cached_full_diffs: OrderedDict[tuple[str, int, int], tuple[str, str, str]] = (
+            OrderedDict()
+        )
 
     # ------------------------------------------------------------------
     # Shared node helpers
@@ -385,15 +390,21 @@ class WorkflowNodes:
             state.get("attempt_number", 1),
             len(state.get("attestation_records") or []),
         )
-        cached = self._cached_full_diffs.get(cache_key)
-        if cached is not None:
-            return cached
+        with self._state_lock:
+            cached = self._cached_full_diffs.get(cache_key)
+            if cached is not None:
+                self._cached_full_diffs.move_to_end(cache_key)
+                return cached
         full_diff = DiffSpecValidator.extract_workspace_diff(ws_path, max_chars=None)
         if full_diff:
             diff_sha = hashlib.sha256(full_diff.encode("utf-8")).hexdigest()
             preview = _truncate_diff_preview(full_diff)
             result = (full_diff, diff_sha, preview)
-            self._cached_full_diffs[cache_key] = result
+            with self._state_lock:
+                self._cached_full_diffs[cache_key] = result
+                self._cached_full_diffs.move_to_end(cache_key)
+                while len(self._cached_full_diffs) > 32:
+                    self._cached_full_diffs.popitem(last=False)
             return result
         fallback_diff = state.get("latest_git_diff") or ""
         fallback_sha = state.get("pending_diff_sha256") or ""
@@ -749,11 +760,11 @@ class WorkflowNodes:
                 "workspace_ephemeral": False,
                 "failure_diagnostics": new_diags,
                 "attempt_number": 1,
+                "escalated_from_rank": None,
+                "peer_review_rejections": 0,
+                "hitl_stage": None,
                 "status": "IMPLEMENTING",
             }
-            if self.flags.enable_deliberation:
-                rev_update["peer_review_rejections"] = 0
-                rev_update["hitl_stage"] = None
             if self.flags.enable_post_patch_policy:
                 rev_update["policy_gate_approved"] = False
             if self.flags.enable_telemetry_and_breakers:
@@ -991,7 +1002,7 @@ class WorkflowNodes:
                     human_revision_notes=state.get("human_debate_guidance"),
                 )
         except CircuitBreakerTrippedError as exc:
-            return self._trip_breaker(state, exc, "DEBATE")
+            return self._trip_breaker(state, exc, "DEBATE")  # type: ignore[return-value]
 
         self._record_node_span(
             state,
@@ -1140,6 +1151,8 @@ class WorkflowNodes:
             workspace_path=state.get("workspace_path"),
         )
         task = state["task"]
+        if not self._sandbox_is_active(state):
+            return Command(goto="provision_sandbox", update={"sandbox_id": None})
         sandbox_id = state["sandbox_id"]
         assert sandbox_id is not None
 
@@ -1375,26 +1388,33 @@ class WorkflowNodes:
         task = state["task"]
         patch_result = state.get("patch_result") or {}
         routing = ModelBindingMetadata(**patch_result["model_routing"])
-        workspace_path = state.get("workspace_path") or "."
+        workspace_path = state.get("workspace_path")
+        if not workspace_path:
+            if self.deps.dry_run_vcs:
+                workspace_path = "."
+            else:
+                raise RuntimeError("Cannot publish PR without an active workspace_path in state.")
 
-        pr_url = self.deps.pr_publisher.publish(
-            workspace_path=workspace_path,
-            branch_name=state["branch_name"],
-            base_branch=task.get("base_branch", "main"),
-            ticket_id=task["ticket_id"],
-            title=task["title"],
-            routing=routing,
-            attempt_number=state["attempt_number"],
-            verification_report=state.get("verification_report"),
-            patch_result=patch_result,
-            deliberation_result=state.get("deliberation_result"),
-            peer_review_result=state.get("peer_review_result"),
-            dry_run=self.deps.dry_run_vcs,
-        )
-        self._cleanup_workspace_if_deferred(state)
+        try:
+            pr_url = self.deps.pr_publisher.publish(
+                workspace_path=workspace_path,
+                branch_name=state["branch_name"],
+                base_branch=task.get("base_branch", "main"),
+                ticket_id=task["ticket_id"],
+                title=task["title"],
+                routing=routing,
+                attempt_number=state["attempt_number"],
+                verification_report=state.get("verification_report"),
+                patch_result=patch_result,
+                deliberation_result=state.get("deliberation_result"),
+                peer_review_result=state.get("peer_review_result"),
+                dry_run=self.deps.dry_run_vcs,
+            )
+        except Exception:
+            self._cleanup_workspace_if_deferred(state)
+            raise
+        # Defer workspace cleanup until run_retrospective finishes computing post-patch hashes
         return {
-            "sandbox_id": None,
-            "workspace_ephemeral": False,
             "pr_url": pr_url,
             "status": "PR_CREATED",
         }
@@ -1519,36 +1539,38 @@ class WorkflowNodes:
             else []
         )
 
-        if self.curator_agent is not None:
-            ws_candidate = state.get("workspace_path")
-            repo_candidate = (
-                ws_candidate
-                if (ws_candidate and Path(ws_candidate).exists())
-                else task.get("repo_url")
-            )
-            retro_report = self.curator_agent.curate_post_run(
-                ticket_id=ticket_id,
-                repo_path=repo_candidate,
-                target_files=task["target_files"],
-                candidate_insights=insights,
-                invalidated_entry_ids=invalidated_ids,
-                validated_entry_ids=validated_ids,
-                failure_diagnostics=failure_diags or None,
-                session_annotations=state.get("session_annotations") or [],
-                persist=self.deps.persist_knowledge,
-            )
-        else:
-            curator = RetrospectiveCurator(self.deps.knowledge_store)
-            retro_report = curator.run_retrospective(
-                ticket_id=ticket_id,
-                candidate_insights=insights,
-                invalidated_entry_ids=invalidated_ids,
-                validated_entry_ids=validated_ids,
-                persist=self.deps.persist_knowledge,
-            )
-
-        if self.circuit_breaker is not None:
-            self.circuit_breaker.clear_ticket_timer(ticket_id)
+        try:
+            if self.curator_agent is not None:
+                ws_candidate = state.get("workspace_path")
+                repo_candidate = (
+                    ws_candidate
+                    if (ws_candidate and Path(ws_candidate).exists())
+                    else task.get("repo_url")
+                )
+                retro_report = self.curator_agent.curate_post_run(
+                    ticket_id=ticket_id,
+                    repo_path=repo_candidate,
+                    target_files=task["target_files"],
+                    candidate_insights=insights,
+                    invalidated_entry_ids=invalidated_ids,
+                    validated_entry_ids=validated_ids,
+                    failure_diagnostics=failure_diags or None,
+                    session_annotations=state.get("session_annotations") or [],
+                    persist=self.deps.persist_knowledge,
+                )
+            else:
+                curator = RetrospectiveCurator(self.deps.knowledge_store)
+                retro_report = curator.run_retrospective(
+                    ticket_id=ticket_id,
+                    candidate_insights=insights,
+                    invalidated_entry_ids=invalidated_ids,
+                    validated_entry_ids=validated_ids,
+                    persist=self.deps.persist_knowledge,
+                )
+        finally:
+            self._cleanup_workspace_if_deferred(state)
+            if self.circuit_breaker is not None:
+                self.circuit_breaker.clear_ticket_timer(ticket_id)
 
         final_status = (
             state["status"]
@@ -1556,6 +1578,9 @@ class WorkflowNodes:
             else "RETROSPECTIVE_COMPLETE"
         )
         return {
+            "sandbox_id": None,
+            "workspace_ephemeral": False,
+            "workspace_path": None,
             "retrospective_report": retro_report.model_dump(),
             "status": final_status,
         }

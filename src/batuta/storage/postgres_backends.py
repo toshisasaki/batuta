@@ -33,17 +33,23 @@ _PG_POOLS: dict[str, ConnectionPool] = {}
 
 
 def get_pg_pool(dsn: str, *, min_size: int = 1, max_size: int = 10) -> ConnectionPool:
-    """Returns a shared bounded psycopg_pool.ConnectionPool for the given DSN."""
+    """Returns a shared bounded psycopg_pool.ConnectionPool with connection health-checking."""
     with _PG_POOL_LOCK:
         pool = _PG_POOLS.get(dsn)
         if pool is None or getattr(pool, "closed", False):
-            pool = ConnectionPool(
-                conninfo=dsn,
-                min_size=min_size,
-                max_size=max_size,
-                kwargs={"row_factory": dict_row},
-                open=True,
-            )
+            pool_kwargs: dict[str, Any] = {
+                "conninfo": dsn,
+                "min_size": min_size,
+                "max_size": max_size,
+                "max_lifetime": 1800.0,
+                "max_idle": 300.0,
+                "kwargs": {"row_factory": dict_row},
+                "open": True,
+            }
+            check_fn = getattr(ConnectionPool, "check_connection", None)
+            if check_fn is not None:
+                pool_kwargs["check"] = check_fn
+            pool = ConnectionPool(**pool_kwargs)
             _PG_POOLS[dsn] = pool
         return pool
 
@@ -75,7 +81,6 @@ class PostgresBacklogStore(BacklogStore):
 
     def __init__(self, dsn: str, *, auto_init: bool = True, use_pool: bool = True) -> None:
         self.dsn = dsn
-        self.db_path = Path(dsn)
         self._use_pool = use_pool
         self._has_pgvector: bool | None = None
         if auto_init:
@@ -117,23 +122,45 @@ class PostgresBacklogStore(BacklogStore):
                 )
                 """
             )
-            for col in (
-                "claimed_by",
-                "claimed_at",
-                "heartbeat_at",
-                "prior_status_before_claim",
-                "next_retry_at",
-            ):
-                conn.execute(
-                    f"ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS {col} TEXT"
-                )
-            conn.execute(
-                "ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0"
+            col_cur = conn.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'batuta_backlog_tickets'
+                """
             )
+            existing_cols_rows = col_cur.fetchall() if hasattr(col_cur, "fetchall") else []
+            existing_cols = {
+                str(r["column_name"]) if isinstance(r, dict) else str(r[0])
+                for r in existing_cols_rows
+            }
+            # Only issue ALTER TABLE (ACCESS EXCLUSIVE lock) when a column is actually missing
+            if existing_cols:
+                for col in (
+                    "claimed_by",
+                    "claimed_at",
+                    "heartbeat_at",
+                    "prior_status_before_claim",
+                    "next_retry_at",
+                ):
+                    if col not in existing_cols:
+                        conn.execute(
+                            f"ALTER TABLE batuta_backlog_tickets ADD COLUMN IF NOT EXISTS {col} TEXT"
+                        )
+                if "retry_count" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE batuta_backlog_tickets "
+                        "ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0"
+                    )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_pg_backlog_sched
                 ON batuta_backlog_tickets (status, track, priority_score DESC, created_at ASC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pg_backlog_github_issue
+                ON batuta_backlog_tickets (github_issue_number)
                 """
             )
             conn.execute(
@@ -446,15 +473,15 @@ class PostgresBacklogStore(BacklogStore):
             conn.commit()
             return requeued, new_retries
 
-    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> None:
+    def mark_preempted(self, ticket_id: str, *, expected_worker_id: str | None = None) -> bool:
         now = datetime.now(UTC).isoformat()
         where_clause = "WHERE ticket_id = %s"
         params: list[Any] = [now, ticket_id]
         if expected_worker_id is not None:
-            where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+            where_clause += " AND status = 'IN_PROGRESS' AND claimed_by = %s"
             params.append(expected_worker_id)
         with self._pg_connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"""
                 UPDATE batuta_backlog_tickets
                 SET status = 'PAUSED_PREEMPTED',
@@ -469,6 +496,7 @@ class PostgresBacklogStore(BacklogStore):
                 tuple(params),
             )
             conn.commit()
+            return bool(getattr(cur, "rowcount", 1) > 0)
 
     def update_status(
         self,
@@ -477,7 +505,7 @@ class PostgresBacklogStore(BacklogStore):
         pr_url: str | None = None,
         *,
         expected_worker_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = datetime.now(UTC).isoformat()
         set_clauses = [
             "status = %s",
@@ -494,14 +522,15 @@ class PostgresBacklogStore(BacklogStore):
         where_clause = "WHERE ticket_id = %s"
         params.append(ticket_id)
         if expected_worker_id is not None:
-            where_clause += " AND (claimed_by = %s OR claimed_by IS NULL)"
+            where_clause += " AND status = 'IN_PROGRESS' AND claimed_by = %s"
             params.append(expected_worker_id)
         with self._pg_connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 f"UPDATE batuta_backlog_tickets SET {', '.join(set_clauses)} {where_clause}",
                 tuple(params),
             )
             conn.commit()
+            return bool(getattr(cur, "rowcount", 1) > 0)
 
     def update_priority(self, ticket_id: str, priority_score: int) -> BacklogTicket:
         clamped = max(1, min(int(priority_score), 100))
@@ -970,11 +999,10 @@ class PostgresTelemetryStore(TelemetryStore):
 
 
 class PostgresGovernanceAuditLog(GovernanceAuditLog):
-    """Multi-host PostgreSQL immutable audit log for SHA-256 human approval attestations."""
+    """Multi-host PostgreSQL immutable audit log for chained SHA-256 human approval attestations."""
 
     def __init__(self, dsn: str, *, auto_init: bool = True, use_pool: bool = True) -> None:
         self.dsn = dsn
-        self.db_path = Path(dsn)
         self._use_pool = use_pool
         if auto_init:
             self._init_db()
@@ -995,6 +1023,7 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                     reviewer_identity TEXT NOT NULL,
                     revision_instructions TEXT,
                     diff_sha256 TEXT NOT NULL,
+                    prev_attestation_sha256 TEXT NOT NULL DEFAULT '',
                     attestation_sha256 TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
@@ -1016,6 +1045,12 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pg_revoked_tokens_at
+                ON batuta_revoked_tokens (revoked_at)
+                """
+            )
             conn.commit()
 
     def record_decision(
@@ -1031,36 +1066,48 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
     ) -> AuditAttestationRecord:
         created_at = datetime.now(UTC).isoformat()
         event_id = f"AUD-{uuid.uuid4().hex[:12]}"
-        digest = compute_attestation_sha256(
-            thread_id=thread_id,
-            ticket_id=ticket_id,
-            hitl_stage=hitl_stage,
-            decision=decision,
-            reviewer_identity=reviewer_identity,
-            revision_instructions=revision_instructions,
-            diff_sha256=diff_sha256,
-            created_at=created_at,
-        )
-        record = AuditAttestationRecord(
-            audit_event_id=event_id,
-            thread_id=thread_id,
-            ticket_id=ticket_id,
-            hitl_stage=hitl_stage,
-            decision=decision,
-            reviewer_identity=reviewer_identity,
-            revision_instructions=revision_instructions,
-            diff_sha256=diff_sha256,
-            attestation_sha256=digest,
-            created_at=created_at,
-        )
         with self._pg_connect() as conn:
+            prev_row = conn.execute(
+                """
+                SELECT attestation_sha256
+                FROM batuta_governance_audit_events
+                ORDER BY created_at DESC, audit_event_id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            prev_digest = str(prev_row["attestation_sha256"]) if prev_row is not None else ""
+            digest = compute_attestation_sha256(
+                audit_event_id=event_id,
+                thread_id=thread_id,
+                ticket_id=ticket_id,
+                hitl_stage=hitl_stage,
+                decision=decision,
+                reviewer_identity=reviewer_identity,
+                revision_instructions=revision_instructions,
+                diff_sha256=diff_sha256,
+                prev_attestation_sha256=prev_digest,
+                created_at=created_at,
+            )
+            record = AuditAttestationRecord(
+                audit_event_id=event_id,
+                thread_id=thread_id,
+                ticket_id=ticket_id,
+                hitl_stage=hitl_stage,
+                decision=decision,
+                reviewer_identity=reviewer_identity,
+                revision_instructions=revision_instructions,
+                diff_sha256=diff_sha256,
+                prev_attestation_sha256=prev_digest,
+                attestation_sha256=digest,
+                created_at=created_at,
+            )
             conn.execute(
                 """
                 INSERT INTO batuta_governance_audit_events (
                     audit_event_id, thread_id, ticket_id, hitl_stage, decision,
                     reviewer_identity, revision_instructions, diff_sha256,
-                    attestation_sha256, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    prev_attestation_sha256, attestation_sha256, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     record.audit_event_id,
@@ -1071,6 +1118,7 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                     record.reviewer_identity,
                     record.revision_instructions,
                     record.diff_sha256,
+                    record.prev_attestation_sha256,
                     record.attestation_sha256,
                     record.created_at,
                 ),
@@ -1078,18 +1126,33 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
             conn.commit()
         return record
 
-    def list_events(self, ticket_id: str | None = None) -> list[AuditAttestationRecord]:
+    def list_events(
+        self,
+        ticket_id: str | None = None,
+        *,
+        limit: int | None = None,
+        descending: bool = False,
+    ) -> list[AuditAttestationRecord]:
         where_clause = "WHERE ticket_id = %s" if ticket_id else ""
-        params: tuple[Any, ...] = (ticket_id,) if ticket_id else ()
+        order = "DESC" if descending else "ASC"
+        params: list[Any] = [ticket_id] if ticket_id else []
+        limit_clause = ""
+        if limit is not None:
+            limit_clause = " LIMIT %s"
+            params.append(max(1, int(limit)))
         with self._pg_connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM batuta_governance_audit_events {where_clause} ORDER BY created_at ASC",
-                params,
+                f"SELECT * FROM batuta_governance_audit_events {where_clause} "
+                f"ORDER BY created_at {order}{limit_clause}",
+                tuple(params),
             ).fetchall()
         return [AuditAttestationRecord(**r) for r in rows]
 
     def revoke_token(self, jti: str, *, revoked_by: str = "admin", reason: str = "") -> None:
         now = datetime.now(UTC).isoformat()
+        clean_jti = jti.strip()
+        if not clean_jti:
+            return
         with self._pg_connect() as conn:
             conn.execute(
                 """
@@ -1100,16 +1163,17 @@ class PostgresGovernanceAuditLog(GovernanceAuditLog):
                     reason = EXCLUDED.reason,
                     revoked_at = EXCLUDED.revoked_at
                 """,
-                (jti.strip(), revoked_by.strip() or "admin", reason.strip(), now),
+                (clean_jti, revoked_by.strip() or "admin", reason.strip(), now),
             )
             conn.commit()
 
     def is_token_revoked(self, jti: str) -> bool:
-        if not jti:
+        clean_jti = (jti or "").strip()
+        if not clean_jti:
             return False
         with self._pg_connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM batuta_revoked_tokens WHERE jti = %s", (jti,)
+                "SELECT 1 FROM batuta_revoked_tokens WHERE jti = %s LIMIT 1", (clean_jti,)
             ).fetchone()
             return row is not None
 
@@ -1193,9 +1257,11 @@ class PostgresKnowledgeStore(KnowledgeStore):
         with self._lock:
             self.entries = {}
             self.quarantined = {}
+            self._embedding_cache.clear()
             with self._pg_connect() as conn:
                 rows = conn.execute(
-                    "SELECT entry_id, state, payload_json FROM batuta_knowledge_entries"
+                    "SELECT entry_id, state, payload_json FROM batuta_knowledge_entries "
+                    "WHERE state != 'PRUNED'"
                 ).fetchall()
             for row in rows:
                 raw_payload = row["payload_json"]
@@ -1251,9 +1317,8 @@ class PostgresKnowledgeStore(KnowledgeStore):
                         "DELETE FROM batuta_knowledge_entries WHERE entry_id = ANY(%s)",
                         (sorted(self._pruned_ids),),
                     )
-                for entry in to_upsert:
-                    conn.execute(
-                        """
+                if to_upsert:
+                    upsert_sql = """
                         INSERT INTO batuta_knowledge_entries (
                             entry_id, state, category, payload_json, updated_at
                         ) VALUES (%s, %s, %s, %s::jsonb, %s)
@@ -1262,15 +1327,23 @@ class PostgresKnowledgeStore(KnowledgeStore):
                             category = EXCLUDED.category,
                             payload_json = EXCLUDED.payload_json,
                             updated_at = EXCLUDED.updated_at
-                        """,
+                        """
+                    upsert_rows = [
                         (
                             entry.entry_id,
                             entry.state,
                             entry.category,
                             json.dumps(entry.model_dump()),
                             now,
-                        ),
-                    )
+                        )
+                        for entry in to_upsert
+                    ]
+                    if hasattr(conn, "cursor"):
+                        with conn.cursor() as cur:
+                            cur.executemany(upsert_sql, upsert_rows)
+                    else:
+                        for row_params in upsert_rows:
+                            conn.execute(upsert_sql, row_params)
                 conn.commit()
             self._loaded_entry_ids = set(self.entries.keys())
             self._loaded_quarantined_ids = set(self.quarantined.keys())

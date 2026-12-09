@@ -1,18 +1,22 @@
 import importlib.metadata
+import os
+import re
 import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from batuta.deliberation.personas import extract_json_object
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelEndpointConfig,
     ModelRegistry,
 )
+from batuta.gateway.structured_json import extract_json_object
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
+from batuta.security import resolve_repo_path, validate_cli_arg
 
 _NATIVE_PATCH_SYSTEM_PROMPT = """You are Batuta's deterministic code patcher.
 Return ONLY a valid JSON object matching this schema:
@@ -96,7 +100,8 @@ class AiderWorkerAdapter:
         ]
         if model_name:
             cmd.extend(["--model", f"openai/{model_name}"])
-        cmd.extend(["--message", prompt, *target_files])
+        safe_targets = [validate_cli_arg(tf, name="target_file") for tf in target_files]
+        cmd.extend(["--message", prompt, *safe_targets])
         return cmd
 
     def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
@@ -121,14 +126,12 @@ class NativePatchWorkerAdapter:
 
     @staticmethod
     def _safe_resolve(workspace_root: Path, rel_path: str) -> Path:
-        clean = rel_path.strip().replace("\\", "/").lstrip("/")
-        if not clean or ".." in Path(clean).parts or ".git" in Path(clean).parts:
-            raise ValueError(f"Unsafe patch target path rejected: {rel_path}")
-        resolved_root = workspace_root.resolve()
-        candidate = (resolved_root / clean).resolve()
-        if resolved_root not in candidate.parents and candidate != resolved_root:
-            raise ValueError(f"Path escapes workspace root: {rel_path}")
-        return candidate
+        return resolve_repo_path(
+            workspace_root,
+            rel_path,
+            allow_git=False,
+            reject_symlinks=True,
+        )
 
     @staticmethod
     def _leading_ws(line: str) -> str:
@@ -234,9 +237,16 @@ class NativePatchWorkerAdapter:
         file_sections: list[str] = []
         total_chars = 0
         for rel in ctx.target_files:
-            p = ws / rel
+            try:
+                p = self._safe_resolve(ws, rel)
+            except ValueError:
+                continue
             if p.is_file() and total_chars < 48000:
-                content = p.read_text(encoding="utf-8", errors="replace")[:16000]
+                raw_content = p.read_text(encoding="utf-8", errors="replace")
+                if len(raw_content) > 16000:
+                    content = raw_content[:16000] + "\n... [FILE TRUNCATED AT 16000 CHARS]"
+                else:
+                    content = raw_content
                 file_sections.append(f"### File: {rel}\n```\n{content}\n```")
                 total_chars += len(content)
 
@@ -299,8 +309,10 @@ class NativePatchWorkerAdapter:
                                 "r", encoding="utf-8", errors="replace", newline=""
                             ) as handle:
                                 current = handle.read()
+                        if "replace" not in op or op.get("replace") is None:
+                            raise ValueError(f"Missing 'replace' field in PATCH op for {rel_path}")
                         search = str(op.get("search") or "")
-                        replace = str(op.get("replace") or "")
+                        replace = str(op["replace"])
                         staged[target] = self._apply_patch_operation(
                             current, search, replace, rel_path
                         )
@@ -315,8 +327,21 @@ class NativePatchWorkerAdapter:
                         target_path.unlink(missing_ok=True)
                     else:
                         target_path.parent.mkdir(parents=True, exist_ok=True)
-                        with target_path.open("w", encoding="utf-8", newline="") as handle:
-                            handle.write(new_content)
+                        fd, tmp_name = tempfile.mkstemp(
+                            dir=str(target_path.parent),
+                            prefix=f".{target_path.name}.",
+                            suffix=".tmp",
+                        )
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                                handle.write(new_content)
+                            os.replace(tmp_name, target_path)
+                        except Exception:
+                            try:
+                                os.unlink(tmp_name)
+                            except OSError:
+                                pass
+                            raise
 
                 return WorkerRunOutcome(
                     adapter_name=self.name,
@@ -372,16 +397,18 @@ class GenericCliWorkerAdapter:
         self.name = adapter_name
 
     def build_command(self, ctx: WorkerExecutionContext) -> list[str]:
+        replacements = {
+            "{prompt}": ctx.prompt,
+            "{model}": ctx.primary_model.model,
+            "{provider}": ctx.primary_model.provider,
+        }
+        placeholder_re = re.compile(r"\{(?:prompt|model|provider)\}")
         cmd: list[str] = []
         for token in self.command_template:
             if token == "{files}":
-                cmd.extend(ctx.target_files)
+                cmd.extend(validate_cli_arg(tf, name="target_file") for tf in ctx.target_files)
             else:
-                cmd.append(
-                    token.replace("{prompt}", ctx.prompt)
-                    .replace("{model}", ctx.primary_model.model)
-                    .replace("{provider}", ctx.primary_model.provider)
-                )
+                cmd.append(placeholder_re.sub(lambda m: replacements[m.group(0)], token))
         return cmd
 
     def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:

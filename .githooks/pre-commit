@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Block accidental commits of sensitive filenames
+# 1. Block accidental commits of sensitive filenames (including nested .batuta/.env)
 STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACM)"
 if [ -z "$STAGED_FILES" ]; then
     exit 0
 fi
 
 while IFS= read -r file; do
-    case "$file" in
+    base="$(basename "$file")"
+    case "$base" in
         .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.secret|secrets.yaml|secrets.yml|secrets.json|credentials.json)
-            if [ "$file" != ".env.example" ]; then
+            if [ "$file" != ".env.example" ] && [ "$base" != ".env.example" ]; then
                 echo "[pre-commit] ERROR: Refusing to commit sensitive file: $file" >&2
                 exit 1
             fi
@@ -41,10 +42,8 @@ run_ruff() {
         ruff "$@"
     elif [ -x ".venv/Scripts/ruff.exe" ]; then
         .venv/Scripts/ruff.exe "$@"
-    elif [ -x ".venv/bin/ruff" ] && [ "$(uname -s)" = "Linux" ]; then
+    elif [ -x ".venv/bin/ruff" ]; then
         .venv/bin/ruff "$@"
-    elif command -v wsl.exe >/dev/null 2>&1; then
-        wsl.exe -d podman-machine-default -- bash -lc "cd /mnt/c/Users/ander/Documents/github/batuta && .venv/bin/ruff $(printf '%q ' "$@")"
     else
         echo "[pre-commit] ERROR: ruff not found. Install dev dependencies (pip install -e '.[dev]')." >&2
         exit 1

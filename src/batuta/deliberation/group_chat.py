@@ -260,6 +260,7 @@ class BatutaGroupChatOrchestrator:
                 spec=spec,
                 test_plan=test_plan,
                 round_number=round_num,
+                prior_audit_verdict=audit_verdict,
             )
             emit_trace_log(
                 "run_deliberation",

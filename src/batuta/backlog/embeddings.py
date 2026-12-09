@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import re
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,30 @@ _CAMEL_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+")
 
 class TextEmbedder(Protocol):
     def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]: ...
+
+
+def embedder_signature(embedder: Any) -> str:
+    """Returns a stable cache/compatibility key encoding embedder class, model, and dimensions."""
+    cls_name = type(embedder).__name__
+    model = getattr(embedder, "model", "")
+    dims = getattr(embedder, "dimensions", None)
+    if dims is None:
+        fallback = getattr(embedder, "_fallback", None)
+        dims = getattr(fallback, "dimensions", "")
+    return f"{cls_name}:{model}:{dims}"
+
+
+def batch_embed(
+    embedder: Any,
+    items: Sequence[tuple[str, list[str] | None]],
+) -> list[list[float]]:
+    """Calls embedder.embed_many when supported, falling back to per-item embed()."""
+    if not items:
+        return []
+    embed_many = getattr(embedder, "embed_many", None)
+    if callable(embed_many):
+        return list(embed_many(items))
+    return [embedder.embed(text, file_paths=paths) for text, paths in items]
 
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -111,34 +136,68 @@ class DeterministicHashEmbedder:
             return vec
         return [v / norm for v in vec]
 
+    def embed_many(self, items: Sequence[tuple[str, list[str] | None]]) -> list[list[float]]:
+        return [self.embed(text, file_paths=paths) for text, paths in items]
+
 
 class LiteLLMEmbedder:
     """Optional LiteLLM embedding client with automatic fallback to DeterministicHashEmbedder."""
 
-    def __init__(self, model: str = "text-embedding-3-small", dimensions: int = 256) -> None:
+    def __init__(
+        self,
+        model: str = "text-embedding-3-small",
+        dimensions: int = 256,
+        timeout_seconds: float = 30.0,
+    ) -> None:
         self.model = model
+        self.dimensions = dimensions
+        self.timeout_seconds = timeout_seconds
         self._fallback = DeterministicHashEmbedder(dimensions=dimensions)
 
-    def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]:
-        combined = f"{text}\n{' '.join(file_paths or [])}".strip()
+    def embed_many(self, items: Sequence[tuple[str, list[str] | None]]) -> list[list[float]]:
+        if not items:
+            return []
+        combined_inputs = [
+            f"{text}\n{' '.join(file_paths or [])}".strip() for text, file_paths in items
+        ]
         try:
             litellm = _get_litellm()
-            resp = litellm.embedding(model=self.model, input=[combined])
+            kwargs: dict[str, Any] = {
+                "model": self.model,
+                "input": combined_inputs,
+                "timeout": self.timeout_seconds,
+            }
+            if self.dimensions > 0:
+                kwargs["dimensions"] = self.dimensions
+            try:
+                resp = litellm.embedding(**kwargs)
+            except TypeError:
+                kwargs.pop("dimensions", None)
+                kwargs.pop("timeout", None)
+                resp = litellm.embedding(**kwargs)
             data = resp.get("data") if isinstance(resp, dict) else getattr(resp, "data", None)
-            if data and len(data) > 0:
-                first = data[0]
-                emb = (
-                    first.get("embedding")
-                    if isinstance(first, dict)
-                    else getattr(first, "embedding", None)
-                )
-                if isinstance(emb, list) and emb:
-                    return [float(x) for x in emb]
+            if data and len(data) == len(items):
+                vectors: list[list[float]] = []
+                for entry in data:
+                    emb = (
+                        entry.get("embedding")
+                        if isinstance(entry, dict)
+                        else getattr(entry, "embedding", None)
+                    )
+                    if not isinstance(emb, list) or not emb:
+                        raise ValueError("Empty embedding vector in LiteLLM batch response")
+                    vectors.append([float(x) for x in emb])
+                return vectors
         except Exception as exc:
             logger.warning(
-                "LiteLLM embedding failed for model %s; falling back to %d-dim hash embedder: %s",
+                "LiteLLM batch embedding failed for model %s (%d items); "
+                "falling back to %d-dim hash embedder: %s",
                 self.model,
+                len(items),
                 self._fallback.dimensions,
                 exc,
             )
-        return self._fallback.embed(text, file_paths=file_paths)
+        return self._fallback.embed_many(items)
+
+    def embed(self, text: str, file_paths: list[str] | None = None) -> list[float]:
+        return self.embed_many([(text, file_paths)])[0]

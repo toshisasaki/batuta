@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-batuta}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-batuta-local-dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting Docker Compose}
       POSTGRES_DB: ${POSTGRES_DB:-batuta}
     volumes:
       - batuta_pgdata:/var/lib/postgresql/data
@@ -19,6 +19,10 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -27,18 +31,9 @@ services:
         required: false
     environment:
       BATUTA_CONTROL_TOKEN: ${BATUTA_CONTROL_TOKEN:?Set BATUTA_CONTROL_TOKEN in .env before starting Docker Compose}
-      BATUTA_POSTGRES_DSN: postgresql://${POSTGRES_USER:-batuta}:${POSTGRES_PASSWORD:-batuta-local-dev}@postgres:5432/${POSTGRES_DB:-batuta}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      GITLAB_TOKEN: ${GITLAB_TOKEN:-}
-      FORGEJO_TOKEN: ${FORGEJO_TOKEN:-}
-      BATUTA_GITHUB_WEBHOOK_SECRET: ${BATUTA_GITHUB_WEBHOOK_SECRET:-}
-      BATUTA_GITLAB_WEBHOOK_SECRET: ${BATUTA_GITLAB_WEBHOOK_SECRET:-}
-      BATUTA_FORGEJO_WEBHOOK_SECRET: ${BATUTA_FORGEJO_WEBHOOK_SECRET:-}
-      BATUTA_WEBHOOK_SECRET: ${BATUTA_WEBHOOK_SECRET:-}
+      BATUTA_CONTROL_PREVIOUS_TOKEN: ${BATUTA_CONTROL_PREVIOUS_TOKEN:-}
+      BATUTA_POSTGRES_DSN: postgresql://${POSTGRES_USER:-batuta}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-batuta}
+      BATUTA_TRUST_PROXY_HEADERS: ${BATUTA_TRUST_PROXY_HEADERS:-0}
       BATUTA_LOG_LEVEL: ${BATUTA_LOG_LEVEL:-INFO}
     ports:
       - "${BATUTA_BIND_HOST:-127.0.0.1}:${BATUTA_PORT:-8765}:8765"
@@ -51,7 +46,8 @@ services:
     profiles: ["tls"]
     restart: unless-stopped
     depends_on:
-      - batuta
+      batuta:
+        condition: service_healthy
     environment:
       BATUTA_DOMAIN: ${BATUTA_DOMAIN:-localhost}
     ports:

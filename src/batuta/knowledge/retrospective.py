@@ -22,8 +22,27 @@ class RetrospectiveCurator:
     ) -> RetrospectiveReport:
         actions: list[RetrospectiveAction] = []
 
+        existing_signatures: set[tuple[str, tuple[str, ...], str]] = {
+            (
+                e.category,
+                tuple(sorted(f.replace("\\", "/") for f in e.target_files)),
+                " ".join(e.content.lower().split()),
+            )
+            for e in self.store.entries.values()
+        }
+
         next_idx = 1
         for insight in candidate_insights:
+            norm_files = tuple(sorted(f.replace("\\", "/") for f in insight.target_files))
+            sig = (
+                insight.category,
+                norm_files,
+                " ".join(f"{insight.summary} {insight.evidence}".lower().split()),
+            )
+            if sig in existing_signatures:
+                continue
+            existing_signatures.add(sig)
+
             while (
                 f"LES-{ticket_id}-{next_idx}" in self.store.entries
                 or f"LES-{ticket_id}-{next_idx}" in self.store.quarantined
@@ -53,9 +72,22 @@ class RetrospectiveCurator:
                 )
             )
 
+        invalidated_set = set(invalidated_entry_ids)
         for entry_id in validated_entry_ids:
+            if entry_id in invalidated_set:
+                continue
             if entry_id in self.store.entries:
                 actions.append(self.store.transition_entry(entry_id, validated=True))
+                entry = self.store.entries.get(entry_id)
+                if entry is not None:
+                    entry.last_validated_commit = commit_sha
+                    if len(entry.target_files) == 1:
+                        tf = entry.target_files[0]
+                        if current_blob_shas and tf in current_blob_shas:
+                            entry.git_blob_sha = current_blob_shas[tf]
+                        if current_ast_hashes and tf in current_ast_hashes:
+                            entry.ast_symbol_hash = current_ast_hashes[tf]
+                    self.store._dirty_ids.add(entry_id)
 
         for entry_id in invalidated_entry_ids:
             if entry_id in self.store.entries:

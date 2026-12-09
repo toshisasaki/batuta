@@ -6,6 +6,8 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from batuta.security import allow_insecure_outbound_env, validate_outbound_url
+
 VcsProvider = Literal["github", "gitlab", "forgejo"]
 
 
@@ -17,7 +19,8 @@ class ParsedGitRemote:
     api_base_url: str
 
 
-_SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([^:/]+):(.+)$")
+# Reject single-letter Windows drive prefixes like C:\repo
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([A-Za-z0-9._-]{2,}):(.+)$")
 
 
 def parse_git_remote(remote_url: str) -> ParsedGitRemote:
@@ -28,9 +31,9 @@ def parse_git_remote(remote_url: str) -> ParsedGitRemote:
     if "://" in raw:
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
-        port = parsed.port
         if parsed.scheme in ("http", "https"):
             scheme = parsed.scheme
+            port = parsed.port
         path = parsed.path.lstrip("/")
     else:
         match = _SCP_REMOTE_RE.match(raw)
@@ -41,7 +44,7 @@ def parse_git_remote(remote_url: str) -> ParsedGitRemote:
 
     path = path.removesuffix(".git")
     repo_slug = path.strip("/")
-    if not host or not repo_slug:
+    if not host or not repo_slug or "/" not in repo_slug:
         raise ValueError(f"Unable to extract host and repo_slug from: {remote_url}")
 
     host_with_port = f"{host}:{port}" if port is not None else host
@@ -74,7 +77,54 @@ def parse_git_remote(remote_url: str) -> ParsedGitRemote:
     )
 
 
-def _resolve_provider_headers(provider: VcsProvider) -> dict[str, str] | None:
+def _parse_host_allowlist(*env_vars: str) -> set[str]:
+    hosts: set[str] = set()
+    for var in env_vars:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        for entry in raw.split(","):
+            item = entry.strip().lower()
+            if "://" in item:
+                item = (urlparse(item).hostname or "").lower()
+            else:
+                item = item.split(":", 1)[0]
+            if item:
+                hosts.add(item)
+    return hosts
+
+
+def _is_trusted_vcs_host(remote: ParsedGitRemote) -> bool:
+    host_only = (urlparse(remote.api_base_url).hostname or "").lower()
+    if not host_only:
+        return False
+    if remote.provider == "github":
+        allowed = {"github.com", "api.github.com"} | _parse_host_allowlist(
+            "GITHUB_API_URL", "GITHUB_HOST"
+        )
+        return host_only in allowed or host_only.endswith(".github.com")
+    if remote.provider == "gitlab":
+        allowed = {"gitlab.com"} | _parse_host_allowlist("GITLAB_HOST", "GITLAB_ALLOWED_HOSTS")
+        return host_only in allowed or host_only.endswith(".gitlab.com")
+    allowed = {"codeberg.org"} | _parse_host_allowlist(
+        "FORGEJO_HOST", "GITEA_HOST", "FORGEJO_ALLOWED_HOSTS"
+    )
+    return host_only in allowed
+
+
+def _encode_repo_slug_segments(repo_slug: str) -> str:
+    return "/".join(quote(seg, safe="") for seg in repo_slug.strip("/").split("/") if seg)
+
+
+def _resolve_provider_headers(
+    provider: VcsProvider,
+    remote: ParsedGitRemote | None = None,
+) -> dict[str, str] | None:
+    if remote is not None and not _is_trusted_vcs_host(remote):
+        raise ValueError(
+            f"Refusing to send {provider} credentials to unallowlisted host {remote.host!r}. "
+            "Set GITLAB_HOST / FORGEJO_HOST / GITEA_HOST to allowlist self-hosted instances."
+        )
     if provider == "github":
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if not token:
@@ -95,9 +145,22 @@ def _post_vcs_json(
     headers: dict[str, str],
     payload: dict[str, object],
     timeout_seconds: float,
+    client: httpx.Client | None = None,
 ) -> dict[str, object]:
-    with httpx.Client(timeout=timeout_seconds) as client:
-        resp = client.post(url, headers=headers, json=payload)
+    allow_insecure = allow_insecure_outbound_env("BATUTA_ALLOW_INSECURE_VCS_HTTP") or (
+        allow_insecure_outbound_env()
+    )
+    safe_url = validate_outbound_url(
+        url,
+        allow_http=allow_insecure,
+        allow_private_ips=allow_insecure,
+    )
+    if client is not None:
+        resp = client.post(safe_url, headers=headers, json=payload)
+        resp.raise_for_status()
+        return dict(resp.json())
+    with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as owned_client:
+        resp = owned_client.post(safe_url, headers=headers, json=payload)
         resp.raise_for_status()
         return dict(resp.json())
 
@@ -111,18 +174,20 @@ def create_pull_request_via_rest(
     body: str,
     draft: bool = True,
     timeout_seconds: float = 20.0,
+    client: httpx.Client | None = None,
 ) -> str | None:
     """Creates a PR/MR via native REST API for GitHub, GitLab, or Forgejo when a token is set.
 
     Returns the created PR/MR web URL, or None if no matching provider token is configured.
     """
     remote = parse_git_remote(remote_url)
-    headers = _resolve_provider_headers(remote.provider)
+    headers = _resolve_provider_headers(remote.provider, remote)
     if headers is None:
         return None
 
+    encoded_path = _encode_repo_slug_segments(remote.repo_slug)
     if remote.provider == "github":
-        url = f"{remote.api_base_url}/repos/{remote.repo_slug}/pulls"
+        url = f"{remote.api_base_url}/repos/{encoded_path}/pulls"
         payload: dict[str, object] = {
             "title": title,
             "head": head_branch,
@@ -130,7 +195,9 @@ def create_pull_request_via_rest(
             "body": body,
             "draft": draft,
         }
-        return str(_post_vcs_json(url, headers, payload, timeout_seconds)["html_url"])
+        return str(
+            _post_vcs_json(url, headers, payload, timeout_seconds, client=client)["html_url"]
+        )
 
     if remote.provider == "gitlab":
         encoded_slug = quote(remote.repo_slug, safe="")
@@ -142,9 +209,9 @@ def create_pull_request_via_rest(
             "title": mr_title,
             "description": body,
         }
-        return str(_post_vcs_json(url, headers, payload, timeout_seconds)["web_url"])
+        return str(_post_vcs_json(url, headers, payload, timeout_seconds, client=client)["web_url"])
 
-    url = f"{remote.api_base_url}/repos/{remote.repo_slug}/pulls"
+    url = f"{remote.api_base_url}/repos/{encoded_path}/pulls"
     pr_title = f"WIP: {title}" if draft and not title.startswith("WIP:") else title
     payload = {
         "title": pr_title,
@@ -152,7 +219,7 @@ def create_pull_request_via_rest(
         "base": base_branch,
         "body": body,
     }
-    return str(_post_vcs_json(url, headers, payload, timeout_seconds)["html_url"])
+    return str(_post_vcs_json(url, headers, payload, timeout_seconds, client=client)["html_url"])
 
 
 def create_issue_via_rest(
@@ -162,6 +229,7 @@ def create_issue_via_rest(
     body: str,
     labels: list[str] | None = None,
     timeout_seconds: float = 20.0,
+    client: httpx.Client | None = None,
 ) -> int | None:
     """Creates an issue via GitHub, GitLab, or Forgejo REST API when a matching token is set."""
     if "://" in remote_or_slug or ":" in remote_or_slug:
@@ -174,7 +242,7 @@ def create_issue_via_rest(
             api_base_url=os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
         )
 
-    headers = _resolve_provider_headers(remote.provider)
+    headers = _resolve_provider_headers(remote.provider, remote)
     if headers is None:
         return None
 
@@ -184,10 +252,13 @@ def create_issue_via_rest(
         payload: dict[str, object] = {"title": title, "description": body}
         if labels:
             payload["labels"] = ",".join(labels)
-        return int(str(_post_vcs_json(url, headers, payload, timeout_seconds)["iid"]))
+        return int(
+            str(_post_vcs_json(url, headers, payload, timeout_seconds, client=client)["iid"])
+        )
 
-    url = f"{remote.api_base_url}/repos/{remote.repo_slug}/issues"
+    encoded_path = _encode_repo_slug_segments(remote.repo_slug)
+    url = f"{remote.api_base_url}/repos/{encoded_path}/issues"
     payload = {"title": title, "body": body}
     if labels:
         payload["labels"] = labels
-    return int(str(_post_vcs_json(url, headers, payload, timeout_seconds)["number"]))
+    return int(str(_post_vcs_json(url, headers, payload, timeout_seconds, client=client)["number"]))

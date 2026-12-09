@@ -7,9 +7,23 @@ from pathlib import Path
 from typing import Any
 
 from batuta.polyglot_utils import strip_c_style_comments
-from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.security import resolve_repo_path
+from batuta.vcs.git_safe import safe_git_env, safe_host_git_cmd
 
-_IGNORED_PARTS = {".venv", "venv", "__pycache__", ".git", "node_modules", ".pytest_cache"}
+_IGNORED_PARTS = {
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".git",
+    "node_modules",
+    ".pytest_cache",
+    "dist",
+    "build",
+    "target",
+    ".batuta",
+    ".mypy_cache",
+    ".ruff_cache",
+}
 _POLYGLOT_EXTS = {".ts", ".tsx", ".js", ".jsx", ".rs", ".go"}
 
 
@@ -84,13 +98,24 @@ class RepoContextExtractor:
 
         prioritized: list[str] = []
         seen: set[str] = set()
+        # Pass 1: always include explicit target files first
         for rel in files:
             norm = rel.replace("\\", "/")
-            if norm in target_set or Path(norm).parent in sibling_dirs:
+            if norm in target_set and norm not in seen:
                 prioritized.append(norm)
                 seen.add(norm)
                 if len(prioritized) >= limit:
                     return prioritized
+
+        # Pass 2: include sibling files (capped at half remaining budget so other dirs stay visible)
+        sibling_cap = min(limit, len(prioritized) + max(1, (limit - len(prioritized)) // 2))
+        for rel in files:
+            norm = rel.replace("\\", "/")
+            if norm not in seen and Path(norm).parent in sibling_dirs:
+                prioritized.append(norm)
+                seen.add(norm)
+                if len(prioritized) >= sibling_cap:
+                    break
 
         # Round-robin across parent directories so late alphabetical dirs are never starved
         by_dir: dict[str, list[str]] = defaultdict(list)
@@ -125,18 +150,24 @@ class RepoContextExtractor:
     ) -> list[str]:
         all_files: list[str] = []
         if (root / ".git").exists():
-            proc = subprocess.run(
-                safe_host_git_cmd(root, "ls-files"),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                all_files = [
-                    line.strip().replace("\\", "/")
-                    for line in proc.stdout.splitlines()
-                    if line.strip() and not _IGNORED_PARTS.intersection(Path(line.strip()).parts)
-                ]
+            try:
+                proc = subprocess.run(
+                    safe_host_git_cmd(root, "ls-files"),
+                    capture_output=True,
+                    text=True,
+                    env=safe_git_env(),
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    all_files = [
+                        line.strip().replace("\\", "/")
+                        for line in proc.stdout.splitlines()
+                        if line.strip()
+                        and not _IGNORED_PARTS.intersection(Path(line.strip()).parts)
+                    ]
+            except (OSError, subprocess.TimeoutExpired):
+                all_files = []
 
         if not all_files:
             for dirpath, dirnames, filenames in os.walk(root):
@@ -240,12 +271,22 @@ class RepoContextExtractor:
                     )
 
                 slices: list[str] = []
+                per_file_cap = max(
+                    400,
+                    min(
+                        self.max_file_chars,
+                        (self.max_total_chars // 2) // max(1, len(target_files)),
+                    ),
+                )
                 for tf in target_files:
-                    full = root / tf
+                    try:
+                        full = resolve_repo_path(root, tf)
+                    except ValueError:
+                        continue
                     if full.is_file():
                         content = full.read_text(encoding="utf-8", errors="replace")
-                        if len(content) > self.max_file_chars:
-                            content = content[: self.max_file_chars] + "\n... [FILE TRUNCATED]"
+                        if len(content) > per_file_cap:
+                            content = content[:per_file_cap] + "\n... [FILE TRUNCATED]"
                         slices.append(f"### {tf}\n```\n{content}\n```")
                 if slices:
                     slices_section = "## Target File Slices\n" + "\n\n".join(slices)

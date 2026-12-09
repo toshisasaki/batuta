@@ -60,11 +60,15 @@ async def read_bounded_http_request(
     if len(req_line) > max_request_line_bytes:
         raise HttpRequestLimitError(414, "Request line exceeds maximum length")
 
-    parts = req_line.decode("latin-1").strip().split(" ")
-    if len(parts) < 2:
+    parts = req_line.decode("latin-1").rstrip("\r\n").split(" ")
+    if len(parts) != 3:
         raise HttpRequestLimitError(400, "Malformed HTTP request line")
-    method = parts[0].upper()
-    raw_target = parts[1]
+    method, raw_target, http_version = parts
+    if not method.isascii() or not method.isalpha():
+        raise HttpRequestLimitError(400, "Malformed HTTP method")
+    method = method.upper()
+    if http_version not in ("HTTP/1.0", "HTTP/1.1"):
+        raise HttpRequestLimitError(400, "Unsupported or malformed HTTP version")
 
     headers: dict[str, str] = {}
     header_count = 0
@@ -82,26 +86,37 @@ async def read_bounded_http_request(
             raise HttpRequestLimitError(431, "Too many HTTP headers")
         if len(line) > max_header_line_bytes:
             raise HttpRequestLimitError(431, "HTTP header line exceeds maximum length")
-        decoded = line.decode("latin-1").strip()
-        if ":" not in decoded:
+        decoded = line.decode("latin-1").rstrip("\r\n")
+        if not decoded or decoded[0] in (" ", "\t") or ":" not in decoded:
             raise HttpRequestLimitError(400, "Malformed HTTP header line")
         k, v = decoded.split(":", 1)
-        key = k.strip().lower()
+        if k != k.strip() or any(ch.isspace() for ch in k):
+            raise HttpRequestLimitError(400, "Whitespace in HTTP header field name")
+        key = k.lower()
         val = v.strip()
         if not key:
             raise HttpRequestLimitError(400, "Empty HTTP header name")
         if key == "content-length" and "content-length" in headers:
             raise HttpRequestLimitError(400, "Duplicate Content-Length header")
+        if key == "transfer-encoding" and "transfer-encoding" in headers:
+            raise HttpRequestLimitError(400, "Duplicate Transfer-Encoding header")
+        if key == "host" and "host" in headers:
+            raise HttpRequestLimitError(400, "Duplicate Host header")
         if key == "cookie" and "cookie" in headers:
             headers[key] = f"{headers[key]}; {val}"
         else:
             headers[key] = val
 
-    transfer_encoding = headers.get("transfer-encoding", "").strip().lower()
-    if transfer_encoding and transfer_encoding != "identity":
-        raise HttpRequestLimitError(
-            501, "Transfer-Encoding is not supported; supply Content-Length"
-        )
+    if "transfer-encoding" in headers:
+        if "content-length" in headers:
+            raise HttpRequestLimitError(
+                400, "Conflicting Transfer-Encoding and Content-Length headers"
+            )
+        transfer_encoding = headers["transfer-encoding"].strip().lower()
+        if transfer_encoding and transfer_encoding != "identity":
+            raise HttpRequestLimitError(
+                501, "Transfer-Encoding is not supported; supply Content-Length"
+            )
 
     raw_len = headers.get("content-length", "0").strip() or "0"
     if not raw_len.isascii() or not raw_len.isdigit():

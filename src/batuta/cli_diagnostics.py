@@ -915,6 +915,39 @@ def _collect_postgres_pending_interrupts(
         return []
 
 
+async def acollect_pending_interrupts_detailed(
+    repo_path: str | Path = ".",
+    *,
+    checkpoints_db: str = ".batuta/checkpoints.db",
+    postgres_dsn: str | None = None,
+    thread_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Async version of collect_pending_interrupts_detailed safe inside running event loops."""
+    repo = Path(repo_path).resolve()
+    effective_dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+    pending: list[dict[str, Any]] = []
+    if effective_dsn:
+        pending.extend(
+            await _acollect_postgres_pending_interrupts(effective_dsn, include_details=True)
+        )
+    else:
+        cp_path = Path(checkpoints_db)
+        if not cp_path.is_absolute():
+            cp_path = repo / cp_path
+        if cp_path.exists():
+            from batuta.graph.sqlite_checkpointer import SqliteCheckpointSaver
+
+            saver = SqliteCheckpointSaver(cp_path)
+            for tid in saver.list_thread_ids():
+                if thread_id and tid != thread_id:
+                    continue
+                tup = saver.get_tuple({"configurable": {"thread_id": tid}})
+                pending.extend(_extract_interrupts_from_tuple(tid, tup, include_details=True))
+    if thread_id:
+        pending = [p for p in pending if p.get("thread_id") == thread_id]
+    return pending
+
+
 def collect_pending_interrupts_detailed(
     repo_path: str | Path = ".",
     *,
@@ -1132,13 +1165,23 @@ def run_status(
     b_path = _rel(backlog_db)
     effective_dsn = postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
     use_pg = bool(effective_dsn)
-    tickets = (
-        create_backlog_store(b_path, postgres_dsn=effective_dsn).list_tickets(limit=50)
+    backlog_store = (
+        create_backlog_store(b_path, postgres_dsn=effective_dsn)
         if (use_pg or b_path.exists())
-        else []
+        else None
     )
-    track_a = [t for t in tickets if t.track == "TRACK_A_FEATURE"]
-    track_b = [t for t in tickets if t.track == "TRACK_B_BUG"]
+    tickets = backlog_store.list_tickets(limit=50) if backlog_store is not None else []
+    track_counts = (
+        backlog_store.count_by_track()
+        if (backlog_store is not None and hasattr(backlog_store, "count_by_track"))
+        else {}
+    )
+    track_a_count = track_counts.get(
+        "TRACK_A_FEATURE", sum(1 for t in tickets if t.track == "TRACK_A_FEATURE")
+    )
+    track_b_count = track_counts.get(
+        "TRACK_B_BUG", sum(1 for t in tickets if t.track == "TRACK_B_BUG")
+    )
     queued = [t for t in tickets if t.status in ("QUEUED", "PAUSED_PREEMPTED", "IN_PROGRESS")]
 
     # Pending HITL threads from Postgres or SQLite checkpoints
@@ -1187,8 +1230,8 @@ def run_status(
         "repo": str(repo),
         "pending_interrupts": pending_interrupts,
         "backlog": {
-            "track_a_count": len(track_a),
-            "track_b_count": len(track_b),
+            "track_a_count": track_a_count,
+            "track_b_count": track_b_count,
             "top_items": [
                 {
                     "ticket_id": t.ticket_id,

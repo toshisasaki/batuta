@@ -3,12 +3,13 @@ set -euo pipefail
 
 EXTRAS=""
 USE_EDITABLE=0
+MODE_COUNT=0
 
 for arg in "$@"; do
     case "$arg" in
-        --postgres) EXTRAS="[postgres]" ;;
-        --all)      EXTRAS="[all]" ;;
-        --dev)      EXTRAS="[dev,postgres]"; USE_EDITABLE=1 ;;
+        --postgres) EXTRAS="[postgres]"; MODE_COUNT=$((MODE_COUNT + 1)) ;;
+        --all)      EXTRAS="[all]"; MODE_COUNT=$((MODE_COUNT + 1)) ;;
+        --dev)      EXTRAS="[dev,postgres]"; USE_EDITABLE=1; MODE_COUNT=$((MODE_COUNT + 1)) ;;
         -h|--help)
             echo "Usage: ./bootstrap.sh [--postgres | --all | --dev]"
             echo "  Installs Batuta using uv, pipx, or a local .venv."
@@ -20,6 +21,11 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+if [ "$MODE_COUNT" -gt 1 ]; then
+    echo "Error: Pass at most one of --postgres, --all, or --dev." >&2
+    exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="${SCRIPT_DIR}${EXTRAS}"
@@ -38,11 +44,17 @@ else
         echo "Error: python3 (>=3.11) is required." >&2
         exit 1
     fi
+    if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+        echo "Error: Python >= 3.11 is required (found $("$PYTHON_BIN" --version 2>&1))." >&2
+        exit 1
+    fi
     VENV_DIR="${SCRIPT_DIR}/.venv"
     if [ ! -d "$VENV_DIR" ]; then
         "$PYTHON_BIN" -m venv "$VENV_DIR"
     fi
-    "${VENV_DIR}/bin/pip" install --upgrade pip >/dev/null
+    if [ "${BATUTA_UPGRADE_PIP:-0}" = "1" ]; then
+        "${VENV_DIR}/bin/pip" install --upgrade pip >/dev/null
+    fi
     if [ "$USE_EDITABLE" -eq 1 ]; then
         "${VENV_DIR}/bin/pip" install -e "${TARGET}"
     else

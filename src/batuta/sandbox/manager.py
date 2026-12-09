@@ -4,17 +4,19 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
 from batuta.defaults import resolve_config_path
-from batuta.vcs.git_safe import safe_host_git_cmd
+from batuta.security import validate_cli_arg
+from batuta.vcs.git_safe import SAFE_GIT_CONFIG_FLAGS, safe_git_env, safe_host_git_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,20 @@ _STRIPPED_ENV_PATTERNS = (
     "*API_KEY*",
     "*SECRET*",
     "*TOKEN*",
+    "*PASSWORD*",
+    "*PASSWD*",
+    "*CREDENTIAL*",
+    "*DATABASE_URL*",
+    "*POSTGRES_DSN*",
+    "*_DSN",
+    "AWS_*",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "KUBECONFIG",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GIT_ASKPASS",
+    "NPM_CONFIG__AUTH*",
+    "PYPI_*",
 )
 
 
@@ -63,22 +79,40 @@ class SandboxManager:
     """Pluggable Ephemeral Sandbox Manager supporting Docker (runc/runsc) and Arapuca (VM/Process)."""
 
     def __init__(
-        self, config_path: str | Path = "config/sandbox.yaml", dry_run: bool = False
+        self,
+        config_path: str | Path = "config/sandbox.yaml",
+        dry_run: bool = False,
+        proxy: Any | None = None,
     ) -> None:
         resolved = resolve_config_path(config_path, "sandbox.yaml")
         self.config = yaml.safe_load(resolved.read_text(encoding="utf-8"))
         self.default_driver: DriverKind = self.config.get("default_driver", "docker")
         self.dry_run = dry_run
+        self._proxy = proxy
         self._active_sessions: dict[str, SandboxSession] = {}
         self._cached_docker_runtime: str | None = None
 
+    def set_proxy(self, proxy: Any | None) -> None:
+        """Attaches a ModelGatewayProxy so destroy() revokes session bearer tokens."""
+        self._proxy = proxy
+
+    def get_session(self, session_id: str) -> SandboxSession:
+        """Returns the active SandboxSession for session_id (raises KeyError if absent)."""
+        return self._active_sessions[session_id]
+
     @staticmethod
-    def sanitize_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-        """Strips host API keys, tokens, secrets, and ARAPUCA_* vars before sandbox execution."""
+    def sanitize_env(
+        extra_env: dict[str, str] | None = None,
+        extra_strip_patterns: tuple[str, ...] | list[str] | None = None,
+    ) -> dict[str, str]:
+        """Strips host API keys, tokens, secrets, DB URLs, and SSH/cloud creds before sandbox exec."""
+        patterns = list(_STRIPPED_ENV_PATTERNS)
+        if extra_strip_patterns:
+            patterns.extend(str(p).upper() for p in extra_strip_patterns if p)
         clean: dict[str, str] = {}
         for key, value in os.environ.items():
             upper = key.upper()
-            if any(fnmatch.fnmatch(upper, pat) for pat in _STRIPPED_ENV_PATTERNS):
+            if any(fnmatch.fnmatch(upper, pat) for pat in patterns):
                 continue
             clean[key] = value
         if extra_env:
@@ -141,30 +175,44 @@ class SandboxManager:
         branch_name: str,
         ticket_id: str,
     ) -> str:
-        base_dir = Path("/tmp/opencode/batuta-workspaces")
-        if base_dir.parent.exists():
-            base_dir.mkdir(parents=True, exist_ok=True)
-            ws_path = str(base_dir / f"{ticket_id}-{uuid.uuid4().hex[:8]}")
-        else:
-            ws_path = tempfile.mkdtemp(prefix=f"batuta-ws-{ticket_id}-")
+        safe_ticket = re.sub(r"[^a-zA-Z0-9_.-]+", "-", ticket_id).strip(".-") or "ticket"
+        safe_repo = validate_cli_arg(repo_url, name="repo_url")
+        safe_base = validate_cli_arg(base_branch, name="base_branch")
+        safe_branch = validate_cli_arg(branch_name, name="branch_name")
 
+        ws_path = tempfile.mkdtemp(prefix=f"batuta-ws-{safe_ticket[:40]}-")
+        if os.name == "posix":
+            os.chmod(ws_path, 0o700)
+
+        git_env = safe_git_env()
         clone_cmd = [
             "git",
+            *SAFE_GIT_CONFIG_FLAGS,
             "clone",
             "--branch",
-            base_branch,
+            safe_base,
             "--single-branch",
-            repo_url,
+            "--",
+            safe_repo,
             ws_path,
         ]
-        proc = subprocess.run(clone_cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            clone_cmd,
+            capture_output=True,
+            text=True,
+            env=git_env,
+            timeout=120,
+            check=False,
+        )
         if proc.returncode != 0:
             # Fallback if repo_url has no matching branch or is a bare/default repo
             shutil.rmtree(ws_path, ignore_errors=True)
             fallback_proc = subprocess.run(
-                ["git", "clone", repo_url, ws_path],
+                ["git", *SAFE_GIT_CONFIG_FLAGS, "clone", "--", safe_repo, ws_path],
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=120,
                 check=False,
             )
             if fallback_proc.returncode != 0:
@@ -175,9 +223,11 @@ class SandboxManager:
 
         try:
             subprocess.run(
-                safe_host_git_cmd(ws_path, "checkout", "-B", branch_name),
+                safe_host_git_cmd(ws_path, "checkout", "-B", safe_branch),
                 capture_output=True,
                 text=True,
+                env=git_env,
+                timeout=30,
                 check=True,
             )
             self._align_workspace_permissions(ws_path)
@@ -207,19 +257,39 @@ class SandboxManager:
         if uid_s == str(os.getuid()):
             return
         root = Path(ws_path)
+        # Prefer POSIX ACLs (setfacl) so the workspace stays 0700 to other host users
+        if shutil.which("setfacl"):
+            acl_proc = subprocess.run(
+                ["setfacl", "-R", "-m", f"u:{uid_s}:rwX", str(root)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if acl_proc.returncode == 0:
+                if (root / ".git").exists():
+                    subprocess.run(
+                        ["setfacl", "-R", "-m", f"u:{uid_s}:rX", str(root / ".git")],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                return
+        # Fallback when setfacl is unavailable: keep parent traversal minimal while permitting UID
         try:
-            os.chmod(root, 0o777)
+            os.chmod(root, 0o775)
             for dirpath, dirnames, filenames in os.walk(root):
                 if ".git" in dirnames:
                     dirnames.remove(".git")
                 for dname in dirnames:
                     p = Path(dirpath) / dname
                     if not p.is_symlink():
-                        os.chmod(p, p.stat().st_mode | 0o777)
+                        os.chmod(p, p.stat().st_mode | 0o775)
                 for fname in filenames:
                     p = Path(dirpath) / fname
                     if not p.is_symlink():
-                        os.chmod(p, p.stat().st_mode | 0o666)
+                        os.chmod(p, p.stat().st_mode | 0o664)
         except OSError:
             pass
 
@@ -299,8 +369,10 @@ class SandboxManager:
             if session.proxy_socket_dir:
                 docker_cmd.extend(["-v", f"{session.proxy_socket_dir}:/run/batuta:rw"])
             if env:
-                for k, v in env.items():
-                    docker_cmd.extend(["-e", f"{k}={v}"])
+                for k in env:
+                    # Pass variable name only so Docker reads from sanitized subprocess env
+                    # without exposing secret bearer tokens in host /proc/<pid>/cmdline.
+                    docker_cmd.extend(["-e", k])
             docker_cmd.append(driver_cfg["image"])
             docker_cmd.extend(cmd)
             return docker_cmd
@@ -361,11 +433,9 @@ class SandboxManager:
             return CommandResult(command=[], exit_code=0, stdout="", stderr="")
 
         run_cmd = self.build_command(session, ["sleep", "infinity"], env=env)
-        # Replace one-shot "--rm" with detached "-d"
-        if "--rm" in run_cmd:
-            run_cmd[run_cmd.index("--rm")] = "-d"
-        else:
-            run_cmd.insert(2, "-d")
+        # Keep --rm alongside -d so crashed hosts do not leak stopped containers permanently
+        run_cmd.insert(2, "-d")
+        run_cmd.insert(3, "--label=batuta.managed=true")
 
         if self.dry_run:
             session.container_running = True
@@ -405,47 +475,67 @@ class SandboxManager:
     ) -> CommandResult:
         session = self._active_sessions[session_id]
         engine = resolve_container_runtime_binary()
+        driver_cfg = self.config["drivers"][session.driver]
+        timeout = timeout_seconds or int(
+            driver_cfg.get("resources", {}).get("timeout_seconds", 600)
+        )
         if session.driver == "docker" and session.container_running:
             wrapped_cmd = [engine, "exec"]
             if env:
-                for k, v in env.items():
-                    wrapped_cmd.extend(["-e", f"{k}={v}"])
+                for k in env:
+                    wrapped_cmd.extend(["-e", k])
             wrapped_cmd.append(session.sandbox_id)
+            if not self.dry_run:
+                wrapped_cmd.extend(["timeout", "-k", "5", str(timeout)])
             wrapped_cmd.extend(cmd)
         else:
             wrapped_cmd = self.build_command(session, cmd, env=env)
         if self.dry_run:
             return CommandResult(command=wrapped_cmd, exit_code=0, stdout="DRY_RUN_OK", stderr="")
 
-        driver_cfg = self.config["drivers"][session.driver]
-        timeout = timeout_seconds or int(
-            driver_cfg.get("resources", {}).get("timeout_seconds", 600)
-        )
-        sanitized_env = self.sanitize_env(env)
+        extra_strip = driver_cfg.get("strip_env")
+        sanitized_env = self.sanitize_env(env, extra_strip_patterns=extra_strip)
 
+        proc_handle: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc_handle = subprocess.Popen(
                 wrapped_cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 env=sanitized_env,
-                check=False,
+                start_new_session=(os.name == "posix"),
             )
+            stdout, stderr = proc_handle.communicate(timeout=timeout)
             return CommandResult(
                 command=wrapped_cmd,
-                exit_code=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                exit_code=proc_handle.returncode,
+                stdout=stdout,
+                stderr=stderr,
             )
         except subprocess.TimeoutExpired:
-            if session.driver == "docker" and not session.container_running:
+            if proc_handle is not None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc_handle.pid, signal.SIGKILL)
+                    else:
+                        proc_handle.kill()
+                except OSError:
+                    pass
+                try:
+                    proc_handle.communicate(timeout=5)
+                except Exception:
+                    pass
+            if session.driver == "docker":
+                # Always force-remove container on timeout to kill orphaned in-container procs
                 subprocess.run(
                     [engine, "rm", "-f", session.sandbox_id],
                     capture_output=True,
                     text=True,
+                    timeout=15,
                     check=False,
                 )
+                session.container_running = False
             return CommandResult(
                 command=wrapped_cmd,
                 exit_code=124,
@@ -455,6 +545,11 @@ class SandboxManager:
 
     def destroy(self, session_id: str, cleanup_workspace: bool = True) -> None:
         session = self._active_sessions.pop(session_id, None)
+        if self._proxy is not None:
+            try:
+                self._proxy.clear_session(session_id)
+            except Exception:
+                pass
         if session is None:
             return
         if session.container_running and not self.dry_run and session.driver == "docker":
@@ -462,6 +557,7 @@ class SandboxManager:
                 [resolve_container_runtime_binary(), "rm", "-f", session.sandbox_id],
                 capture_output=True,
                 text=True,
+                timeout=15,
                 check=False,
             )
         if cleanup_workspace and session.ephemeral_workspace and session.workspace_path:

@@ -111,8 +111,7 @@ class VerificationGateRunner:
             if any(pat.search(line) for pat in _SIGNAL_LINE_PATTERNS):
                 signal_lines.append(line)
 
-        chosen = signal_lines if signal_lines else non_noise[-max_lines:]
-        chosen = chosen[:max_lines]
+        chosen = signal_lines[-max_lines:] if signal_lines else non_noise[-max_lines:]
         summary = "\n".join(chosen).strip()
         if len(summary) > max_chars:
             summary = summary[: max_chars - 3] + "..."
@@ -146,20 +145,31 @@ class VerificationGateRunner:
             else VerificationGateRunner._detect_toolchain_for_task(task, workspace_path)
         )
 
+        def _safe_split(cmds: list[str]) -> list[list[str]]:
+            out: list[list[str]] = []
+            for c in cmds:
+                try:
+                    parts = shlex.split(c)
+                except ValueError:
+                    continue
+                if parts:
+                    out.append(parts)
+            return out
+
         if gate == "BUILD":
             build_cmds = task.get("build_commands") or []
             if build_cmds:
-                return [shlex.split(c) for c in build_cmds]
+                return _safe_split(build_cmds)
             if detected is not None:
-                return [shlex.split(c) for c in detected["build_commands"]]
+                return _safe_split(detected["build_commands"])
             return [["python", "-m", "compileall", "-q", "."]]
 
         if gate == "LINTER":
             lint_cmds = task.get("lint_commands") or []
             if lint_cmds:
-                return [shlex.split(c) for c in lint_cmds]
+                return _safe_split(lint_cmds)
             if detected is not None:
-                return [shlex.split(c) for c in detected["lint_commands"]]
+                return _safe_split(detected["lint_commands"])
             return [["ruff", "check", "."]]
 
         if gate == "GITLEAKS_SECRETS":
@@ -183,14 +193,14 @@ class VerificationGateRunner:
                 )
                 test_cmds = list(dict.fromkeys([*test_cmds, *safe_plan_cmds]))
             if test_cmds:
-                return [shlex.split(c) for c in test_cmds]
+                return _safe_split(test_cmds)
             if detected is not None:
-                return [shlex.split(c) for c in detected["test_commands"]]
+                return _safe_split(detected["test_commands"])
             return [["pytest", "-q"]]
 
         if gate == "INTEGRATION_TESTS":
             integ_cmds = task.get("integration_test_commands") or []
-            return [shlex.split(c) for c in integ_cmds]
+            return _safe_split(integ_cmds)
 
         raise ValueError(f"Unsupported gate: {gate}")
 
@@ -205,14 +215,25 @@ class VerificationGateRunner:
         results: list[GateCheckResult] = []
         diagnostics: list[str] = []
         secrets_leaked = False
+        build_failed = False
 
         for gate in MANDATORY_GATE_SEQUENCE:
-            res = executor(gate)
+            if build_failed and gate in ("UNIT_TESTS", "INTEGRATION_TESTS"):
+                res = GateCheckResult(
+                    gate_name=gate,
+                    passed=False,
+                    exit_code=1,
+                    concise_error_summary="Skipped because BUILD gate failed.",
+                )
+            else:
+                res = executor(gate)
             results.append(res)
             if not res.passed:
                 diagnostics.append(f"[{gate}] (exit {res.exit_code}): {res.concise_error_summary}")
                 if gate == "GITLEAKS_SECRETS":
                     secrets_leaked = True
+                if gate == "BUILD":
+                    build_failed = True
 
         overall_passed = all(r.passed for r in results)
 
@@ -253,7 +274,7 @@ class VerificationGateRunner:
         model_registry: ModelRegistry,
         test_plan: dict[str, Any] | None = None,
     ) -> VerificationReport:
-        session = sandbox_manager._active_sessions[session_id]
+        session = sandbox_manager.get_session(session_id)
         candidates = model_registry.get_candidates(1)
         primary_r1 = candidates[0]
         model_routing = ModelBindingMetadata(

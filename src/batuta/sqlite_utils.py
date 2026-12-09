@@ -26,6 +26,10 @@ def sqlite_connection(
         timeout=timeout,
         isolation_level=None if immediate else "DEFERRED",
     )
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute(f"PRAGMA busy_timeout={int(max(1, timeout * 1000))}")
     if row_factory is not None:
         conn.row_factory = row_factory
     try:

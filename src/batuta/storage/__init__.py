@@ -32,7 +32,13 @@ def _import_pg_attr(name: str) -> Any:
     try:
         mod = importlib.import_module("batuta.storage.postgres_backends")
     except ModuleNotFoundError as exc:
-        raise RuntimeError(_POSTGRES_EXTRA_HINT) from exc
+        missing = (exc.name or "").split(".")[0]
+        msg = str(exc)
+        if missing in {"psycopg", "psycopg_pool", "langgraph"} or any(
+            pkg in msg for pkg in ("psycopg", "langgraph")
+        ):
+            raise RuntimeError(_POSTGRES_EXTRA_HINT) from exc
+        raise
     return getattr(mod, name)
 
 

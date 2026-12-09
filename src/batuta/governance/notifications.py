@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel
 
 from batuta.governance.config import NotificationsConfig
+from batuta.security import allow_insecure_outbound_env, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,10 @@ class InterruptNotifier:
     def _get_client(self) -> httpx.Client:
         with self._lock:
             if self._client is None or self._client.is_closed:
-                self._client = httpx.Client(timeout=float(self.config.timeout_seconds))
+                self._client = httpx.Client(
+                    timeout=float(self.config.timeout_seconds),
+                    follow_redirects=False,
+                )
             return self._client
 
     def close(self) -> None:
@@ -96,12 +100,21 @@ class InterruptNotifier:
                 headers["X-Batuta-Signature-256"] = sig
 
             if self.config.webhook_urls or self.config.ntfy_topic_url:
+                allow_insecure = (
+                    allow_insecure_outbound_env("BATUTA_ALLOW_INSECURE_WEBHOOKS")
+                    or allow_insecure_outbound_env()
+                )
                 try:
                     client = self._get_client()
                     for url in self.config.webhook_urls:
                         webhooks_attempted += 1
                         try:
-                            resp = client.post(url, content=raw_body, headers=headers)
+                            safe_url = validate_outbound_url(
+                                url,
+                                allow_http=allow_insecure,
+                                allow_private_ips=allow_insecure,
+                            )
+                            resp = client.post(safe_url, content=raw_body, headers=headers)
                             if not resp.is_success:
                                 logger.warning(
                                     "HITL webhook returned HTTP %d (%s): %s",
@@ -115,8 +128,13 @@ class InterruptNotifier:
                     if self.config.ntfy_topic_url:
                         priority = "urgent" if risk_level in ("CRITICAL", "HIGH") else "default"
                         try:
-                            resp = client.post(
+                            safe_ntfy = validate_outbound_url(
                                 self.config.ntfy_topic_url,
+                                allow_http=allow_insecure,
+                                allow_private_ips=allow_insecure,
+                            )
+                            resp = client.post(
+                                safe_ntfy,
                                 content=f"[{risk_level}] {ticket_id}: {trigger_reason}".encode(),
                                 headers={
                                     "Title": f"Batuta HITL: {ticket_id}",
@@ -152,8 +170,10 @@ class InterruptNotifier:
             webhook_targets_attempted=webhooks_attempted,
             ntfy_dispatched=ntfy_sent,
         )
-        self._recent.append(record)
+        with self._lock:
+            self._recent.append(record)
         return record
 
     def list_recent_notifications(self) -> list[InterruptAlertRecord]:
-        return list(self._recent)
+        with self._lock:
+            return list(self._recent)

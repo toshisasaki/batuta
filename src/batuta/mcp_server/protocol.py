@@ -138,11 +138,12 @@ def _format_resource_result(uri: str, data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _format_prompt_result(formatted_summary: str) -> dict[str, Any]:
+    # MCP PromptMessage.role strictly permits "user" | "assistant" (not "system")
     return {
         "description": "Batuta HITL Interrupt Review Prompt",
         "messages": [
             {
-                "role": "system",
+                "role": "assistant",
                 "content": {"type": "text", "text": MCP_BRIDGE_SYSTEM_PROMPT},
             },
             {
@@ -163,6 +164,10 @@ class McpJsonRpcHandler:
     def _validate_request(request: Any) -> tuple[Any, str, dict[str, Any]] | dict[str, Any] | None:
         if not isinstance(request, dict):
             return _rpc_err(None, -32600, "Invalid Request: JSON-RPC payload must be an object")
+        if request.get("jsonrpc") not in (None, "2.0"):
+            return _rpc_err(
+                request.get("id"), -32600, "Invalid Request: jsonrpc version must be '2.0'"
+            )
         method = str(request.get("method") or "")
         if not method:
             return _rpc_err(request.get("id"), -32600, "Invalid Request: missing method")
@@ -326,20 +331,20 @@ def build_fastmcp_server(service: BatutaControlService) -> Any:
     server = FastMCP("batuta-mcp-control")
 
     @server.tool()
-    def list_pending_approvals() -> dict[str, Any]:
-        return service.call_tool("list_pending_approvals", {})
+    async def list_pending_approvals() -> dict[str, Any]:
+        return await service.acall_tool("list_pending_approvals", {})
 
     @server.tool()
-    def get_interrupt_context(thread_id: str, modality: str = "cli") -> dict[str, Any]:
-        return service.call_tool(
+    async def get_interrupt_context(thread_id: str, modality: str = "cli") -> dict[str, Any]:
+        return await service.acall_tool(
             "get_interrupt_context", {"thread_id": thread_id, "modality": modality}
         )
 
     @server.tool()
-    def submit_human_decision(
+    async def submit_human_decision(
         thread_id: str, action: str, reviewer_identity: str, feedback: str | None = None
     ) -> dict[str, Any]:
-        return service.call_tool(
+        return await service.acall_tool(
             "submit_human_decision",
             {
                 "thread_id": thread_id,
@@ -350,10 +355,10 @@ def build_fastmcp_server(service: BatutaControlService) -> Any:
         )
 
     @server.tool()
-    def inject_priority_feature(
+    async def inject_priority_feature(
         title: str, spec: str, target_files: list[str], priority: int = 90
     ) -> dict[str, Any]:
-        return service.call_tool(
+        return await service.acall_tool(
             "inject_priority_feature",
             {
                 "title": title,
@@ -364,15 +369,15 @@ def build_fastmcp_server(service: BatutaControlService) -> Any:
         )
 
     @server.tool()
-    def pause_or_preempt_worker(thread_id: str | None = None) -> dict[str, Any]:
+    async def pause_or_preempt_worker(thread_id: str | None = None) -> dict[str, Any]:
         args: dict[str, Any] = {"thread_id": thread_id} if thread_id is not None else {}
-        return service.call_tool("pause_or_preempt_worker", args)
+        return await service.acall_tool("pause_or_preempt_worker", args)
 
     @server.tool()
-    def review_knowledge_entry(
+    async def review_knowledge_entry(
         entry_id: str, action: str, reviewer_identity: str
     ) -> dict[str, Any]:
-        return service.call_tool(
+        return await service.acall_tool(
             "review_knowledge_entry",
             {
                 "entry_id": entry_id,
@@ -380,5 +385,30 @@ def build_fastmcp_server(service: BatutaControlService) -> Any:
                 "reviewer_identity": reviewer_identity,
             },
         )
+
+    @server.resource("backlog://queue/summary")
+    async def backlog_summary_resource() -> str:
+        return json.dumps(await service.aread_resource("backlog://queue/summary"))
+
+    @server.resource("knowledge://store/status")
+    async def knowledge_status_resource() -> str:
+        return json.dumps(await service.aread_resource("knowledge://store/status"))
+
+    @server.resource("telemetry://metrics/dashboard")
+    async def telemetry_dashboard_resource() -> str:
+        return json.dumps(await service.aread_resource("telemetry://metrics/dashboard"))
+
+    @server.resource("workflow://tickets/{ticket_id}/audit-bundle")
+    async def ticket_audit_bundle_resource(ticket_id: str) -> str:
+        return json.dumps(
+            await service.aread_resource(f"workflow://tickets/{ticket_id}/audit-bundle")
+        )
+
+    @server.prompt()
+    async def present_hitl_interrupt(thread_id: str, modality: str = "cli") -> str:
+        ctx = await service.acall_tool(
+            "get_interrupt_context", {"thread_id": thread_id, "modality": modality}
+        )
+        return f"{MCP_BRIDGE_SYSTEM_PROMPT}\n\n{ctx['formatted_summary']}"
 
     return server

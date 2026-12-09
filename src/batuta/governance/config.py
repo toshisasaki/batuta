@@ -27,7 +27,13 @@ class HitlPoliciesConfig(BaseModel):
             "poetry.lock",
             "uv.lock",
             "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "go.mod",
+            "go.sum",
             "Cargo.toml",
+            "Cargo.lock",
             "Dockerfile",
             "docker/Dockerfile.sandbox",
         ]

@@ -31,7 +31,7 @@ def test_horizontal_failover_on_primary_timeout():
     registry = ModelRegistry("config/models.yaml")
 
     def flaky_caller(endpoint: ModelEndpointConfig) -> str:
-        if endpoint.model == "qwen2.5-coder-7b":
+        if endpoint.model == "qwen2.5-coder:7b":
             raise TimeoutError("Simulated primary endpoint timeout")
         return f"OK:{endpoint.model}"
 

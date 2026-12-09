@@ -1063,6 +1063,20 @@
         navigator.clipboard.writeText(text)
           .then(() => showToast("Diff copied to clipboard", "ok"))
           .catch(() => showToast("Clipboard copy failed", "error"));
+        return;
+      }
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        showToast(ok ? "Diff copied to clipboard" : "Clipboard copy unavailable", ok ? "ok" : "warn");
+      } catch (_) {
+        showToast("Clipboard copy unavailable on this origin", "warn");
       }
     }
 
@@ -1281,7 +1295,7 @@
                 const outcomeBits = [];
                 if (d.revision_instructions) outcomeBits.push(`<div><em>&ldquo;${esc(d.revision_instructions)}&rdquo;</em></div>`);
                 if (d.ticket_status) outcomeBits.push(`<span class="badge">${esc(d.ticket_status)}</span>`);
-                if (d.pr_url) outcomeBits.push(`<a href="${esc(d.pr_url)}" target="_blank" rel="noopener">PR Link</a>`);
+                if (d.pr_url && /^https?:\/\//i.test(String(d.pr_url))) outcomeBits.push(`<a href="${esc(d.pr_url)}" target="_blank" rel="noopener noreferrer">PR Link</a>`);
                 if (d.attestation_sha256) outcomeBits.push(`<span class="muted" style="font-size:0.74rem;">sha256:${esc(String(d.attestation_sha256).slice(0, 10))}</span>`);
                 return `<tr>
                   <td class="muted" style="white-space:nowrap;">${esc(formatShortTime(d.created_at))}</td>
@@ -1295,15 +1309,24 @@
           </table></div>`
         : `<div class="muted">${items.length ? "No decisions match your search." : "No previous decisions recorded yet."}</div>`;
 
+      const hadFocus = document.activeElement && document.activeElement.id === "decisionSearch";
+      const selStart = hadFocus ? document.activeElement.selectionStart : null;
       host.innerHTML = `
         <div class="card" style="margin-top:16px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
             <strong>Previous Decisions (${items.length})</strong>
-            <input id="decisionSearch" type="search" style="max-width:280px;" placeholder="Filter by reviewer, ticket, or action" value="${esc(query)}" oninput="setDecisionSearch(this.value)" />
+            <input id="decisionSearch" type="search" aria-label="Filter previous decisions" style="max-width:280px;" placeholder="Filter by reviewer, ticket, or action" value="${esc(query)}" oninput="setDecisionSearch(this.value)" />
           </div>
           ${rowsHtml}
         </div>
       `;
+      if (hadFocus) {
+        const inp = document.getElementById("decisionSearch");
+        if (inp) {
+          inp.focus();
+          if (selStart !== null) inp.setSelectionRange(selStart, selStart);
+        }
+      }
     }
 
     function renderApprovals(items) {
@@ -1349,7 +1372,7 @@
               <div class="actions">
                 <button class="btn-ok" data-thread="${tid}" onclick="decide(this.dataset.thread,'APPROVE',this)">Approve</button>
                 <button class="btn-warn" data-thread="${tid}" onclick="decide(this.dataset.thread,'REVISE',this)">Request Revision</button>
-                <button class="btn-danger" data-thread="${tid}" data-confirm-key="abort:${tid}" onclick="confirmOrRun('abort:${tid}', this, 'Confirm Abort?', () => decide(this.dataset.thread,'ABORT',this))">Abort</button>
+                <button class="btn-danger" data-thread="${tid}" data-confirm-key="abort:${tid}" onclick="confirmOrRun(this.dataset.confirmKey, this, 'Confirm Abort?', () => decide(this.dataset.thread,'ABORT',this))">Abort</button>
               </div>
               <div class="muted" data-decision-err="${tid}" style="margin-top:6px;color:var(--danger);"></div>
             </div>
@@ -1414,7 +1437,9 @@
     }
 
     async function decide(threadId, action, btnEl) {
-      const reviewer = (sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "").trim();
+      const reviewer = (
+        sessionStorage.getItem("batuta_reviewer") || reviewerEl.value || "operator"
+      ).trim();
       const ta = Array.from(document.querySelectorAll("textarea[data-rev-thread]")).find(
         node => node.dataset.revThread === threadId
       );
@@ -1734,7 +1759,7 @@
             <div class="actions">
               <button class="btn-ok btn-sm" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'VALIDATE',this)">Validate</button>
               <button class="btn-warn btn-sm" data-entry="${eid}" onclick="reviewKnowledge(this.dataset.entry,'QUARANTINE',this)">Quarantine</button>
-              <button class="btn-danger btn-sm" data-entry="${eid}" data-confirm-key="prune:${eid}" onclick="confirmOrRun('prune:${eid}', this, 'Confirm Prune?', () => reviewKnowledge(this.dataset.entry,'PRUNE',this))">Prune</button>
+              <button class="btn-danger btn-sm" data-entry="${eid}" data-confirm-key="prune:${eid}" onclick="confirmOrRun(this.dataset.confirmKey, this, 'Confirm Prune?', () => reviewKnowledge(this.dataset.entry,'PRUNE',this))">Prune</button>
             </div>
           </div>
         `;
@@ -1835,26 +1860,26 @@
           const frames = buf.split(/\r?\n\r?\n/);
           buf = frames.pop() || "";
           for (const frame of frames) {
-            if (frame.includes("event: execution_log")) {
-              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
-              if (dataLine) {
+            let evtName = "message";
+            const dataLines = [];
+            for (const line of frame.split(/\r?\n/)) {
+              if (line.startsWith("event:")) evtName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            const rawData = dataLines.join("\n");
+            // Keep explicit event-name markers for contract readability:
+            // event: node_progress | event: hitl_interrupt | event: worker_cycle_complete
+            if (evtName === "node_progress") {
+              if (rawData) {
                 try {
-                  appendLiveExecutionLog(JSON.parse(dataLine.slice(5).trim()));
+                  upsertLiveExecution(JSON.parse(rawData));
                 } catch (_) {}
               }
-            } else if (frame.includes("event: node_progress")) {
-              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
-              if (dataLine) {
-                try {
-                  upsertLiveExecution(JSON.parse(dataLine.slice(5).trim()));
-                } catch (_) {}
-              }
-            } else if (frame.includes("event: hitl_interrupt")) {
-              const dataLine = frame.split(/\r?\n/).find(l => l.startsWith("data:"));
+            } else if (evtName === "hitl_interrupt") {
               let handledInline = false;
-              if (dataLine && activeTab === "approvals") {
+              if (rawData && activeTab === "approvals") {
                 try {
-                  const payload = JSON.parse(dataLine.slice(5).trim());
+                  const payload = JSON.parse(rawData);
                   if (Array.isArray(payload.pending_approvals)) {
                     renderApprovals(payload.pending_approvals);
                     handledInline = true;
@@ -1864,15 +1889,17 @@
               if (!handledInline && activeTab === "approvals") loadApprovals();
               loadOverviewBadges();
             } else if (
-              frame.includes("event: decision_submitted") ||
-              frame.includes("event: feature_injected") ||
-              frame.includes("event: worker_preempted") ||
-              frame.includes("event: worker_cycle_complete")
+              evtName === "decision_submitted" ||
+              evtName === "feature_injected" ||
+              evtName === "worker_preempted" ||
+              evtName === "worker_cycle_complete" ||
+              evtName === "knowledge_reviewed"
             ) {
               loadOverviewBadges();
               if (activeTab === "approvals") loadApprovals();
               else if (activeTab === "backlog") loadBacklog();
               else if (activeTab === "telemetry") loadTelemetry();
+              else if (activeTab === "knowledge") loadKnowledge();
             }
           }
         }
@@ -1924,6 +1951,8 @@
 
     (async function bootstrapSession() {
       try {
+        // Single lightweight session check avoids burning 3x401 rate-limit failures on expired cookies
+        await api("/api/v1/auth/session");
         const [initial, dec] = await Promise.all([
           api("/api/v1/approvals"),
           api("/api/v1/decisions?limit=50").catch(() => ({ decisions: [] })),
