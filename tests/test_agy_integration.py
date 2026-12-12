@@ -121,7 +121,8 @@ def _write_local_agy_models_yaml(
             "kill_grace_seconds": 5,
             "max_retries": max_retries,
             "retry_backoff_seconds": 0.0,
-            "max_concurrent_calls": 2,
+            "max_concurrent_calls": 1,
+            "cooldown_seconds": 0.0,
             "max_internal_subagents": 3,
             "permission_mode": permission_mode,
             "use_sandbox": True,
@@ -333,6 +334,7 @@ def test_agy_runner_timeout_kills_process_group_and_retries(tmp_path: Path, monk
             kill_grace_seconds=2,
             max_retries=2,
             retry_backoff_seconds=0.0,
+            cooldown_seconds=0.0,
             log_dir=str(tmp_path / "logs"),
         )
     )
@@ -362,6 +364,7 @@ def test_agy_runner_fail_fast_on_auth_and_break_on_repeated_error(tmp_path: Path
         AgyRuntimeConfig(
             max_retries=3,
             retry_backoff_seconds=0.0,
+            cooldown_seconds=0.0,
             log_dir=str(tmp_path / "logs"),
         )
     )
@@ -386,6 +389,7 @@ def test_agy_runner_fail_fast_on_auth_and_break_on_repeated_error(tmp_path: Path
         AgyRuntimeConfig(
             max_retries=4,
             retry_backoff_seconds=0.0,
+            cooldown_seconds=0.0,
             log_dir=str(tmp_path / "logs"),
         )
     )
@@ -419,6 +423,7 @@ def test_agy_runner_concurrency_semaphore(tmp_path: Path, monkeypatch):
         AgyRuntimeConfig(
             max_concurrent_calls=2,
             max_retries=0,
+            cooldown_seconds=0.0,
             log_dir=str(tmp_path / "logs"),
         )
     )

@@ -43,6 +43,15 @@ _AUTH_ERROR_MARKERS = (
     "invalid credentials",
     "unauthorized",
 )
+_FORBIDDEN_ERROR_MARKERS = (
+    "403",
+    "forbidden",
+    "permission_denied",
+    "account suspended",
+    "access suspended",
+    "terms of service",
+    "terms of use",
+)
 _QUOTA_ERROR_MARKERS = (
     "quota",
     "rate limit",
@@ -78,6 +87,83 @@ class AgyComplianceError(ValueError):
     """Raised when an invocation would violate Antigravity Terms of Use Section 6 guardrails."""
 
 
+class AgyTurnGuard:
+    """Thread-safe sequential cooldown, per-ticket/daily turn caps, and failure breaker for `agy`."""
+
+    def __init__(self, config: AgyRuntimeConfig) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self._last_turn_ended_mono: float | None = None
+        self._ticket_turns: dict[str, int] = {}
+        self._daily_turn_timestamps: list[float] = []
+        self._consecutive_errors: int = 0
+        self._halted_reason: str | None = None
+
+    def _prune_daily_locked(self, now_wall: float) -> None:
+        cutoff = now_wall - 86400.0
+        self._daily_turn_timestamps = [ts for ts in self._daily_turn_timestamps if ts >= cutoff]
+
+    def reset_halt(self) -> None:
+        with self._lock:
+            self._consecutive_errors = 0
+            self._halted_reason = None
+
+    def check_and_reserve_turn(self, ticket_id: str | None = None) -> float:
+        """Validates turn/daily/consecutive-error caps and returns cooldown sleep seconds needed."""
+        from batuta.governance.circuit_breaker import CircuitBreakerTrippedError
+
+        tid = ticket_id or "global"
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._lock:
+            if self._halted_reason is not None:
+                raise AgyCliError(
+                    f"Local agy runner halted to protect account standing: {self._halted_reason}",
+                    error_kind="halted",
+                    returncode=1,
+                )
+            self._prune_daily_locked(now_wall)
+            if len(self._daily_turn_timestamps) >= self.config.max_daily_turns:
+                raise CircuitBreakerTrippedError(
+                    ticket_id=tid,
+                    reason="MAX_DAILY_AGY_TURNS",
+                    observed_value=float(len(self._daily_turn_timestamps)),
+                    limit_value=float(self.config.max_daily_turns),
+                )
+            ticket_count = self._ticket_turns.get(tid, 0)
+            if ticket_id and ticket_count >= self.config.max_turns_per_ticket:
+                raise CircuitBreakerTrippedError(
+                    ticket_id=tid,
+                    reason="MAX_AGY_TURNS",
+                    observed_value=float(ticket_count),
+                    limit_value=float(self.config.max_turns_per_ticket),
+                )
+            wait_s = 0.0
+            if self._last_turn_ended_mono is not None and self.config.cooldown_seconds > 0:
+                elapsed = now_mono - self._last_turn_ended_mono
+                if elapsed < self.config.cooldown_seconds:
+                    wait_s = self.config.cooldown_seconds - elapsed
+            self._daily_turn_timestamps.append(now_wall)
+            if ticket_id:
+                self._ticket_turns[tid] = ticket_count + 1
+            return wait_s
+
+    def record_turn_outcome(self, *, ok: bool, error_kind: str = "", detail: str = "") -> None:
+        with self._lock:
+            self._last_turn_ended_mono = time.monotonic()
+            if ok:
+                self._consecutive_errors = 0
+                return
+            if error_kind in ("forbidden", "auth_expired", "quota_exhausted"):
+                self._halted_reason = f"{error_kind}: {detail[:200]}"
+                return
+            self._consecutive_errors += 1
+            if self._consecutive_errors >= self.config.max_consecutive_errors:
+                self._halted_reason = (
+                    f"{self._consecutive_errors} consecutive agy errors (last: {error_kind})"
+                )
+
+
 class AgyRuntimeConfig(BaseModel):
     """Runtime settings governing local Antigravity CLI (`agy`) headless subagent invocations."""
 
@@ -87,7 +173,11 @@ class AgyRuntimeConfig(BaseModel):
     kill_grace_seconds: int = Field(default=15, ge=1)
     max_retries: int = Field(default=2, ge=0, le=5)
     retry_backoff_seconds: float = Field(default=5.0, ge=0.0)
-    max_concurrent_calls: int = Field(default=2, ge=1, le=16)
+    max_concurrent_calls: int = Field(default=1, ge=1, le=4)
+    cooldown_seconds: float = Field(default=2.0, ge=0.0, le=60.0)
+    max_turns_per_ticket: int = Field(default=12, ge=1, le=50)
+    max_daily_turns: int = Field(default=100, ge=1, le=1000)
+    max_consecutive_errors: int = Field(default=3, ge=1, le=10)
     max_internal_subagents: int = Field(default=3, ge=1, le=10)
     permission_mode: AgyPermissionMode = "accept-edits"
     use_sandbox: bool = True
@@ -152,8 +242,17 @@ def validate_agy_single_user_deployment(
     postgres_dsn: str | None = None,
     require_signed_reviewer_tokens: bool = False,
     webhooks_configured: bool = False,
+    concurrency: int | None = None,
 ) -> None:
-    """Enforces Antigravity ToS Section 6(c): local `agy` entitlements cannot be shared/pooled."""
+    """Enforces Antigravity ToS Section 6(c) and sequential consumer-account usage."""
+    if concurrency is not None and int(concurrency) > 1:
+        raise AgyComplianceError(
+            f"Refusing to run `batuta {command}` with --concurrency={concurrency} while local "
+            "`agy` / `agy acp` is enabled. Consumer Antigravity subscriptions must run "
+            "sequentially (concurrency=1) to avoid hammering the backend. Omit --concurrency "
+            "(defaults to 1), or authenticate with a pay-as-you-go GEMINI_API_KEY / API provider "
+            "for parallel worker pools."
+        )
     if host is not None and host.strip().lower() not in _LOOPBACK_HOSTS:
         raise AgyComplianceError(
             f"Refusing to run `batuta {command}` on non-loopback host '{host}' with local "
@@ -455,6 +554,8 @@ def _classify_agy_failure(
     if timed_out or returncode in (124, 137):
         return "timeout", None
     combined = f"{stderr}\n{log_tail}".lower()
+    if any(marker in combined for marker in _FORBIDDEN_ERROR_MARKERS):
+        return "forbidden", 403
     if any(marker in combined for marker in _AUTH_ERROR_MARKERS):
         return "auth_expired", 401
     if any(marker in combined for marker in _QUOTA_ERROR_MARKERS):
@@ -599,6 +700,7 @@ class AgyCliRunner:
 
     def __init__(self, config: AgyRuntimeConfig | None = None) -> None:
         self.config = config or AgyRuntimeConfig()
+        self.turn_guard = AgyTurnGuard(self.config)
 
     @staticmethod
     def _validate_workspace_dir(cwd: Path) -> Path:
@@ -625,6 +727,7 @@ class AgyCliRunner:
         agent: str | None,
         json_schema_path: Path | None,
         label: str,
+        ticket_id: str | None = None,
     ) -> AgyTurnResult:
         workspace = self._validate_workspace_dir(cwd)
         binary = binary_override or self.config.binary
@@ -652,6 +755,9 @@ class AgyCliRunner:
         os_timeout = timeout_seconds + self.config.kill_grace_seconds
         sem = _get_sync_semaphore(self.config.max_concurrent_calls)
         with sem:
+            wait_s = self.turn_guard.check_and_reserve_turn(ticket_id=ticket_id)
+            if wait_s > 0:
+                time.sleep(wait_s)
             proc: subprocess.Popen[str] | None = None
             timed_out = False
             try:
@@ -678,6 +784,9 @@ class AgyCliRunner:
                     stdout, stderr = "", ""
                 returncode = 124
             except OSError as exc:
+                self.turn_guard.record_turn_outcome(
+                    ok=False, error_kind="missing_binary", detail=str(exc)
+                )
                 raise AgyCliError(
                     f"Failed to launch `{binary}`: {exc}",
                     error_kind="missing_binary",
@@ -685,13 +794,21 @@ class AgyCliRunner:
                     log_file=str(log_file),
                 ) from exc
 
-        return self._validate_turn_output(
-            returncode=returncode,
-            timed_out=timed_out,
-            stdout=stdout,
-            stderr=stderr,
-            log_file=log_file,
-        )
+            try:
+                res = self._validate_turn_output(
+                    returncode=returncode,
+                    timed_out=timed_out,
+                    stdout=stdout,
+                    stderr=stderr,
+                    log_file=log_file,
+                )
+            except AgyCliError as exc:
+                self.turn_guard.record_turn_outcome(
+                    ok=False, error_kind=exc.error_kind, detail=exc.signature_detail
+                )
+                raise
+            self.turn_guard.record_turn_outcome(ok=True)
+            return res
 
     async def _run_once_async(
         self,
@@ -707,6 +824,7 @@ class AgyCliRunner:
         agent: str | None,
         json_schema_path: Path | None,
         label: str,
+        ticket_id: str | None = None,
     ) -> AgyTurnResult:
         workspace = self._validate_workspace_dir(cwd)
         binary = binary_override or self.config.binary
@@ -735,6 +853,9 @@ class AgyCliRunner:
         sem = _get_sync_semaphore(self.config.max_concurrent_calls)
         await asyncio.to_thread(sem.acquire)
         try:
+            wait_s = self.turn_guard.check_and_reserve_turn(ticket_id=ticket_id)
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
             proc: asyncio.subprocess.Process | None = None
             timed_out = False
             try:
@@ -767,22 +888,33 @@ class AgyCliRunner:
                     stdout, stderr = "", ""
                 returncode = 124
             except OSError as exc:
+                self.turn_guard.record_turn_outcome(
+                    ok=False, error_kind="missing_binary", detail=str(exc)
+                )
                 raise AgyCliError(
                     f"Failed to launch `{binary}`: {exc}",
                     error_kind="missing_binary",
                     returncode=127,
                     log_file=str(log_file),
                 ) from exc
+
+            try:
+                res = self._validate_turn_output(
+                    returncode=returncode,
+                    timed_out=timed_out,
+                    stdout=stdout,
+                    stderr=stderr,
+                    log_file=log_file,
+                )
+            except AgyCliError as exc:
+                self.turn_guard.record_turn_outcome(
+                    ok=False, error_kind=exc.error_kind, detail=exc.signature_detail
+                )
+                raise
+            self.turn_guard.record_turn_outcome(ok=True)
+            return res
         finally:
             sem.release()
-
-        return self._validate_turn_output(
-            returncode=returncode,
-            timed_out=timed_out,
-            stdout=stdout,
-            stderr=stderr,
-            log_file=log_file,
-        )
 
     @staticmethod
     def _validate_turn_output(
@@ -872,6 +1004,9 @@ class AgyCliRunner:
         return exc.error_kind in (
             "missing_binary",
             "auth_expired",
+            "forbidden",
+            "quota_exhausted",
+            "halted",
             "invalid_model",
             "invalid_workspace",
         )
@@ -890,6 +1025,7 @@ class AgyCliRunner:
         agent: str | None = None,
         json_schema_path: Path | None = None,
         label: str = "turn",
+        ticket_id: str | None = None,
     ) -> AgyTurnResult:
         """Runs a bounded `agy` headless subagent turn in an existing workspace directory."""
         effective_timeout = timeout_seconds or (
@@ -915,6 +1051,7 @@ class AgyCliRunner:
                     agent=agent,
                     json_schema_path=json_schema_path,
                     label=f"{label}-a{attempt}",
+                    ticket_id=ticket_id,
                 )
             except AgyCliError as exc:
                 last_err = exc
@@ -947,6 +1084,7 @@ class AgyCliRunner:
         agent: str | None = None,
         json_schema_path: Path | None = None,
         label: str = "turn",
+        ticket_id: str | None = None,
     ) -> AgyTurnResult:
         """Async version of `run_turn` with non-blocking subprocess execution and group kill."""
         effective_timeout = timeout_seconds or (
@@ -972,6 +1110,7 @@ class AgyCliRunner:
                     agent=agent,
                     json_schema_path=json_schema_path,
                     label=f"{label}-a{attempt}",
+                    ticket_id=ticket_id,
                 )
             except AgyCliError as exc:
                 last_err = exc
@@ -1002,6 +1141,7 @@ class AgyCliRunner:
         timeout_seconds: int | None = None,
         binary_override: str | None = None,
         json_schema: dict[str, Any] | None = None,
+        ticket_id: str | None = None,
     ) -> AgyTurnResult:
         """Delegates a read-only planning/review subagent turn in an existing repository workspace."""
         workspace = self._validate_workspace_dir(Path(workspace_path))
@@ -1038,6 +1178,7 @@ class AgyCliRunner:
                 agent=configured_agent,
                 json_schema_path=schema_file,
                 label=agent_name or "subagent",
+                ticket_id=ticket_id,
             )
         finally:
             if schema_file is not None:

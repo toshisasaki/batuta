@@ -1083,6 +1083,16 @@ class WorkflowNodes:
             sandbox_id, ws_path, ws_ephemeral = self._provision_fresh_sandbox(state)
         assert sandbox_id is not None
 
+        should_cancel_fn = (
+            self.deps.preemption_coordinator.should_preempt_track_b
+            if (
+                self.flags.enable_preemption
+                and state.get("track") == "TRACK_B_BUG"
+                and self.deps.preemption_coordinator is not None
+            )
+            else None
+        )
+
         try:
             if self.circuit_breaker is not None:
                 self.circuit_breaker.check_before_step(task["ticket_id"])
@@ -1104,6 +1114,7 @@ class WorkflowNodes:
                     implementation_spec=state.get("implementation_spec"),
                     test_plan=state.get("test_plan"),
                     thread_id=state["thread_id"],
+                    should_cancel=should_cancel_fn,
                 )
         except CircuitBreakerTrippedError as exc:
             return self._trip_breaker(

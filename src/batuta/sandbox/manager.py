@@ -8,6 +8,7 @@ import signal
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -91,6 +92,12 @@ class SandboxManager:
         self._proxy = proxy
         self._active_sessions: dict[str, SandboxSession] = {}
         self._cached_docker_runtime: str | None = None
+        self._destroy_hooks: list[Callable[[str], None]] = []
+
+    def register_destroy_hook(self, hook: Callable[[str], None]) -> None:
+        """Registers an idempotent callback invoked when a sandbox session is destroyed."""
+        if hook not in self._destroy_hooks:
+            self._destroy_hooks.append(hook)
 
     def set_proxy(self, proxy: Any | None) -> None:
         """Attaches a ModelGatewayProxy so destroy() revokes session bearer tokens."""
@@ -552,6 +559,11 @@ class SandboxManager:
         if self._proxy is not None:
             try:
                 self._proxy.clear_session(session_id)
+            except Exception:
+                pass
+        for hook in list(self._destroy_hooks):
+            try:
+                hook(session_id)
             except Exception:
                 pass
         if session is None:

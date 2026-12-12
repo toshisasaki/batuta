@@ -2,6 +2,7 @@ import logging
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -247,6 +248,8 @@ class HeadlessCodingHarness:
         implementation_spec: dict[str, Any] | None = None,
         test_plan: dict[str, Any] | None = None,
         thread_id: str | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> PatchExecutionResult:
         session = sandbox_manager.get_session(session_id)
         resolved_rank = model_registry.resolve_rank_for_agent(current_rank, "implementer_coder")
@@ -276,21 +279,22 @@ class HeadlessCodingHarness:
             driver=session.driver,
             dry_run=sandbox_manager.dry_run,
             custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
+            acp_config=sandbox_manager.config.get("acp"),
             primary_provider=primary_model.provider,
         )
         if (
             not sandbox_manager.dry_run
             and primary_model.provider == "agy_cli"
-            and active_adapter.name != "agy"
+            and active_adapter.name not in ("agy", "acp")
         ):
             raise RuntimeError(
                 f"Coding worker '{active_adapter.name}' cannot use local agy_cli endpoints "
                 "(Antigravity Terms of Use Section 6(b) prohibits repurposing `agy` as a raw "
                 "inference backend for external coding loops like aider or native_patch). "
-                "Set coding_worker='agy' or 'auto' instead."
+                "Set coding_worker='agy', 'acp', or 'auto' instead."
             )
 
-        host_direct_adapter = active_adapter.name in ("native_patch", "agy")
+        host_direct_adapter = active_adapter.name in ("native_patch", "agy", "acp")
         extra_env: dict[str, str] = {}
         if proxy is not None and not host_direct_adapter and primary_model.provider != "agy_cli":
             sandbox_manager.set_proxy(proxy)
@@ -344,6 +348,10 @@ class HeadlessCodingHarness:
             model_registry=model_registry,
             sandbox_manager=sandbox_manager,
             extra_env=extra_env,
+            attempt_number=attempt_number,
+            failure_diagnostics=list(failure_diagnostics or []),
+            on_progress=on_progress,
+            should_cancel=should_cancel,
         )
 
         before_git_meta = snapshot_git_metadata(session.workspace_path)

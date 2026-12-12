@@ -17,9 +17,18 @@ from batuta.gateway.model_registry import (
     ModelRegistry,
 )
 from batuta.gateway.structured_json import extract_json_object
+from batuta.governance.circuit_breaker import CircuitBreakerTrippedError
 from batuta.knowledge.schemas import CandidateInsight
 from batuta.sandbox.manager import DriverKind, SandboxManager
 from batuta.security import resolve_repo_path, validate_cli_arg
+from batuta.workers.acp_client import (
+    AcpConfig,
+    AcpSafetyPolicy,
+    AcpSessionPool,
+    AcpTurnResult,
+    get_default_acp_pool,
+    is_agy_acp_command,
+)
 
 _NATIVE_PATCH_SYSTEM_PROMPT = """You are Batuta's deterministic code patcher.
 Return ONLY a valid JSON object matching this schema:
@@ -54,6 +63,10 @@ class WorkerExecutionContext:
     model_registry: ModelRegistry
     sandbox_manager: SandboxManager
     extra_env: dict[str, str] = field(default_factory=dict)
+    attempt_number: int = 1
+    failure_diagnostics: list[str] = field(default_factory=list)
+    on_progress: Callable[[dict[str, Any]], None] | None = None
+    should_cancel: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -449,6 +462,7 @@ class AgyWorkerAdapter:
                 binary_override=binary,
                 agent=configured_agent,
                 label=f"code-{ctx.ticket_id}",
+                ticket_id=ctx.ticket_id,
             )
 
         try:
@@ -476,6 +490,8 @@ class AgyWorkerAdapter:
                 stderr=turn_res.stderr,
                 model_routing=routing,
             )
+        except CircuitBreakerTrippedError:
+            raise
         except Exception as exc:
             exit_code = exc.returncode if isinstance(exc, AgyCliError) else 1
             cause = exc.__cause__
@@ -505,6 +521,190 @@ class AgyWorkerAdapter:
                 adapter_name=self.name,
                 exit_code=exit_code or 1,
                 stderr=f"AgyWorkerAdapter failed: {exc}",
+                model_routing=fallback_routing,
+            )
+
+
+class AcpWorkerAdapter:
+    """Whole-task Agent Client Protocol (`agy acp` or compatible ACP) coding worker adapter.
+
+    Delegates complete coding goals over JSON-RPC 2.0 stdio while letting the ACP agent own its
+    native tool loop and session history across verification retry attempts.
+    """
+
+    name: str = "acp"
+
+    def __init__(
+        self,
+        acp_config: AcpConfig | dict[str, Any] | None = None,
+        *,
+        pool: AcpSessionPool | None = None,
+    ) -> None:
+        if isinstance(acp_config, AcpConfig):
+            self.config = acp_config
+        elif isinstance(acp_config, dict):
+            self.config = AcpConfig(**acp_config)
+        else:
+            self.config = AcpConfig()
+        self.pool = pool or get_default_acp_pool()
+
+    @staticmethod
+    def build_retry_prompt(
+        failure_diagnostics: list[str],
+        *,
+        target_files: list[str],
+    ) -> str:
+        scope_list = ", ".join(target_files) if target_files else "(repository target files)"
+        diag_lines = "\n".join(f"- {d}" for d in failure_diagnostics)
+        return (
+            "## Verification Failure Follow-Up\n"
+            "The previous patch failed automated verification. Fix the root causes without "
+            "weakening tests, staying strictly within target files "
+            f"({scope_list} plus corresponding tests):\n\n"
+            f"{diag_lines}\n\n"
+            "End with a concise summary of changes made."
+        )
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
+        if ctx.sandbox_manager.dry_run:
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout="DRY_RUN_ACP_OK",
+            )
+
+        ctx.model_registry._check_breaker()
+        agy_cfg = ctx.model_registry.agy_config
+        workspace = Path(ctx.workspace_path)
+        effective_cfg = self.config.model_copy()
+        if (
+            is_agy_acp_command(effective_cfg.command, agy_binary=agy_cfg.binary)
+            and agy_cfg.permission_mode in ("accept-edits", "auto")
+            and effective_cfg.session_mode == "accept-edits"
+            and agy_cfg.permission_mode != "accept-edits"
+        ):
+            effective_cfg.session_mode = agy_cfg.permission_mode
+        if (
+            is_agy_acp_command(effective_cfg.command, agy_binary=agy_cfg.binary)
+            and agy_cfg.permission_mode == "dangerously-skip-permissions"
+        ):
+            effective_cfg.dangerously_skip_permissions = True
+
+        # Reuse native ACP session history on retry attempts instead of re-sending full spec
+        warm_retry = (
+            effective_cfg.reuse_session_across_retries
+            and ctx.attempt_number > 1
+            and bool(ctx.failure_diagnostics)
+            and self.pool.has_warm_session(ctx.session_id, workspace)
+        )
+        if warm_retry:
+            turn_prompt = self.build_retry_prompt(
+                ctx.failure_diagnostics, target_files=ctx.target_files
+            )
+        else:
+            turn_prompt = AgyWorkerAdapter.build_guarded_prompt(
+                ctx.prompt,
+                target_files=ctx.target_files,
+                max_internal_subagents=agy_cfg.max_internal_subagents,
+            )
+
+        ctx.sandbox_manager.register_destroy_hook(self.pool.close_session)
+        safety_policy = AcpSafetyPolicy(
+            workspace_root=workspace,
+            allowed_target_files=ctx.target_files,
+        )
+        effective_rank = ctx.model_registry.resolve_rank_for_agent(
+            ctx.current_rank, "implementer_coder"
+        )
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
+        uses_agy_acp = is_agy_acp_command(effective_cfg.command, agy_binary=agy_cfg.binary)
+        turn_guard = ctx.model_registry.agy_runner.turn_guard if uses_agy_acp else None
+
+        def _invoke(endpoint: ModelEndpointConfig) -> AcpTurnResult:
+            model = endpoint.model if endpoint.provider == "agy_cli" else None
+            effort = endpoint.effort if endpoint.provider == "agy_cli" else None
+            configured_agent = agy_cfg.agent_map.get("implementer_coder") or None
+            return self.pool.run_turn(
+                sandbox_session_id=ctx.session_id,
+                workspace_path=workspace,
+                prompt=turn_prompt,
+                config=effective_cfg,
+                safety_policy=safety_policy,
+                model=model,
+                effort=effort,
+                agent=configured_agent,
+                ticket_id=ctx.ticket_id,
+                turn_guard=turn_guard,
+                on_progress=ctx.on_progress,
+                should_cancel=ctx.should_cancel,
+            )
+
+        try:
+            turn_res, routing = ctx.model_registry.invoke_with_failover(
+                requested_rank=effective_rank,
+                caller=_invoke,
+                escalated_from_rank=ctx.escalated_from_rank,
+                original_requested_rank=ctx.current_rank,
+                agent_name="implementer_coder",
+            )
+            ctx.model_registry.record_external_worker_telemetry(
+                prompt=turn_prompt,
+                response_text=turn_res.response_text,
+                usage=turn_res.usage,
+                metadata=routing,
+                agent_name="implementer_coder",
+                started_iso=started_iso,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                status="OK" if not turn_res.cancelled else "ERROR",
+                error_message="ACP session cancelled" if turn_res.cancelled else None,
+            )
+            if turn_res.cancelled:
+                return WorkerRunOutcome(
+                    adapter_name=self.name,
+                    exit_code=130,
+                    stdout=turn_res.response_text,
+                    stderr="ACP session cancelled (preempted or aborted)",
+                    model_routing=routing,
+                )
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout=turn_res.response_text,
+                stderr="",
+                model_routing=routing,
+            )
+        except CircuitBreakerTrippedError:
+            raise
+        except Exception as exc:
+            exit_code = exc.returncode if isinstance(exc, AgyCliError) else 1
+            cause = exc.__cause__
+            if isinstance(cause, AgyCliError) and cause.returncode:
+                exit_code = cause.returncode
+            fallback_routing = ModelBindingMetadata(
+                requested_rank=ctx.current_rank,
+                resolved_rank=effective_rank,
+                max_configured_rank=ctx.model_registry.max_rank,
+                resolved_provider=ctx.primary_model.provider,
+                resolved_model=ctx.primary_model.model,
+                fallback_index=0,
+                escalated_from_rank=ctx.escalated_from_rank,
+            )
+            ctx.model_registry.record_external_worker_telemetry(
+                prompt=turn_prompt,
+                response_text="",
+                usage={},
+                metadata=fallback_routing,
+                agent_name="implementer_coder",
+                started_iso=started_iso,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                status="ERROR",
+                error_message=str(exc)[:400],
+            )
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=exit_code or 1,
+                stderr=f"AcpWorkerAdapter failed: {exc}",
                 model_routing=fallback_routing,
             )
 
@@ -575,6 +775,7 @@ def resolve_coding_worker_adapter(
     driver: DriverKind = "docker",
     dry_run: bool = False,
     custom_cli_config: dict[str, Any] | None = None,
+    acp_config: dict[str, Any] | None = None,
     primary_provider: str | None = None,
 ) -> CodingWorkerAdapter:
     """Resolves the active CodingWorkerAdapter (auto: agy for agy_cli, aider/native_patch otherwise)."""
@@ -589,6 +790,9 @@ def resolve_coding_worker_adapter(
 
     if normalized == "agy":
         return AgyWorkerAdapter()
+
+    if normalized == "acp":
+        return AcpWorkerAdapter(acp_config=acp_config)
 
     if normalized == "aider":
         return AiderWorkerAdapter()

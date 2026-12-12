@@ -6,7 +6,14 @@ from typing import Literal
 from batuta.governance.config import CircuitBreakerConfig
 from batuta.telemetry.store import TelemetryStore
 
-BreakerReason = Literal["MAX_TOKENS", "MAX_COST_USD", "MAX_WALL_TIME", "MAX_DAILY_COST_USD"]
+BreakerReason = Literal[
+    "MAX_TOKENS",
+    "MAX_COST_USD",
+    "MAX_WALL_TIME",
+    "MAX_DAILY_COST_USD",
+    "MAX_AGY_TURNS",
+    "MAX_DAILY_AGY_TURNS",
+]
 
 
 class CircuitBreakerTrippedError(RuntimeError):

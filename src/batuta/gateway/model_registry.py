@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from batuta.defaults import resolve_config_path
 from batuta.gateway.agy_runner import (
+    AgyCliError,
     AgyCliRunner,
     AgyEffort,
     AgyPermissionMode,
@@ -304,6 +305,9 @@ class ModelRegistry:
             self.config.agy.planning_timeout_seconds,
         )
 
+        ctx = _TELEMETRY_CONTEXT.get()
+        active_ticket_id = ctx["ticket_id"] if ctx is not None else None
+
         def _call(endpoint: ModelEndpointConfig) -> AgyTurnResult:
             if endpoint.provider != "agy_cli":
                 raise RuntimeError(
@@ -320,6 +324,7 @@ class ModelRegistry:
                 timeout_seconds=timeout_s,
                 binary_override=endpoint.agy_binary,
                 json_schema=json_schema,
+                ticket_id=active_ticket_id,
             )
 
         turn_res, meta = self.invoke_with_failover(
@@ -718,7 +723,22 @@ class ModelRegistry:
                 )
             except (TypeError, ValueError):
                 raise
+            except AgyCliError as exc:
+                if exc.error_kind in ("forbidden", "auth_expired", "quota_exhausted", "halted"):
+                    raise
+                last_error = exc
+                self._on_failover_exception(
+                    endpoint=endpoint,
+                    reported_req_rank=reported_req_rank,
+                    resolved_rank=resolved_rank,
+                    fallback_index=idx,
+                    agent_name=agent_name,
+                    exc=exc,
+                )
+                continue
             except Exception as exc:
+                if type(exc).__name__ == "CircuitBreakerTrippedError":
+                    raise
                 last_error = exc
                 self._on_failover_exception(
                     endpoint=endpoint,
@@ -767,7 +787,22 @@ class ModelRegistry:
                 )
             except (TypeError, ValueError):
                 raise
+            except AgyCliError as exc:
+                if exc.error_kind in ("forbidden", "auth_expired", "quota_exhausted", "halted"):
+                    raise
+                last_error = exc
+                self._on_failover_exception(
+                    endpoint=endpoint,
+                    reported_req_rank=reported_req_rank,
+                    resolved_rank=resolved_rank,
+                    fallback_index=idx,
+                    agent_name=agent_name,
+                    exc=exc,
+                )
+                continue
             except Exception as exc:
+                if type(exc).__name__ == "CircuitBreakerTrippedError":
+                    raise
                 last_error = exc
                 captured_ctx = get_active_telemetry_context()
                 await asyncio.to_thread(

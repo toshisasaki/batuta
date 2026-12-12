@@ -91,13 +91,9 @@ class PostImplementationPeerReviewer:
             )
 
         git_diff = self.diff_validator.extract_workspace_diff(workspace_path)
-        sec_ctx = contextvars.copy_context()
-        qa_ctx = contextvars.copy_context()
-        pool = ThreadPoolExecutor(max_workers=2)
-        try:
-            sec_future = pool.submit(
-                sec_ctx.run,
-                self.security_auditor.audit_diff,
+        if self.model_registry.has_agy_cli:
+            # Keep local agy subagent calls strictly sequential on consumer subscriptions
+            audit_verdict = self.security_auditor.audit_diff(
                 ticket_id=ticket_id,
                 spec=spec,
                 test_plan=test_plan,
@@ -106,9 +102,7 @@ class PostImplementationPeerReviewer:
                 hydrated_context=hydrated_context,
                 workspace_path=workspace_path,
             )
-            qa_future = pool.submit(
-                qa_ctx.run,
-                self.qa_strategist.review_post_implementation_diff,
+            qa_verdict = self.qa_strategist.review_post_implementation_diff(
                 ticket_id=ticket_id,
                 spec=spec,
                 test_plan=test_plan,
@@ -117,13 +111,40 @@ class PostImplementationPeerReviewer:
                 hydrated_context=hydrated_context,
                 workspace_path=workspace_path,
             )
-            audit_verdict = sec_future.result()
-            qa_verdict = qa_future.result()
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
         else:
-            pool.shutdown(wait=True)
+            sec_ctx = contextvars.copy_context()
+            qa_ctx = contextvars.copy_context()
+            pool = ThreadPoolExecutor(max_workers=2)
+            try:
+                sec_future = pool.submit(
+                    sec_ctx.run,
+                    self.security_auditor.audit_diff,
+                    ticket_id=ticket_id,
+                    spec=spec,
+                    test_plan=test_plan,
+                    git_diff=git_diff,
+                    verification_report=verification_report,
+                    hydrated_context=hydrated_context,
+                    workspace_path=workspace_path,
+                )
+                qa_future = pool.submit(
+                    qa_ctx.run,
+                    self.qa_strategist.review_post_implementation_diff,
+                    ticket_id=ticket_id,
+                    spec=spec,
+                    test_plan=test_plan,
+                    git_diff=git_diff,
+                    verification_report=verification_report,
+                    hydrated_context=hydrated_context,
+                    workspace_path=workspace_path,
+                )
+                audit_verdict = sec_future.result()
+                qa_verdict = qa_future.result()
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         vetoed = audit_verdict.verdict == "REJECTED_VETO"
         approved = (

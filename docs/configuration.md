@@ -31,7 +31,11 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 | `agy.binary` | `str` | `"agy"` | Local Antigravity CLI executable name or path |
 | `agy.planning_timeout_seconds` | `int` | `180` | Per-turn timeout for workspace-aware read-only planning/review `agy --mode plan` subagents |
 | `agy.coding_timeout_seconds` | `int` | `600` | Per-turn timeout for bounded `AgyWorkerAdapter` coding subagents |
-| `agy.max_concurrent_calls` | `int` | `2` | Semaphore ceiling on concurrent `agy` subprocesses (protects account quota) |
+| `agy.max_concurrent_calls` | `int` | `1` | Sequential semaphore ceiling on concurrent `agy` subprocesses (keep `1` on consumer accounts) |
+| `agy.cooldown_seconds` | `float` | `2.0` | Minimum cooldown delay between sequential `agy` / `agy acp` turns |
+| `agy.max_turns_per_ticket` | `int` | `12` | Hard circuit-breaker cap on total `agy` turns per ticket |
+| `agy.max_daily_turns` | `int` | `100` | Rolling 24-hour cap on total `agy` turns for autonomous/unattended safety |
+| `agy.max_consecutive_errors` | `int` | `3` | Consecutive error threshold that halts further `agy` turns (403/auth/quota halt immediately) |
 | `agy.max_internal_subagents` | `int` | `3` | Prompt cap on internal subagents per `agy` turn |
 | `agy.permission_mode` | `enum` | `"accept-edits"` | Coding worker mode: `accept-edits` (with `--sandbox`), `auto`, or `dangerously-skip-permissions` (isolated VMs/containers only) |
 | `agy.use_sandbox` | `bool` | `true` | Passes `--sandbox` to `agy` unless `dangerously-skip-permissions` is active |
@@ -120,7 +124,13 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | :--- | :--- | :--- | :--- |
 | `default_driver` | `enum` | `docker` | Default sandbox backend: `docker`, `arapuca_vm`, or `arapuca_process` |
 | `gvisor_enabled` | `bool` | `true` | Attempt `--runtime=runsc` for Docker; falls back gracefully to host runtime if absent |
-| `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`agy` for `agy_cli` models, otherwise `aider` with `native_patch` fallback), `agy`, `aider`, `native_patch`, `custom_cli`, or plugin name |
+| `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`agy` for `agy_cli` models, otherwise `aider` with `native_patch` fallback), `agy`, `acp` (opt-in Agent Client Protocol stdio server such as `agy acp`), `aider`, `native_patch`, `custom_cli`, or plugin name |
+| `acp.command` | `list[str]` | `["agy", "acp"]` | ACP stdio server command; built-in tools stay enabled via `session/set_mode` (spoofing/endpoint/tool-stripping flags are blocked for `agy`) |
+| `acp.session_mode` | `enum` | `"accept-edits"` | Native ACP session mode (`accept-edits`, `auto`, or `default`) applied via `session/set_mode` |
+| `acp.use_sandbox` | `bool` | `true` | Passes `--sandbox` to `agy acp` unless `dangerously_skip_permissions: true` |
+| `acp.max_concurrent_calls` | `int` | `1` | Sequential turn semaphore (keep `1` on consumer accounts; use `GEMINI_API_KEY` for parallel workers) |
+| `acp.cooldown_seconds` | `float` | `2.0` | Inter-turn cooldown between sequential ACP turns |
+| `acp.reuse_session_across_retries` | `bool` | `true` | Reuses the warm ACP `sessionId` across verification retries so the ACP agent owns its session history |
 | `custom_worker_cli.command_template` | `list[str]` | `[]` | Template argv for `coding_worker: custom_cli` supporting `{prompt}`, `{model}`, `{provider}`, `{files}` |
 
 ### Replacing Aider with a Custom Coding CLI (`custom_cli`) or Plugin
@@ -380,9 +390,10 @@ Passed to `batuta run --task-file <path>`:
 | `OPENAI_API_KEY` | `ModelRegistry` | OpenAI API key (if referenced by `api_key_env`) |
 | `ANTHROPIC_API_KEY` | `ModelRegistry` | Anthropic API key (if referenced by `api_key_env`) |
 | `DEEPSEEK_API_KEY` | `ModelRegistry` | DeepSeek API key (default for `provider: deepseek`) |
-| `BATUTA_USE_LOCAL_AGY` | `cli` & `cli_diagnostics` | Set to `1` to delegate planning, coding, and review to local `agy` headless subagents (single-user local workstation only) |
+| `BATUTA_USE_LOCAL_AGY` | `cli` & `cli_diagnostics` | Set to `1` to delegate planning, coding, and review to local `agy` headless subagents (single-user sequential workstation only; use `GEMINI_API_KEY` for parallel fleets) |
 | `BATUTA_AGY_MODEL` | `cli` & `cli_diagnostics` | Optional single `agy` model override across all ranks (overrides rank-tiered model defaults) |
-| `BATUTA_AGY_PERMISSION_MODE` | `cli` & `cli_diagnostics` | Optional permission mode for `AgyWorkerAdapter`: `accept-edits` (default), `auto`, or `dangerously-skip-permissions` |
+| `BATUTA_AGY_CODING_MODE` | `cli` & `cli_diagnostics` | Optional coding worker override when using local `agy`: `agy` (default one-shot) or `acp` (opt-in `agy acp` stdio session) |
+| `BATUTA_AGY_PERMISSION_MODE` | `cli` & `cli_diagnostics` | Optional permission mode for `AgyWorkerAdapter` / `AcpWorkerAdapter`: `accept-edits` (default), `auto`, or `dangerously-skip-permissions` |
 | `BATUTA_AGY_BINARY` | `cli` & `cli_diagnostics` | Optional override for the local `agy` executable path |
 | `LITELLM_LOCAL_MODEL_COST_MAP` | `ModelRegistry` | Automatically defaulted to `"True"` to avoid network calls on import |
 | `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling pooled (`psycopg_pool`) `AsyncPostgresSaver`, `PostgresBacklogStore`, `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay |

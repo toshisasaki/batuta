@@ -85,19 +85,42 @@ def _truthy_env(name: str) -> bool:
 
 
 def _resolve_worker_mode(args: argparse.Namespace) -> str | None:
-    raw = os.environ.get("BATUTA_AGY_CODING_MODE")
+    raw = getattr(args, "agy_coding_worker", None) or os.environ.get("BATUTA_AGY_CODING_MODE")
     if raw and str(raw).strip():
         normalized = str(raw).strip().lower()
-        if normalized != "agy":
+        if normalized not in ("agy", "acp"):
             from batuta.gateway.agy_runner import AgyComplianceError
 
             raise AgyComplianceError(
-                f"Unsupported BATUTA_AGY_CODING_MODE='{raw}'. Only 'agy' (headless Antigravity "
-                "coding subagent) is permitted with local agy_cli under Antigravity Terms of Use "
-                "Section 6(b)."
+                f"Unsupported coding worker override '{raw}'. Only 'agy' (headless print "
+                "subagent) or 'acp' (Agent Client Protocol stdio server) is permitted with local "
+                "agy under Antigravity Terms of Use Section 6(b)."
             )
-        return "agy"
+        return normalized
     return None
+
+
+def _uses_agy_acp_worker(args: argparse.Namespace, registry: ModelRegistry) -> bool:
+    """Returns True when sandbox/CLI selects `coding_worker: acp` targeting local `agy acp`."""
+    import yaml
+
+    from batuta.defaults import resolve_config_path
+    from batuta.workers.acp_client import AcpConfig, is_agy_acp_command
+
+    sandbox_cfg_path = getattr(args, "sandbox_config", None)
+    sb_raw: dict[str, Any] = {}
+    if sandbox_cfg_path:
+        try:
+            resolved = resolve_config_path(sandbox_cfg_path, "sandbox.yaml")
+            sb_raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+        except Exception:
+            sb_raw = {}
+    worker_override = _resolve_worker_mode(args)
+    effective_worker = (worker_override or str(sb_raw.get("coding_worker") or "auto")).strip().lower()
+    if effective_worker != "acp":
+        return False
+    acp_cfg = AcpConfig(**(sb_raw.get("acp") or {}))
+    return is_agy_acp_command(acp_cfg.command, agy_binary=registry.agy_config.binary)
 
 
 def _has_configured_inbound_webhooks() -> bool:
@@ -153,13 +176,14 @@ def _load_model_registry(args: argparse.Namespace) -> ModelRegistry:
             registry.config.agy.binary = agy_binary
         registry._agy_runner = AgyCliRunner(registry.config.agy)
 
-    if registry.has_agy_cli:
+    if registry.has_agy_cli or _uses_agy_acp_worker(args, registry):
         effective_pg_dsn = getattr(args, "postgres_dsn", None) or os.environ.get(
             "BATUTA_POSTGRES_DSN"
         )
         validate_agy_single_user_deployment(
             command=str(getattr(args, "command", "run") or "run"),
             postgres_dsn=effective_pg_dsn,
+            concurrency=getattr(args, "concurrency", None),
         )
 
     return registry
@@ -351,6 +375,9 @@ async def _managed_workflow_runtime(
                     )
                     yield deps, graph, effective_gov
     finally:
+        from batuta.workers.acp_client import get_default_acp_pool
+
+        get_default_acp_pool().close_all()
         if deps is not None:
             _close_runtime_resources(deps.telemetry_store, deps.notifier)
         shutil.rmtree(socket_dir, ignore_errors=True)
@@ -708,9 +735,28 @@ async def _cmd_worker_once(args: argparse.Namespace) -> int:
 
 
 async def _cmd_worker(args: argparse.Namespace) -> int:
-    from batuta.backlog.scheduler import run_worker_loop
+    from batuta.backlog.scheduler import default_worker_concurrency, run_worker_loop
+    from batuta.gateway.agy_runner import AgyComplianceError, validate_agy_single_user_deployment
 
-    registry, gov_cfg, _, preemption, scheduler = _build_scheduler_stack(args)
+    try:
+        registry, gov_cfg, _, preemption, scheduler = _build_scheduler_stack(args)
+        uses_local_agy = registry.has_agy_cli or _uses_agy_acp_worker(args, registry)
+        if uses_local_agy:
+            effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+            validate_agy_single_user_deployment(
+                command="worker",
+                postgres_dsn=effective_pg_dsn,
+                concurrency=args.concurrency,
+            )
+    except AgyComplianceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    effective_concurrency = (
+        1
+        if (uses_local_agy and args.concurrency is None)
+        else (args.concurrency if args.concurrency is not None else default_worker_concurrency())
+    )
 
     def _emit_cycle(outcome: dict[str, Any]) -> None:
         print(json.dumps(_format_worker_cycle(outcome)), flush=True)
@@ -723,7 +769,7 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
             graph,
             poll_interval=args.poll_interval,
             max_cycles=args.max_cycles,
-            concurrency=args.concurrency,
+            concurrency=effective_concurrency,
             on_cycle_complete=_emit_cycle,
         )
         return 0
@@ -950,7 +996,8 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
 
     try:
         registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
-        if registry.has_agy_cli:
+        uses_local_agy = registry.has_agy_cli or _uses_agy_acp_worker(args, registry)
+        if uses_local_agy:
             effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
             validate_agy_single_user_deployment(
                 command="serve",
@@ -960,6 +1007,7 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
                     gov_cfg.control_server.require_signed_reviewer_tokens
                 ),
                 webhooks_configured=_has_configured_inbound_webhooks(),
+                concurrency=args.concurrency,
             )
     except AgyComplianceError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1009,7 +1057,13 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
             if effective_pg_dsn:
                 listener_task = asyncio.create_task(service.listen_cluster_events(effective_pg_dsn))
             effective_concurrency = (
-                args.concurrency if args.concurrency is not None else default_worker_concurrency()
+                1
+                if (uses_local_agy and args.concurrency is None)
+                else (
+                    args.concurrency
+                    if args.concurrency is not None
+                    else default_worker_concurrency()
+                )
             )
             service.set_worker_pool_status(
                 enabled=bool(args.with_worker),
@@ -1141,6 +1195,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         use_local_agy=bool(getattr(args, "use_local_agy", False)),
         agy_model=getattr(args, "agy_model", None),
         agy_permission_mode=getattr(args, "agy_permission_mode", None),
+        agy_coding_worker=getattr(args, "agy_coding_worker", None),
     )
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -1304,6 +1359,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             use_local_agy=bool(getattr(args, "use_local_agy", False)),
             agy_model=getattr(args, "agy_model", None),
             agy_permission_mode=getattr(args, "agy_permission_mode", None),
+            agy_coding_worker=getattr(args, "agy_coding_worker", None),
         )
         if args.format == "json":
             print(json.dumps(report, indent=2))
@@ -1584,6 +1640,12 @@ def _add_config_args(
             choices=["accept-edits", "auto", "dangerously-skip-permissions"],
             default=None,
             help="Permission mode for local agy coding worker (default: accept-edits with --sandbox)",
+        )
+        parser.add_argument(
+            "--agy-coding-worker",
+            choices=["agy", "acp"],
+            default=None,
+            help="Opt-in coding worker when using local agy: 'agy' (default one-shot) or 'acp' (persistent `agy acp` stdio session)",
         )
     if sandbox:
         parser.add_argument("--sandbox-config", default="config/sandbox.yaml")

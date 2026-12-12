@@ -546,6 +546,7 @@ def run_doctor(
     use_local_agy: bool = False,
     agy_model: str | None = None,
     agy_permission_mode: str | None = None,
+    agy_coding_worker: str | None = None,
 ) -> dict[str, Any]:
     """Runs non-destructive pre-flight environment checks concurrently."""
     repo = Path(repo_path).resolve()
@@ -767,11 +768,13 @@ def run_doctor(
             pass
 
         effective_worker_mode = (
-            (os.environ.get("BATUTA_AGY_CODING_MODE") or coding_worker_mode).strip().lower()
+            (agy_coding_worker or os.environ.get("BATUTA_AGY_CODING_MODE") or coding_worker_mode)
+            .strip()
+            .lower()
         )
         agy_bin_path = shutil.which(agy_binary)
 
-        if models_use_agy and effective_worker_mode not in ("auto", "agy"):
+        if models_use_agy and effective_worker_mode not in ("auto", "agy", "acp"):
             out.append(
                 {
                     "name": "coding_worker",
@@ -781,9 +784,61 @@ def run_doctor(
                         "(Antigravity Terms of Use Section 6(b) prohibits using agy as a raw "
                         "inference backend for external coding loops)"
                     ),
-                    "fix": "Set coding_worker: agy (or auto) in sandbox.yaml and unset BATUTA_AGY_CODING_MODE",
+                    "fix": "Set coding_worker: agy, acp, or auto in sandbox.yaml and unset BATUTA_AGY_CODING_MODE",
                 }
             )
+        elif effective_worker_mode == "acp":
+            from batuta.workers.acp_client import AcpConfig, is_agy_acp_command
+
+            try:
+                acp_cfg = AcpConfig(**(sandbox_cfg.get("acp") or {}))
+            except Exception as exc:
+                out.append(
+                    {
+                        "name": "coding_worker",
+                        "status": "FAIL",
+                        "detail": f"Mode=acp invalid configuration: {exc}",
+                        "fix": "Fix the `acp:` section in sandbox.yaml (remove any forbidden agy flags)",
+                    }
+                )
+            else:
+                acp_bin = acp_cfg.command[0]
+                acp_bin_path = shutil.which(acp_bin) or (acp_bin if Path(acp_bin).is_file() else None)
+                uses_agy_acp = is_agy_acp_command(acp_cfg.command, agy_binary=agy_binary)
+                if not acp_bin_path:
+                    out.append(
+                        {
+                            "name": "coding_worker",
+                            "status": "WARN",
+                            "detail": f"Mode=acp; ACP binary '{acp_bin}' not found in PATH",
+                            "fix": "Install Antigravity CLI (`agy`) and authenticate via `agy acp --login` or `agy`",
+                        }
+                    )
+                elif acp_cfg.dangerously_skip_permissions or agy_perm == "dangerously-skip-permissions":
+                    out.append(
+                        {
+                            "name": "coding_worker",
+                            "status": "WARN",
+                            "detail": (
+                                f"Mode=acp; resolved adapter: acp ({acp_bin_path}, "
+                                "dangerously_skip_permissions=True — use only in isolated VMs/containers)"
+                            ),
+                            "fix": "Set acp.dangerously_skip_permissions: false for standard workstations",
+                        }
+                    )
+                else:
+                    note = "single-user sequential ACP mode" if uses_agy_acp else "ACP stdio agent"
+                    out.append(
+                        {
+                            "name": "coding_worker",
+                            "status": "PASS",
+                            "detail": (
+                                f"Mode=acp; resolved adapter: acp ({acp_bin_path}, "
+                                f"session_mode={acp_cfg.session_mode}, max_concurrent={acp_cfg.max_concurrent_calls}, {note})"
+                            ),
+                            "fix": "",
+                        }
+                    )
         elif effective_worker_mode == "agy" or (effective_worker_mode == "auto" and models_use_agy):
             if not agy_bin_path:
                 out.append(
@@ -1206,6 +1261,7 @@ def run_config_show(
     use_local_agy: bool = False,
     agy_model: str | None = None,
     agy_permission_mode: str | None = None,
+    agy_coding_worker: str | None = None,
 ) -> dict[str, Any]:
     """Resolves active config file sources and summarizes runtime settings."""
     repo = Path(repo_path).resolve()
@@ -1254,7 +1310,8 @@ def run_config_show(
     docker_cfg = (sb_raw.get("drivers") or {}).get("docker") or {}
     gov_cfg = load_governance_config(resolved_paths["governance"])
     effective_worker = (
-        os.environ.get("BATUTA_AGY_CODING_MODE")
+        agy_coding_worker
+        or os.environ.get("BATUTA_AGY_CODING_MODE")
         or sb_raw.get("coding_worker", "auto")
     )
 
@@ -1290,6 +1347,10 @@ def run_config_show(
     }
     if registry.has_agy_cli:
         result["agy"] = registry.agy_config.model_dump()
+    if str(effective_worker).strip().lower() == "acp":
+        from batuta.workers.acp_client import AcpConfig
+
+        result["acp"] = AcpConfig(**(sb_raw.get("acp") or {})).model_dump()
     return result
 
 
@@ -1316,9 +1377,21 @@ def format_config_show_text(report: dict[str, Any]) -> str:
             f"\n{heading('Local Antigravity CLI (agy) Headless Subagents:')}\n"
             f"  binary={agy_cfg['binary']} | permission_mode={agy_cfg['permission_mode']} | "
             f"sandbox={agy_cfg['use_sandbox']} | json_schema={agy_cfg.get('use_json_schema', True)} | "
-            f"max_concurrent={agy_cfg['max_concurrent_calls']}\n"
-            f"  timeouts: planning={agy_cfg['planning_timeout_seconds']}s, "
+            f"max_concurrent={agy_cfg['max_concurrent_calls']} | cooldown={agy_cfg.get('cooldown_seconds', 2.0)}s\n"
+            f"  limits: max_turns/ticket={agy_cfg.get('max_turns_per_ticket', 12)}, "
+            f"max_daily_turns={agy_cfg.get('max_daily_turns', 100)} | "
+            f"timeouts: planning={agy_cfg['planning_timeout_seconds']}s, "
             f"coding={agy_cfg['coding_timeout_seconds']}s | log_dir={agy_cfg['log_dir']}"
+        )
+
+    acp_cfg = report.get("acp")
+    if isinstance(acp_cfg, dict):
+        lines.append(
+            f"\n{heading('Agent Client Protocol (ACP) Coding Worker:')}\n"
+            f"  command={' '.join(acp_cfg['command'])} | session_mode={acp_cfg['session_mode']} | "
+            f"sandbox={acp_cfg['use_sandbox']} | reuse_session={acp_cfg['reuse_session_across_retries']}\n"
+            f"  max_concurrent={acp_cfg['max_concurrent_calls']} | cooldown={acp_cfg['cooldown_seconds']}s | "
+            f"turn_timeout={acp_cfg['turn_timeout_seconds']}s | log_dir={acp_cfg['log_dir']}"
         )
 
     sb = report["sandbox"]

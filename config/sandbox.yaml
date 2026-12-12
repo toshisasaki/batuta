@@ -2,6 +2,18 @@ default_driver: docker
 gvisor_enabled: true
 coding_worker: auto
 
+acp:
+  command: ["agy", "acp"]
+  use_sandbox: true
+  session_mode: accept-edits
+  dangerously_skip_permissions: false
+  process_per_session: false
+  max_concurrent_calls: 1
+  cooldown_seconds: 2.0
+  turn_timeout_seconds: 600
+  reuse_session_across_retries: true
+  log_dir: .batuta/logs/acp
+
 drivers:
   docker:
     runtime: runsc
