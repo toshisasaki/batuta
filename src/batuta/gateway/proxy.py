@@ -201,6 +201,7 @@ class ModelGatewayProxy:
                     }
                     for tier in self.model_registry.config.tiers
                     for ep in [tier.primary, *tier.fallbacks]
+                    if ep.provider != "agy_cli"
                 ]
                 await self._send_json(writer, 200, {"object": "list", "data": models})
                 return
@@ -233,6 +234,24 @@ class ModelGatewayProxy:
                     )
                     return
                 stream = bool(payload.get("stream", False))
+
+                effective_rank = self.model_registry.resolve_rank_for_agent(
+                    routing.rank, routing.agent_name
+                )
+                resolved_candidates = self.model_registry.get_candidates(effective_rank)
+                if any(ep.provider == "agy_cli" for ep in resolved_candidates):
+                    await self._send_json(
+                        writer,
+                        400,
+                        {
+                            "error": (
+                                "Refusing to proxy local agy_cli endpoints over "
+                                "/v1/chat/completions. Use coding_worker='agy' for compliant "
+                                "headless subagent delegation instead."
+                            )
+                        },
+                    )
+                    return
 
                 tel_cm = (
                     active_telemetry_context(

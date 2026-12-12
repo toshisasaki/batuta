@@ -1,10 +1,12 @@
 import copy
 import json
 import re
+from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from batuta.gateway.agy_runner import build_deliverable_json_schema
 from batuta.gateway.model_registry import ModelRegistry
 
 _TModel = TypeVar("_TModel", bound=BaseModel)
@@ -95,8 +97,54 @@ def invoke_structured_json(
     inject_model_routing: bool = True,
     max_attempts: int = 2,
     repair_hint: str | None = None,
+    workspace_path: str | Path | None = None,
 ) -> _TModel:
-    """Invokes ModelRegistry and parses structured Pydantic output with optional inline self-repair."""
+    """Invokes ModelRegistry (or a workspace-aware `agy` planning/review subagent) for structured output."""
+    if registry.resolves_to_agy_cli(requested_rank, agent_name):
+        if workspace_path is None or not Path(workspace_path).is_dir():
+            raise ValueError(
+                f"Workspace directory is required to delegate '{agent_name}' to a local agy "
+                "subagent (empty scratch directories are prohibited)."
+            )
+        role_parts = [
+            str(m.get("content") or "").strip()
+            for m in messages
+            if str(m.get("role") or "").strip().lower() == "system"
+            and str(m.get("content") or "").strip()
+        ]
+        brief_parts = [
+            str(m.get("content") or "").strip()
+            for m in messages
+            if str(m.get("role") or "").strip().lower() != "system"
+            and str(m.get("content") or "").strip()
+        ]
+        exclude_fields = ("model_routing",) if inject_model_routing else ()
+        deliverable_schema = build_deliverable_json_schema(
+            schema_cls, exclude_fields=exclude_fields
+        )
+        turn_res, metadata = registry.invoke_agy_subagent(
+            requested_rank=requested_rank,
+            workspace_path=workspace_path,
+            role_instructions="\n\n".join(role_parts),
+            task_brief="\n\n".join(brief_parts),
+            agent_name=agent_name,
+            escalated_from_rank=escalated_from_rank,
+            json_schema=deliverable_schema,
+        )
+        parsed = (
+            dict(turn_res.structured_output)
+            if isinstance(turn_res.structured_output, dict)
+            else extract_json_object(turn_res.response_text)
+        )
+        if default_fields:
+            for key, val in default_fields.items():
+                parsed.setdefault(key, copy.deepcopy(val))
+        if extra_fields:
+            parsed.update(extra_fields)
+        if inject_model_routing:
+            parsed["model_routing"] = metadata.model_dump()
+        return schema_cls(**parsed)
+
     convo = list(messages)
     last_err: Exception | None = None
     attempts = max(1, int(max_attempts))

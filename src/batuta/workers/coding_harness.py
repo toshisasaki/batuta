@@ -276,10 +276,23 @@ class HeadlessCodingHarness:
             driver=session.driver,
             dry_run=sandbox_manager.dry_run,
             custom_cli_config=sandbox_manager.config.get("custom_worker_cli"),
+            primary_provider=primary_model.provider,
         )
+        if (
+            not sandbox_manager.dry_run
+            and primary_model.provider == "agy_cli"
+            and active_adapter.name != "agy"
+        ):
+            raise RuntimeError(
+                f"Coding worker '{active_adapter.name}' cannot use local agy_cli endpoints "
+                "(Antigravity Terms of Use Section 6(b) prohibits repurposing `agy` as a raw "
+                "inference backend for external coding loops like aider or native_patch). "
+                "Set coding_worker='agy' or 'auto' instead."
+            )
 
+        host_direct_adapter = active_adapter.name in ("native_patch", "agy")
         extra_env: dict[str, str] = {}
-        if proxy is not None:
+        if proxy is not None and not host_direct_adapter and primary_model.provider != "agy_cli":
             sandbox_manager.set_proxy(proxy)
             token = proxy.set_session_routing(
                 session_id=session_id,
@@ -296,7 +309,6 @@ class HeadlessCodingHarness:
             if (
                 not sandbox_manager.dry_run
                 and session.driver == "docker"
-                and active_adapter.name != "native_patch"
                 and not has_unix_socket
             ):
                 raise RuntimeError(
@@ -364,6 +376,13 @@ class HeadlessCodingHarness:
                 )
                 run_outcome = NativePatchWorkerAdapter().run(worker_ctx)
         git_tamper_errors = verify_git_metadata_unchanged(session.workspace_path, before_git_meta)
+        if (
+            host_direct_adapter
+            and session.driver == "docker"
+            and not sandbox_manager.dry_run
+            and not git_tamper_errors
+        ):
+            sandbox_manager.align_workspace_permissions(session.workspace_path)
 
         checklist: list[str] = []
         if git_tamper_errors:

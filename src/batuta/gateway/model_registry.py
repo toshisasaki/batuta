@@ -16,7 +16,14 @@ import yaml
 from pydantic import BaseModel, Field
 
 from batuta.defaults import resolve_config_path
-from batuta.execution_trace import emit_trace_log
+from batuta.gateway.agy_runner import (
+    AgyCliRunner,
+    AgyEffort,
+    AgyPermissionMode,
+    AgyRuntimeConfig,
+    AgyTurnResult,
+    build_local_agy_tiers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +35,9 @@ def _get_litellm() -> Any:
     return litellm
 
 
-ProviderType = Literal["google", "openai", "anthropic", "deepseek", "openai_compatible"]
+ProviderType = Literal[
+    "google", "openai", "anthropic", "deepseek", "openai_compatible", "agy_cli"
+]
 
 
 def classify_gateway_error(exc: Exception) -> str:
@@ -41,9 +50,9 @@ def classify_gateway_error(exc: Exception) -> str:
     if isinstance(status_code, int) and 500 <= status_code < 600:
         return "server_error"
     msg = str(exc).lower()
-    if "missing api key" in msg:
+    if "missing api key" in msg or "authentication error" in msg or "not authenticated" in msg:
         return "missing_credentials"
-    if "429" in msg or "rate limit" in msg:
+    if "429" in msg or "rate limit" in msg or "quota" in msg:
         return "rate_limit"
     if "timeout" in msg or "timed out" in msg:
         return "timeout"
@@ -69,7 +78,8 @@ class ModelEndpointConfig(BaseModel):
     model: str
     base_url: str | None = None
     api_key_env: str | None = None
-    timeout_seconds: int | None = Field(default=None, ge=1)
+    effort: AgyEffort | None = None
+    agy_binary: str | None = None
     cost_per_1k_input_tokens: float | None = None
     cost_per_1k_output_tokens: float | None = None
 
@@ -119,6 +129,9 @@ def estimate_call_cost_usd(
         out_rate = endpoint.cost_per_1k_output_tokens
         return (prompt_tokens / 1000.0) * in_rate + (completion_tokens / 1000.0) * out_rate
 
+    if endpoint.provider == "agy_cli":
+        return 0.0
+
     if endpoint.provider == "openai_compatible" and endpoint.base_url:
         host = (urlparse(endpoint.base_url).hostname or "").lower()
         if host in ("localhost", "127.0.0.1", "::1"):
@@ -166,6 +179,7 @@ class ModelGatewayConfig(BaseModel):
     tiers: list[TierConfig]
     agent_overrides: dict[str, dict[str, int]] = Field(default_factory=dict)
     embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
+    agy: AgyRuntimeConfig = Field(default_factory=AgyRuntimeConfig)
 
 
 def _normalize_litellm_response(raw_response: Any) -> dict[str, Any]:
@@ -217,6 +231,143 @@ class ModelRegistry:
         self._tiers_by_rank: dict[int, TierConfig] = {t.rank: t for t in self.config.tiers}
         self._telemetry_store: Any | None = None
         self._circuit_breaker: Any | None = None
+        self._agy_runner: AgyCliRunner = AgyCliRunner(self.config.agy)
+
+    @property
+    def agy_config(self) -> AgyRuntimeConfig:
+        return self.config.agy
+
+    @property
+    def agy_runner(self) -> AgyCliRunner:
+        return self._agy_runner
+
+    @property
+    def has_agy_cli(self) -> bool:
+        return any(
+            ep.provider == "agy_cli"
+            for tier in self.config.tiers
+            for ep in (tier.primary, *tier.fallbacks)
+        )
+
+    @property
+    def uses_agy_cli_only(self) -> bool:
+        endpoints = [
+            ep for tier in self.config.tiers for ep in (tier.primary, *tier.fallbacks)
+        ]
+        return bool(endpoints) and all(ep.provider == "agy_cli" for ep in endpoints)
+
+    def apply_local_agy_override(
+        self,
+        *,
+        model: str | None = None,
+        permission_mode: AgyPermissionMode | None = None,
+        binary: str | None = None,
+    ) -> None:
+        """Overrides all routing tiers to local `agy_cli` and forces offline hash embeddings."""
+        effective_bin = binary or self.config.agy.binary
+        raw_tiers = build_local_agy_tiers(model_override=model, binary=effective_bin)
+        new_tiers = [TierConfig(**t) for t in raw_tiers]
+        self.config.tiers = new_tiers
+        self._tiers_by_rank = {t.rank: t for t in new_tiers}
+        self.config.escalation_policy.max_rank = len(new_tiers)
+        self.config.embeddings.provider = "hash"
+        if binary:
+            self.config.agy.binary = binary
+        if permission_mode:
+            self.config.agy.permission_mode = permission_mode
+        self._agy_runner = AgyCliRunner(self.config.agy)
+
+    def resolves_to_agy_cli(self, requested_rank: int, agent_name: str | None = None) -> bool:
+        """Returns True if the primary endpoint for this rank/role is `agy_cli`."""
+        effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
+        candidates = self.get_candidates(effective_rank)
+        return bool(candidates) and candidates[0].provider == "agy_cli"
+
+    def invoke_agy_subagent(
+        self,
+        *,
+        requested_rank: int,
+        workspace_path: str | Path,
+        role_instructions: str,
+        task_brief: str,
+        agent_name: str,
+        escalated_from_rank: int | None = None,
+        json_schema: dict[str, Any] | None = None,
+    ) -> tuple[AgyTurnResult, ModelBindingMetadata]:
+        """Delegates a workspace-aware read-only planning/review subagent turn to local `agy`."""
+        self._check_breaker()
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
+        effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
+        timeout_s = max(
+            self.config.escalation_policy.request_timeout_seconds,
+            self.config.agy.planning_timeout_seconds,
+        )
+
+        def _call(endpoint: ModelEndpointConfig) -> AgyTurnResult:
+            if endpoint.provider != "agy_cli":
+                raise RuntimeError(
+                    f"Skipping non-agy_cli candidate {endpoint.provider}/{endpoint.model} "
+                    "during agy subagent delegation"
+                )
+            return self._agy_runner.run_subagent_task(
+                workspace_path=workspace_path,
+                role_instructions=role_instructions,
+                task_brief=task_brief,
+                agent_name=agent_name,
+                model=endpoint.model,
+                effort=endpoint.effort,
+                timeout_seconds=timeout_s,
+                binary_override=endpoint.agy_binary,
+                json_schema=json_schema,
+            )
+
+        turn_res, meta = self.invoke_with_failover(
+            requested_rank=effective_rank,
+            caller=_call,
+            escalated_from_rank=escalated_from_rank,
+            original_requested_rank=requested_rank,
+            agent_name=agent_name,
+        )
+        self.record_external_worker_telemetry(
+            prompt=task_brief,
+            response_text=turn_res.response_text,
+            usage=turn_res.usage,
+            metadata=meta,
+            agent_name=agent_name,
+            started_iso=started_iso,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            status="OK",
+        )
+        return turn_res, meta
+
+    def record_external_worker_telemetry(
+        self,
+        *,
+        prompt: str,
+        response_text: str,
+        usage: dict[str, int] | None,
+        metadata: ModelBindingMetadata,
+        agent_name: str,
+        started_iso: str,
+        duration_ms: float,
+        status: Literal["OK", "ERROR"] = "OK",
+        error_message: str | None = None,
+    ) -> None:
+        """Records telemetry for host-side coding workers (e.g., AgyWorkerAdapter)."""
+        self._record_completion_telemetry(
+            messages=[{"role": "user", "content": prompt}],
+            response={
+                "choices": [{"message": {"content": response_text}}],
+                "usage": dict(usage or {}),
+            },
+            metadata=metadata,
+            agent_name=agent_name,
+            started_iso=started_iso,
+            duration_ms=duration_ms,
+            status=status,
+            error_message=error_message,
+        )
 
     def attach_telemetry(
         self, telemetry_store: Any | None, circuit_breaker: Any | None = None
@@ -654,6 +805,12 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
+            if endpoint.provider == "agy_cli":
+                raise ValueError(
+                    "Refusing to invoke local agy_cli through raw chat_completion(): "
+                    "Antigravity CLI must be delegated as a workspace-aware headless subagent "
+                    "(via invoke_agy_subagent or AgyWorkerAdapter), not a raw inference backend."
+                )
             raw = _get_litellm().completion(
                 **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
             )
@@ -699,6 +856,12 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> dict[str, Any]:
+            if endpoint.provider == "agy_cli":
+                raise ValueError(
+                    "Refusing to invoke local agy_cli through raw achat_completion(): "
+                    "Antigravity CLI must be delegated as a workspace-aware headless subagent "
+                    "(via invoke_agy_subagent or AgyWorkerAdapter), not a raw inference backend."
+                )
             raw = await _get_litellm().acompletion(
                 **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
             )
@@ -747,6 +910,11 @@ class ModelRegistry:
         effective_rank = self.resolve_rank_for_agent(requested_rank, agent_name)
 
         async def _call(endpoint: ModelEndpointConfig) -> Any:
+            if endpoint.provider == "agy_cli":
+                raise ValueError(
+                    "Local agy_cli endpoints cannot be streamed through OpenAI-compatible proxy "
+                    "endpoints; use coding_worker='agy' for headless coding delegation instead."
+                )
             params = self.format_litellm_params(endpoint)
             kwargs: dict[str, Any] = {
                 **params,

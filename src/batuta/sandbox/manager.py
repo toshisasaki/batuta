@@ -248,6 +248,10 @@ class SandboxManager:
             return raw, uid_s or "10001", gid_s or "10001"
         return "10001:10001", "10001", "10001"
 
+    def align_workspace_permissions(self, ws_path: str) -> None:
+        """Public helper aligning host-edited workspace files for container UID access."""
+        self._align_workspace_permissions(ws_path)
+
     def _align_workspace_permissions(self, ws_path: str) -> None:
         """Grants non-.git write access on ephemeral clones when container UID differs from host."""
         if os.name != "posix" or not hasattr(os, "getuid"):

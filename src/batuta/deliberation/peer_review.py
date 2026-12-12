@@ -104,6 +104,7 @@ class PostImplementationPeerReviewer:
                 git_diff=git_diff,
                 verification_report=verification_report,
                 hydrated_context=hydrated_context,
+                workspace_path=workspace_path,
             )
             qa_future = pool.submit(
                 qa_ctx.run,
@@ -114,6 +115,7 @@ class PostImplementationPeerReviewer:
                 git_diff=git_diff,
                 verification_report=verification_report,
                 hydrated_context=hydrated_context,
+                workspace_path=workspace_path,
             )
             audit_verdict = sec_future.result()
             qa_verdict = qa_future.result()

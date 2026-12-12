@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from batuta.cli_style import dim, heading, status_badge
@@ -59,7 +59,7 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
             created.append(dest.relative_to(repo).as_posix())
 
     gitignore = repo / ".gitignore"
-    gitignore_entries = (".batuta/*.db*", ".batuta/.env")
+    gitignore_entries = (".batuta/*.db*", ".batuta/.env", ".batuta/logs/")
     gitignore_updated = False
     existing_lines = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
     missing_entries = [entry for entry in gitignore_entries if entry not in existing_lines]
@@ -85,6 +85,35 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
 
 def _build_models_preset(preset: str) -> dict[str, Any]:
     """Builds a valid models.yaml structure tailored to a single provider or hybrid preset."""
+    if preset == "local-agy":
+        from batuta.gateway.agy_runner import AgyRuntimeConfig, build_local_agy_tiers
+
+        agy_tiers = build_local_agy_tiers()
+        max_rank = len(agy_tiers)
+        return {
+            "escalation_policy": {
+                "max_rank": max_rank,
+                "step_up_on_failure": True,
+                "request_timeout_seconds": 180,
+            },
+            "tiers": agy_tiers,
+            "agent_overrides": {
+                "security_auditor": {"min_rank": 3, "max_rank": max_rank},
+                "implementer_coder": {"min_rank": 2, "max_rank": max_rank},
+                "lead_architect": {"min_rank": 3, "max_rank": max_rank},
+                "qa_strategist": {"min_rank": 3, "max_rank": max_rank},
+                "triage_router": {"min_rank": 1, "max_rank": max_rank},
+                "scanner_analyzer": {"min_rank": 1, "max_rank": max_rank},
+                "knowledge_curator": {"min_rank": 1, "max_rank": max_rank},
+            },
+            "embeddings": {
+                "provider": "hash",
+                "model": "text-embedding-3-small",
+                "dimensions": 256,
+            },
+            "agy": AgyRuntimeConfig().model_dump(),
+        }
+
     presets: dict[str, list[dict[str, Any]]] = {
         "local-ollama": [
             {
@@ -322,6 +351,8 @@ def _detect_recommended_preset() -> str:
         return active[0]
     if not active and _tcp_probe("127.0.0.1", 11434, timeout=0.25):
         return "local-ollama"
+    if not active and shutil.which("agy"):
+        return "local-agy"
     return "hybrid"
 
 
@@ -354,7 +385,15 @@ def run_interactive_init(
     output_fn(f"  Detected project profile   : {recommended_profile}")
     output_fn(f"  Recommended model preset   : {recommended_preset}\n")
 
-    preset_choices = ("hybrid", "gemini", "openai", "anthropic", "deepseek", "local-ollama")
+    preset_choices = (
+        "hybrid",
+        "gemini",
+        "openai",
+        "anthropic",
+        "deepseek",
+        "local-ollama",
+        "local-agy",
+    )
     raw_preset = (
         input_fn(
             f"1) Model provider preset [{'/'.join(preset_choices)}] (default: {recommended_preset}): "
@@ -386,6 +425,8 @@ def run_interactive_init(
     sb_dest = config_dir / "sandbox.yaml"
     if sb_dest.is_file():
         sb_cfg = yaml.safe_load(sb_dest.read_text(encoding="utf-8")) or {}
+        if preset == "local-agy":
+            sb_cfg["coding_worker"] = "agy"
         drivers = sb_cfg.setdefault("drivers", {})
         docker_cfg = drivers.setdefault("docker", {})
         docker_cfg["profile"] = selected_profile
@@ -453,6 +494,48 @@ def _tcp_probe(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def _truthy_env(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_registry_for_diagnostics(
+    models_path: Path,
+    *,
+    use_local_agy: bool = False,
+    agy_model: str | None = None,
+    agy_permission_mode: str | None = None,
+) -> Any:
+    from batuta.gateway.agy_runner import AgyCliRunner, AgyPermissionMode
+    from batuta.gateway.model_registry import ModelRegistry
+
+    registry = ModelRegistry(models_path)
+    effective_use_agy = bool(use_local_agy) or _truthy_env("BATUTA_USE_LOCAL_AGY")
+    effective_model = agy_model or os.environ.get("BATUTA_AGY_MODEL") or None
+    raw_perm = agy_permission_mode or os.environ.get("BATUTA_AGY_PERMISSION_MODE") or None
+    effective_perm: AgyPermissionMode | None = None
+    if raw_perm and str(raw_perm).strip().lower() in (
+        "accept-edits",
+        "auto",
+        "dangerously-skip-permissions",
+    ):
+        effective_perm = cast(AgyPermissionMode, str(raw_perm).strip().lower())
+    effective_bin = os.environ.get("BATUTA_AGY_BINARY") or None
+
+    if effective_use_agy:
+        registry.apply_local_agy_override(
+            model=effective_model,
+            permission_mode=effective_perm,
+            binary=effective_bin,
+        )
+    elif effective_perm or effective_bin:
+        if effective_perm:
+            registry.config.agy.permission_mode = effective_perm
+        if effective_bin:
+            registry.config.agy.binary = effective_bin
+        registry._agy_runner = AgyCliRunner(registry.config.agy)
+    return registry
+
+
 def run_doctor(
     repo_path: str | Path = ".",
     *,
@@ -460,6 +543,9 @@ def run_doctor(
     sandbox_config: str = "config/sandbox.yaml",
     checkpoints_db: str = ".batuta/checkpoints.db",
     postgres_dsn: str | None = None,
+    use_local_agy: bool = False,
+    agy_model: str | None = None,
+    agy_permission_mode: str | None = None,
 ) -> dict[str, Any]:
     """Runs non-destructive pre-flight environment checks concurrently."""
     repo = Path(repo_path).resolve()
@@ -515,17 +601,34 @@ def run_doctor(
         }
 
     def _check_models() -> dict[str, str]:
-        from batuta.gateway.model_registry import ModelRegistry
+        from batuta.gateway.agy_runner import check_agy_health
 
         resolved_models = resolve_config_path(models_config, "models.yaml")
         try:
-            registry = ModelRegistry(resolved_models)
+            registry = _load_registry_for_diagnostics(
+                resolved_models,
+                use_local_agy=use_local_agy,
+                agy_model=agy_model,
+                agy_permission_mode=agy_permission_mode,
+            )
             live_ranks: list[int] = []
+            agy_health_cache: dict[str, dict[str, Any]] = {}
+            agy_fix_hint = ""
             for tier in registry.config.tiers:
                 candidates = [tier.primary, *tier.fallbacks]
                 tier_ready = False
                 for ep in candidates:
-                    if ep.provider == "openai_compatible" and ep.base_url:
+                    if ep.provider == "agy_cli":
+                        bin_name = ep.agy_binary or registry.agy_config.binary
+                        health = agy_health_cache.get(bin_name)
+                        if health is None:
+                            health = check_agy_health(bin_name)
+                            agy_health_cache[bin_name] = health
+                        if health["ready"]:
+                            tier_ready = True
+                            break
+                        agy_fix_hint = str(health.get("fix") or "")
+                    elif ep.provider == "openai_compatible" and ep.base_url:
                         parsed = urlparse(ep.base_url)
                         host = parsed.hostname or "127.0.0.1"
                         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -541,13 +644,16 @@ def run_doctor(
                             break
                 if tier_ready:
                     live_ranks.append(tier.rank)
+            mode_note = " (local agy override)" if (use_local_agy or _truthy_env("BATUTA_USE_LOCAL_AGY")) else ""
+            default_fix = (
+                agy_fix_hint
+                or "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY, start Ollama on localhost:11434, or pass --use-local-agy"
+            )
             return {
                 "name": "model_gateway",
                 "status": "PASS" if live_ranks else "WARN",
-                "detail": f"Config: {resolved_models}; ready ranks: {live_ranks or 'none (dry-run only)'}",
-                "fix": ""
-                if live_ranks
-                else "Export GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY or start Ollama on localhost:11434",
+                "detail": f"Config: {resolved_models}{mode_note}; ready ranks: {live_ranks or 'none (dry-run only)'}",
+                "fix": "" if live_ranks else default_fix,
             }
         except Exception as exc:
             return {
@@ -643,7 +749,76 @@ def run_doctor(
             )
 
         aider_bin = shutil.which("aider")
-        if coding_worker_mode == "auto":
+        resolved_models = resolve_config_path(models_config, "models.yaml")
+        models_use_agy = bool(use_local_agy) or _truthy_env("BATUTA_USE_LOCAL_AGY")
+        agy_binary = os.environ.get("BATUTA_AGY_BINARY") or "agy"
+        agy_perm = agy_permission_mode or os.environ.get("BATUTA_AGY_PERMISSION_MODE") or "accept-edits"
+        try:
+            diag_reg = _load_registry_for_diagnostics(
+                resolved_models,
+                use_local_agy=use_local_agy,
+                agy_model=agy_model,
+                agy_permission_mode=agy_permission_mode,
+            )
+            models_use_agy = models_use_agy or diag_reg.has_agy_cli
+            agy_binary = diag_reg.agy_config.binary
+            agy_perm = diag_reg.agy_config.permission_mode
+        except Exception:
+            pass
+
+        effective_worker_mode = (
+            (os.environ.get("BATUTA_AGY_CODING_MODE") or coding_worker_mode).strip().lower()
+        )
+        agy_bin_path = shutil.which(agy_binary)
+
+        if models_use_agy and effective_worker_mode not in ("auto", "agy"):
+            out.append(
+                {
+                    "name": "coding_worker",
+                    "status": "FAIL",
+                    "detail": (
+                        f"Mode={effective_worker_mode} is incompatible with local agy_cli "
+                        "(Antigravity Terms of Use Section 6(b) prohibits using agy as a raw "
+                        "inference backend for external coding loops)"
+                    ),
+                    "fix": "Set coding_worker: agy (or auto) in sandbox.yaml and unset BATUTA_AGY_CODING_MODE",
+                }
+            )
+        elif effective_worker_mode == "agy" or (effective_worker_mode == "auto" and models_use_agy):
+            if not agy_bin_path:
+                out.append(
+                    {
+                        "name": "coding_worker",
+                        "status": "WARN",
+                        "detail": f"Mode={effective_worker_mode}; local `{agy_binary}` binary not found in PATH",
+                        "fix": "Install Antigravity CLI (`agy`) or switch models.yaml to API/Ollama providers",
+                    }
+                )
+            elif agy_perm == "dangerously-skip-permissions":
+                out.append(
+                    {
+                        "name": "coding_worker",
+                        "status": "WARN",
+                        "detail": (
+                            f"Mode={effective_worker_mode}; resolved adapter: agy ({agy_bin_path}, "
+                            "permission_mode=dangerously-skip-permissions — use only in isolated VMs/containers)"
+                        ),
+                        "fix": "Use --agy-permission-mode accept-edits on standard workstations",
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "name": "coding_worker",
+                        "status": "PASS",
+                        "detail": (
+                            f"Mode={effective_worker_mode}; resolved adapter: agy ({agy_bin_path}, "
+                            f"permission_mode={agy_perm}, single-user local subagent mode)"
+                        ),
+                        "fix": "",
+                    }
+                )
+        elif effective_worker_mode == "auto":
             active_desc = (
                 "aider (Docker/PATH)"
                 if (docker_reachable or aider_bin)
@@ -657,7 +832,7 @@ def run_doctor(
                     "fix": "",
                 }
             )
-        elif coding_worker_mode == "native_patch":
+        elif effective_worker_mode == "native_patch":
             out.append(
                 {
                     "name": "coding_worker",
@@ -666,7 +841,7 @@ def run_doctor(
                     "fix": "",
                 }
             )
-        elif coding_worker_mode == "aider":
+        elif effective_worker_mode == "aider":
             aider_ready = docker_reachable or bool(aider_bin)
             out.append(
                 {
@@ -687,10 +862,10 @@ def run_doctor(
                 {
                     "name": "coding_worker",
                     "status": "PASS" if cli_ready else "WARN",
-                    "detail": f"Mode={coding_worker_mode} ({cli_bin or 'plugin'})",
+                    "detail": f"Mode={effective_worker_mode} ({cli_bin or 'plugin'})",
                     "fix": ""
                     if cli_ready
-                    else f"Install {cli_bin or coding_worker_mode} or start Docker",
+                    else f"Install {cli_bin or effective_worker_mode} or start Docker",
                 }
             )
         return out
@@ -1028,6 +1203,9 @@ def run_config_show(
     sandbox_config: str = "config/sandbox.yaml",
     governance_config: str = "config/governance.yaml",
     benchmarks_config: str = "config/benchmarks.yaml",
+    use_local_agy: bool = False,
+    agy_model: str | None = None,
+    agy_permission_mode: str | None = None,
 ) -> dict[str, Any]:
     """Resolves active config file sources and summarizes runtime settings."""
     repo = Path(repo_path).resolve()
@@ -1045,16 +1223,25 @@ def run_config_show(
 
     import yaml
 
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.governance.config import load_governance_config
     from batuta.sandbox.manager import resolve_container_runtime_binary
 
-    registry = ModelRegistry(resolved_paths["models"])
+    registry = _load_registry_for_diagnostics(
+        resolved_paths["models"],
+        use_local_agy=use_local_agy,
+        agy_model=agy_model,
+        agy_permission_mode=agy_permission_mode,
+    )
+
+    def _fmt_ep(ep: Any) -> str:
+        base = f"{ep.provider}/{ep.model}"
+        return f"{base} [effort={ep.effort}]" if getattr(ep, "effort", None) else base
+
     tiers = [
         {
             "rank": t.rank,
-            "primary": f"{t.primary.provider}/{t.primary.model}",
-            "fallbacks": [f"{f.provider}/{f.model}" for f in t.fallbacks],
+            "primary": _fmt_ep(t.primary),
+            "fallbacks": [_fmt_ep(f) for f in t.fallbacks],
         }
         for t in registry.config.tiers
     ]
@@ -1066,8 +1253,12 @@ def run_config_show(
     )
     docker_cfg = (sb_raw.get("drivers") or {}).get("docker") or {}
     gov_cfg = load_governance_config(resolved_paths["governance"])
+    effective_worker = (
+        os.environ.get("BATUTA_AGY_CODING_MODE")
+        or sb_raw.get("coding_worker", "auto")
+    )
 
-    return {
+    result: dict[str, Any] = {
         "event": "config_show",
         "repo": str(repo),
         "files": files,
@@ -1075,11 +1266,12 @@ def run_config_show(
             "max_rank": registry.max_rank,
             "step_up_on_failure": registry.config.escalation_policy.step_up_on_failure,
             "request_timeout_seconds": registry.config.escalation_policy.request_timeout_seconds,
+            "local_agy_override": bool(use_local_agy or _truthy_env("BATUTA_USE_LOCAL_AGY")),
             "tiers": tiers,
         },
         "sandbox": {
             "default_driver": sb_raw.get("default_driver", "docker"),
-            "coding_worker": sb_raw.get("coding_worker", "auto"),
+            "coding_worker": effective_worker,
             "container_runtime": resolve_container_runtime_binary(),
             "docker_profile": docker_cfg.get("profile", "python"),
             "docker_image": docker_cfg.get("image", "batuta-sandbox:latest"),
@@ -1096,6 +1288,9 @@ def run_config_show(
             "trust_proxy_headers": gov_cfg.control_server.trust_proxy_headers,
         },
     }
+    if registry.has_agy_cli:
+        result["agy"] = registry.agy_config.model_dump()
+    return result
 
 
 def format_config_show_text(report: dict[str, Any]) -> str:
@@ -1105,13 +1300,26 @@ def format_config_show_text(report: dict[str, Any]) -> str:
         lines.append(f"  {name:<11} [{info['source']}] {info['path']}")
 
     models = report["models"]
+    override_note = ", local_agy_override=True" if models.get("local_agy_override") else ""
     lines.append(
         f"\n{heading('Model Gateway')} (max_rank={models['max_rank']}, "
-        f"step_up={models['step_up_on_failure']}, timeout={models['request_timeout_seconds']}s):"
+        f"step_up={models['step_up_on_failure']}, timeout={models['request_timeout_seconds']}s"
+        f"{override_note}):"
     )
     for tier in models["tiers"]:
         fb = f" (fallbacks: {', '.join(tier['fallbacks'])})" if tier["fallbacks"] else ""
         lines.append(f"  Rank {tier['rank']}: {tier['primary']}{fb}")
+
+    agy_cfg = report.get("agy")
+    if isinstance(agy_cfg, dict):
+        lines.append(
+            f"\n{heading('Local Antigravity CLI (agy) Headless Subagents:')}\n"
+            f"  binary={agy_cfg['binary']} | permission_mode={agy_cfg['permission_mode']} | "
+            f"sandbox={agy_cfg['use_sandbox']} | json_schema={agy_cfg.get('use_json_schema', True)} | "
+            f"max_concurrent={agy_cfg['max_concurrent_calls']}\n"
+            f"  timeouts: planning={agy_cfg['planning_timeout_seconds']}s, "
+            f"coding={agy_cfg['coding_timeout_seconds']}s | log_dir={agy_cfg['log_dir']}"
+        )
 
     sb = report["sandbox"]
     lines.append(

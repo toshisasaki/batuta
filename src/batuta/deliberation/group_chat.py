@@ -194,6 +194,7 @@ class BatutaGroupChatOrchestrator:
                 qa_feedback=test_plan,
                 security_feedback=audit_verdict,
                 human_revision_notes=human_revision_notes,
+                workspace_path=repo_path,
             )
             emit_trace_log(
                 "run_deliberation",
@@ -227,6 +228,7 @@ class BatutaGroupChatOrchestrator:
                 spec=spec,
                 round_number=round_num,
                 prior_test_plan=test_plan,
+                workspace_path=repo_path,
             )
             emit_trace_log(
                 "run_deliberation",
@@ -261,6 +263,7 @@ class BatutaGroupChatOrchestrator:
                 test_plan=test_plan,
                 round_number=round_num,
                 prior_audit_verdict=audit_verdict,
+                workspace_path=repo_path,
             )
             emit_trace_log(
                 "run_deliberation",
@@ -410,6 +413,7 @@ class AG2GroupChatAdapter:
                 qa_feedback=state["test_plan"],
                 security_feedback=state["audit"],
                 human_revision_notes=human_revision_notes,
+                workspace_path=repo_path,
             )
             state["spec"] = spec
             state["transcript"].append(
@@ -437,6 +441,7 @@ class AG2GroupChatAdapter:
                 spec=state["spec"],
                 round_number=rnd,
                 prior_test_plan=state["test_plan"],
+                workspace_path=repo_path,
             )
             state["test_plan"] = tp
             state["transcript"].append(
@@ -464,6 +469,7 @@ class AG2GroupChatAdapter:
                 spec=state["spec"],
                 test_plan=state["test_plan"],
                 round_number=rnd,
+                workspace_path=repo_path,
             )
             state["audit"] = av
             state["transcript"].append(

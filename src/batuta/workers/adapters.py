@@ -3,11 +3,14 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from batuta.gateway.agy_runner import AgyCliError, AgyTurnResult
 from batuta.gateway.model_registry import (
     ModelBindingMetadata,
     ModelEndpointConfig,
@@ -382,6 +385,130 @@ class NativePatchWorkerAdapter:
         )
 
 
+class AgyWorkerAdapter:
+    """Bounded local Antigravity CLI (`agy`) coding worker running against the isolated workspace."""
+
+    name: str = "agy"
+
+    @staticmethod
+    def build_guarded_prompt(
+        prompt: str,
+        *,
+        target_files: list[str],
+        max_internal_subagents: int = 3,
+    ) -> str:
+        scope_list = ", ".join(target_files) if target_files else "(repository target files)"
+        guardrails = (
+            "## Execution Guardrails\n"
+            "- Work strictly within the current repository workspace; do not touch files outside it.\n"
+            f"- Modify ONLY these target files (plus corresponding tests): {scope_list}.\n"
+            "- Never modify `.git/` metadata, hooks, or configuration.\n"
+            f"- Keep internal parallel subagents to at most {max_internal_subagents} at a time, "
+            "each scoped to a single read/test task with a concise summary back.\n"
+            "- Do not repeat the same failing command or edit more than twice without changing "
+            "approach or reporting a blocker.\n"
+            "- End with a concise summary of changes made and files modified."
+        )
+        return f"{prompt.rstrip()}\n\n{guardrails}"
+
+    def run(self, ctx: WorkerExecutionContext) -> WorkerRunOutcome:
+        if ctx.sandbox_manager.dry_run:
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout="DRY_RUN_AGY_OK",
+            )
+
+        ctx.model_registry._check_breaker()
+        agy_cfg = ctx.model_registry.agy_config
+        runner = ctx.model_registry.agy_runner
+        guarded_prompt = self.build_guarded_prompt(
+            ctx.prompt,
+            target_files=ctx.target_files,
+            max_internal_subagents=agy_cfg.max_internal_subagents,
+        )
+        effective_rank = ctx.model_registry.resolve_rank_for_agent(
+            ctx.current_rank, "implementer_coder"
+        )
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
+
+        def _invoke(endpoint: ModelEndpointConfig) -> AgyTurnResult:
+            model = endpoint.model if endpoint.provider == "agy_cli" else None
+            effort = endpoint.effort if endpoint.provider == "agy_cli" else None
+            binary = endpoint.agy_binary if endpoint.provider == "agy_cli" else None
+            configured_agent = agy_cfg.agent_map.get("implementer_coder") or None
+            return runner.run_turn(
+                prompt=guarded_prompt,
+                cwd=Path(ctx.workspace_path),
+                timeout_seconds=agy_cfg.coding_timeout_seconds,
+                model=model,
+                effort=effort,
+                allow_edits=True,
+                permission_mode=agy_cfg.permission_mode,
+                binary_override=binary,
+                agent=configured_agent,
+                label=f"code-{ctx.ticket_id}",
+            )
+
+        try:
+            turn_res, routing = ctx.model_registry.invoke_with_failover(
+                requested_rank=effective_rank,
+                caller=_invoke,
+                escalated_from_rank=ctx.escalated_from_rank,
+                original_requested_rank=ctx.current_rank,
+                agent_name="implementer_coder",
+            )
+            ctx.model_registry.record_external_worker_telemetry(
+                prompt=guarded_prompt,
+                response_text=turn_res.response_text,
+                usage=turn_res.usage,
+                metadata=routing,
+                agent_name="implementer_coder",
+                started_iso=started_iso,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                status="OK",
+            )
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=0,
+                stdout=turn_res.response_text,
+                stderr=turn_res.stderr,
+                model_routing=routing,
+            )
+        except Exception as exc:
+            exit_code = exc.returncode if isinstance(exc, AgyCliError) else 1
+            cause = exc.__cause__
+            if isinstance(cause, AgyCliError) and cause.returncode:
+                exit_code = cause.returncode
+            fallback_routing = ModelBindingMetadata(
+                requested_rank=ctx.current_rank,
+                resolved_rank=effective_rank,
+                max_configured_rank=ctx.model_registry.max_rank,
+                resolved_provider=ctx.primary_model.provider,
+                resolved_model=ctx.primary_model.model,
+                fallback_index=0,
+                escalated_from_rank=ctx.escalated_from_rank,
+            )
+            ctx.model_registry.record_external_worker_telemetry(
+                prompt=guarded_prompt,
+                response_text="",
+                usage={},
+                metadata=fallback_routing,
+                agent_name="implementer_coder",
+                started_iso=started_iso,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                status="ERROR",
+                error_message=str(exc)[:400],
+            )
+            return WorkerRunOutcome(
+                adapter_name=self.name,
+                exit_code=exit_code or 1,
+                stderr=f"AgyWorkerAdapter failed: {exc}",
+                model_routing=fallback_routing,
+            )
+
+
 class GenericCliWorkerAdapter:
     """Template-driven CLI adapter supporting OpenCode, Claude Code, Codex CLI, or custom tools."""
 
@@ -448,14 +575,20 @@ def resolve_coding_worker_adapter(
     driver: DriverKind = "docker",
     dry_run: bool = False,
     custom_cli_config: dict[str, Any] | None = None,
+    primary_provider: str | None = None,
 ) -> CodingWorkerAdapter:
-    """Resolves the active CodingWorkerAdapter (defaulting to auto: aider with native_patch fallback)."""
+    """Resolves the active CodingWorkerAdapter (auto: agy for agy_cli, aider/native_patch otherwise)."""
     normalized = (mode or "auto").strip().lower()
 
     if normalized == "auto":
+        if primary_provider == "agy_cli":
+            return AgyWorkerAdapter()
         if driver in ("docker", "arapuca_vm") or dry_run or shutil.which("aider") is not None:
             return AiderWorkerAdapter()
         return NativePatchWorkerAdapter()
+
+    if normalized == "agy":
+        return AgyWorkerAdapter()
 
     if normalized == "aider":
         return AiderWorkerAdapter()

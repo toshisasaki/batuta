@@ -62,7 +62,11 @@ class RetrospectiveCuratorAgent:
         failure_diagnostics: list[str],
     ) -> CandidateInsight:
         joined = "; ".join(failure_diagnostics)[:600]
-        if self.model_registry is not None and not self.dry_run:
+        if (
+            self.model_registry is not None
+            and not self.dry_run
+            and not self.model_registry.resolves_to_agy_cli(1, self.agent_name)
+        ):
             try:
                 return invoke_structured_json(
                     self.model_registry,

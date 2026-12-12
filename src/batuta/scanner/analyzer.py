@@ -77,6 +77,7 @@ class ScannerAnalyzerAgent:
         numbered_slice: str,
         hydrated_context: dict[str, Any] | None,
         expanded_call_graph: str | None,
+        workspace_path: str | Path | None = None,
     ) -> FindingReport:
         user_prompt = build_scanner_slice_prompt(
             file_path=raw.file_path,
@@ -120,6 +121,7 @@ class ScannerAnalyzerAgent:
                 },
                 temperature=0.0,
                 repair_hint="Schema error: {exc}. Return ONLY valid FindingReport JSON.",
+                workspace_path=workspace_path,
             )
 
     def scan_repository(
@@ -217,6 +219,7 @@ class ScannerAnalyzerAgent:
                         numbered_slice=code_slice,
                         hydrated_context=hydrated_ctx,
                         expanded_call_graph=None,
+                        workspace_path=root,
                     )
 
                     # Only escalate uncertain findings or explicit step-up requests;
@@ -252,6 +255,7 @@ class ScannerAnalyzerAgent:
                             numbered_slice=full_slice,
                             hydrated_context=hydrated_ctx,
                             expanded_call_graph=expanded_ctx_for_file,
+                            workspace_path=root,
                         )
 
                     if report.confidence_score >= self.min_publish_confidence:

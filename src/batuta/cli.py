@@ -8,9 +8,9 @@ import os
 import shutil
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from batuta import __version__ as BATUTA_VERSION
 from batuta.cli_style import format_friendly_error, heading, status_badge
@@ -80,6 +80,91 @@ def _close_runtime_resources(
                 pass
 
 
+def _truthy_env(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_worker_mode(args: argparse.Namespace) -> str | None:
+    raw = os.environ.get("BATUTA_AGY_CODING_MODE")
+    if raw and str(raw).strip():
+        normalized = str(raw).strip().lower()
+        if normalized != "agy":
+            from batuta.gateway.agy_runner import AgyComplianceError
+
+            raise AgyComplianceError(
+                f"Unsupported BATUTA_AGY_CODING_MODE='{raw}'. Only 'agy' (headless Antigravity "
+                "coding subagent) is permitted with local agy_cli under Antigravity Terms of Use "
+                "Section 6(b)."
+            )
+        return "agy"
+    return None
+
+
+def _has_configured_inbound_webhooks() -> bool:
+    return any(
+        bool((os.environ.get(var) or "").strip())
+        for var in (
+            "BATUTA_GITHUB_WEBHOOK_SECRET",
+            "BATUTA_GITLAB_WEBHOOK_SECRET",
+            "BATUTA_FORGEJO_WEBHOOK_SECRET",
+        )
+    )
+
+
+def _load_model_registry(args: argparse.Namespace) -> ModelRegistry:
+    from batuta.gateway.agy_runner import (
+        AgyCliRunner,
+        AgyPermissionMode,
+        validate_agy_single_user_deployment,
+    )
+    from batuta.gateway.model_registry import ModelRegistry
+
+    registry = ModelRegistry(args.models_config)
+    use_local_agy = bool(getattr(args, "use_local_agy", False)) or _truthy_env(
+        "BATUTA_USE_LOCAL_AGY"
+    )
+    agy_model = getattr(args, "agy_model", None) or os.environ.get("BATUTA_AGY_MODEL") or None
+    raw_perm = (
+        getattr(args, "agy_permission_mode", None)
+        or os.environ.get("BATUTA_AGY_PERMISSION_MODE")
+        or None
+    )
+    agy_perm: AgyPermissionMode | None = None
+    if raw_perm:
+        norm_perm = str(raw_perm).strip().lower()
+        if norm_perm not in ("accept-edits", "auto", "dangerously-skip-permissions"):
+            raise ValueError(
+                f"Invalid agy permission mode '{raw_perm}'. "
+                "Expected one of: accept-edits, auto, dangerously-skip-permissions."
+            )
+        agy_perm = cast(AgyPermissionMode, norm_perm)
+    agy_binary = os.environ.get("BATUTA_AGY_BINARY") or None
+
+    if use_local_agy:
+        registry.apply_local_agy_override(
+            model=agy_model,
+            permission_mode=agy_perm,
+            binary=agy_binary,
+        )
+    elif agy_perm or agy_binary:
+        if agy_perm:
+            registry.config.agy.permission_mode = agy_perm
+        if agy_binary:
+            registry.config.agy.binary = agy_binary
+        registry._agy_runner = AgyCliRunner(registry.config.agy)
+
+    if registry.has_agy_cli:
+        effective_pg_dsn = getattr(args, "postgres_dsn", None) or os.environ.get(
+            "BATUTA_POSTGRES_DSN"
+        )
+        validate_agy_single_user_deployment(
+            command=str(getattr(args, "command", "run") or "run"),
+            postgres_dsn=effective_pg_dsn,
+        )
+
+    return registry
+
+
 def _build_deps(
     registry: ModelRegistry,
     sandbox_config: str,
@@ -93,6 +178,7 @@ def _build_deps(
     telemetry_db: str | None = None,
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
+    worker_mode: str | None = None,
 ) -> WorkflowDependencies:
     from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
     from batuta.deliberation.peer_review import PostImplementationPeerReviewer
@@ -137,7 +223,7 @@ def _build_deps(
         model_registry=registry,
         knowledge_store=knowledge_store,
         sandbox_manager=SandboxManager(sandbox_config, dry_run=dry_run),
-        coding_harness=HeadlessCodingHarness(),
+        coding_harness=HeadlessCodingHarness(worker_mode=worker_mode),
         gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
         pr_publisher=DraftPRPublisher(),
         proxy=proxy,
@@ -197,32 +283,37 @@ async def _managed_workflow_runtime(
     import shutil
     import tempfile
 
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.gateway.proxy import ModelGatewayProxy
     from batuta.governance.config import load_governance_config
     from batuta.graph.workflow import build_workflow_graph, create_checkpointer
 
     socket_dir = Path(tempfile.mkdtemp(prefix="batuta-proxy-"))
-    effective_registry = registry or ModelRegistry(args.models_config)
+    effective_registry = registry or _load_model_registry(args)
     effective_gov = gov_cfg or load_governance_config(args.governance_config)
+    effective_worker_mode = _resolve_worker_mode(args)
     deps: WorkflowDependencies | None = None
     try:
-        async with ModelGatewayProxy(
-            effective_registry, socket_dir=socket_dir, tcp_port=0
-        ) as proxy:
+        proxy_cm: Any = (
+            nullcontext(None)
+            if effective_registry.uses_agy_cli_only
+            else ModelGatewayProxy(effective_registry, socket_dir=socket_dir, tcp_port=0)
+        )
+        if effective_registry.uses_agy_cli_only:
+            proxy_obj: ModelGatewayProxy | None = None
             deps = _build_deps(
                 registry=effective_registry,
                 sandbox_config=args.sandbox_config,
                 knowledge_dir=args.knowledge_dir,
                 driver=getattr(args, "driver", None),
                 dry_run=bool(getattr(args, "dry_run", False)),
-                proxy=proxy,
+                proxy=proxy_obj,
                 preemption=preemption,
                 governance_config_path=args.governance_config,
                 gov_cfg=effective_gov,
                 telemetry_db=args.telemetry_db,
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
+                worker_mode=effective_worker_mode,
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
@@ -233,6 +324,32 @@ async def _managed_workflow_runtime(
                     options=_workflow_options(fast_path),
                 )
                 yield deps, graph, effective_gov
+        else:
+            async with proxy_cm as proxy:
+                deps = _build_deps(
+                    registry=effective_registry,
+                    sandbox_config=args.sandbox_config,
+                    knowledge_dir=args.knowledge_dir,
+                    driver=getattr(args, "driver", None),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    proxy=proxy,
+                    preemption=preemption,
+                    governance_config_path=args.governance_config,
+                    gov_cfg=effective_gov,
+                    telemetry_db=args.telemetry_db,
+                    audit_db=args.audit_db,
+                    postgres_dsn=args.postgres_dsn,
+                    worker_mode=effective_worker_mode,
+                )
+                async with create_checkpointer(
+                    args.postgres_dsn, sqlite_path=args.checkpoints_db
+                ) as checkpointer:
+                    graph = build_workflow_graph(
+                        deps,
+                        checkpointer=checkpointer,
+                        options=_workflow_options(fast_path),
+                    )
+                    yield deps, graph, effective_gov
     finally:
         if deps is not None:
             _close_runtime_resources(deps.telemetry_store, deps.notifier)
@@ -243,13 +360,12 @@ def _build_scheduler_stack(
     args: argparse.Namespace,
 ) -> tuple[ModelRegistry, GovernanceConfig, Any, PreemptionCoordinator, DualTrackScheduler]:
     from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.governance.config import load_governance_config
     from batuta.governance.policies import GovernancePolicyEngine
     from batuta.storage import create_backlog_store
     from batuta.triage.router import TriageRouterAgent
 
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     gov_cfg = load_governance_config(args.governance_config)
     backlog_store = create_backlog_store(
         args.backlog_db, postgres_dsn=getattr(args, "postgres_dsn", None)
@@ -396,7 +512,6 @@ async def _resume_task(args: argparse.Namespace) -> int:
 def _cmd_scan(args: argparse.Namespace) -> int:
     from batuta.backlog.github_sync import GitHubIssueSync
     from batuta.backlog.scheduler import DualTrackScheduler
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.governance.circuit_breaker import TicketCircuitBreaker
     from batuta.governance.config import load_governance_config
     from batuta.governance.policies import GovernancePolicyEngine
@@ -411,7 +526,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     from batuta.triage.router import TriageRouterAgent
     from batuta.triage.schemas import IncomingWorkItem
 
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
         args.telemetry_db,
@@ -510,7 +625,6 @@ def _cmd_inject_feature(args: argparse.Namespace) -> int:
     import uuid
 
     from batuta.backlog.scheduler import DualTrackScheduler
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.governance.circuit_breaker import TicketCircuitBreaker
     from batuta.governance.config import load_governance_config
     from batuta.governance.policies import GovernancePolicyEngine
@@ -519,7 +633,7 @@ def _cmd_inject_feature(args: argparse.Namespace) -> int:
     from batuta.triage.router import TriageRouterAgent
     from batuta.triage.schemas import IncomingWorkItem
 
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     gov_cfg = load_governance_config(args.governance_config)
     telemetry_store = create_telemetry_store(
         args.telemetry_db,
@@ -616,11 +730,10 @@ async def _cmd_worker(args: argparse.Namespace) -> int:
 
 
 def _cmd_post_merge(args: argparse.Namespace) -> int:
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.knowledge.curator_agent import RetrospectiveCuratorAgent
     from batuta.storage import create_backlog_store, create_knowledge_store
 
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     knowledge_store = create_knowledge_store(args.knowledge_dir, postgres_dsn=args.postgres_dsn)
     backlog_store = create_backlog_store(args.backlog_db, postgres_dsn=args.postgres_dsn)
     if backlog_store.get_ticket(args.ticket_id) is not None:
@@ -682,9 +795,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     import yaml
 
     from batuta.benchmark.runner import BenchmarkSuiteRunner
-    from batuta.gateway.model_registry import ModelRegistry
 
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     runner = BenchmarkSuiteRunner(registry)
     if args.live:
         report = runner.run_live_replay(
@@ -832,10 +944,26 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
 
     from batuta.backlog.github_sync import GitHubIssueSync
     from batuta.backlog.scheduler import default_worker_concurrency, run_worker_loop
+    from batuta.gateway.agy_runner import AgyComplianceError, validate_agy_single_user_deployment
     from batuta.mcp_server.http_server import BatutaControlHttpServer
     from batuta.mcp_server.service import BatutaControlService
 
-    registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
+    try:
+        registry, gov_cfg, backlog_store, preemption, scheduler = _build_scheduler_stack(args)
+        if registry.has_agy_cli:
+            effective_pg_dsn = args.postgres_dsn or os.environ.get("BATUTA_POSTGRES_DSN")
+            validate_agy_single_user_deployment(
+                command="serve",
+                host=args.host,
+                postgres_dsn=effective_pg_dsn,
+                require_signed_reviewer_tokens=(
+                    gov_cfg.control_server.require_signed_reviewer_tokens
+                ),
+                webhooks_configured=_has_configured_inbound_webhooks(),
+            )
+    except AgyComplianceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     async with _managed_workflow_runtime(
         args, registry=registry, gov_cfg=gov_cfg, preemption=preemption
     ) as (deps, graph, effective_gov):
@@ -1010,6 +1138,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         sandbox_config=args.sandbox_config,
         checkpoints_db=args.checkpoints_db,
         postgres_dsn=args.postgres_dsn,
+        use_local_agy=bool(getattr(args, "use_local_agy", False)),
+        agy_model=getattr(args, "agy_model", None),
+        agy_permission_mode=getattr(args, "agy_permission_mode", None),
     )
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -1170,6 +1301,9 @@ def _cmd_config(args: argparse.Namespace) -> int:
             sandbox_config=args.sandbox_config,
             governance_config=args.governance_config,
             benchmarks_config=args.benchmarks_config,
+            use_local_agy=bool(getattr(args, "use_local_agy", False)),
+            agy_model=getattr(args, "agy_model", None),
+            agy_permission_mode=getattr(args, "agy_permission_mode", None),
         )
         if args.format == "json":
             print(json.dumps(report, indent=2))
@@ -1189,7 +1323,6 @@ def _cmd_completion(args: argparse.Namespace) -> int:
 async def _cmd_fix(args: argparse.Namespace) -> int:
     import uuid
 
-    from batuta.gateway.model_registry import ModelRegistry
     from batuta.graph.state import TaskInput
     from batuta.triage.file_finder import discover_relevant_files
 
@@ -1197,7 +1330,7 @@ async def _cmd_fix(args: argparse.Namespace) -> int:
     ticket_id = args.ticket_id or f"FIX-{uuid.uuid4().hex[:6].upper()}"
     title = (args.title or prompt_text[:72]).strip()
     repo_path = str(Path(args.repo).resolve())
-    registry = ModelRegistry(args.models_config)
+    registry = _load_model_registry(args)
     target_files = (
         list(args.files)
         if args.files
@@ -1432,6 +1565,26 @@ def _add_config_args(
 ) -> None:
     if models:
         parser.add_argument("--models-config", default="config/models.yaml")
+        parser.add_argument(
+            "--use-local-agy",
+            action="store_true",
+            default=False,
+            help=(
+                "Delegate planning, coding, and review to local Antigravity CLI (agy) headless "
+                "subagents (single-user local workstation only)"
+            ),
+        )
+        parser.add_argument(
+            "--agy-model",
+            default=None,
+            help="Override model ID for all ranks under --use-local-agy (default: rank-tiered models + effort)",
+        )
+        parser.add_argument(
+            "--agy-permission-mode",
+            choices=["accept-edits", "auto", "dangerously-skip-permissions"],
+            default=None,
+            help="Permission mode for local agy coding worker (default: accept-edits with --sandbox)",
+        )
     if sandbox:
         parser.add_argument("--sandbox-config", default="config/sandbox.yaml")
     if governance:

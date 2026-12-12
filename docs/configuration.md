@@ -16,17 +16,28 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 | `escalation_policy.step_up_on_failure` | `bool` | `true` | Automatically increment rank (`N → N+1`) after verification failure or low scanner confidence |
 | `escalation_policy.request_timeout_seconds` | `int` | `300` | Per-request LLM timeout (seconds) before classifying as `timeout` and failing over |
 | `tiers[].rank` | `int` | *required* | Positive integer rank (`1` = fastest/cheapest, `N` = strongest reasoning) |
-| `tiers[].primary.provider` | `enum` | *required* | One of: `openai_compatible`, `google`, `openai`, `anthropic`, `deepseek` |
-| `tiers[].primary.model` | `str` | *required* | Model identifier (normalized automatically for LiteLLM) |
+| `tiers[].primary.provider` | `enum` | *required* | One of: `openai_compatible`, `google`, `openai`, `anthropic`, `deepseek`, `agy_cli` |
+| `tiers[].primary.model` | `str` | *required* | Model identifier (normalized automatically for LiteLLM, or passed to `agy --model`; `"default"` omits `--model`) |
 | `tiers[].primary.base_url` | `str \| null` | `null` | Base URL for `openai_compatible` endpoints (e.g., `http://localhost:11434/v1`) |
 | `tiers[].primary.api_key_env` | `str \| null` | `null` | Name of the environment variable holding the provider API key |
-| `tiers[].primary.timeout_seconds` | `int \| null` | `null` | Optional per-endpoint timeout override (seconds); defaults to `escalation_policy.request_timeout_seconds` |
+| `tiers[].primary.effort` | `enum \| null` | `null` | Optional `agy_cli` reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `tiers[].primary.agy_binary` | `str \| null` | `null` | Optional per-endpoint override for the local `agy` binary path |
 | `tiers[].fallbacks` | `list` | `[]` | Ordered list of intra-rank failover endpoints (same schema as `primary`) |
 | `agent_overrides.<role>.min_rank` | `int` | `1` | Minimum rank allowed for this agent role (clamps lower requests upward) |
 | `agent_overrides.<role>.max_rank` | `int` | `max_rank` | Maximum rank allowed for this agent role (clamps higher requests downward) |
-| `embeddings.provider` | `enum` | `hash` | Semantic embedder for memory retrieval & deduplication: `hash` (offline) or `litellm` |
+| `embeddings.provider` | `enum` | `hash` | Semantic embedder for memory retrieval & deduplication: `hash` (offline, forced under `--use-local-agy`) or `litellm` |
 | `embeddings.model` | `str` | `text-embedding-3-small` | LiteLLM embedding model used when `embeddings.provider: litellm` |
 | `embeddings.dimensions` | `int` | `256` | Vector dimensionality (`>= 16`) |
+| `agy.binary` | `str` | `"agy"` | Local Antigravity CLI executable name or path |
+| `agy.planning_timeout_seconds` | `int` | `180` | Per-turn timeout for workspace-aware read-only planning/review `agy --mode plan` subagents |
+| `agy.coding_timeout_seconds` | `int` | `600` | Per-turn timeout for bounded `AgyWorkerAdapter` coding subagents |
+| `agy.max_concurrent_calls` | `int` | `2` | Semaphore ceiling on concurrent `agy` subprocesses (protects account quota) |
+| `agy.max_internal_subagents` | `int` | `3` | Prompt cap on internal subagents per `agy` turn |
+| `agy.permission_mode` | `enum` | `"accept-edits"` | Coding worker mode: `accept-edits` (with `--sandbox`), `auto`, or `dangerously-skip-permissions` (isolated VMs/containers only) |
+| `agy.use_sandbox` | `bool` | `true` | Passes `--sandbox` to `agy` unless `dangerously-skip-permissions` is active |
+| `agy.use_json_schema` | `bool` | `true` | Passes `--json-schema <file>` for structured planning/review deliverables |
+| `agy.agent_map` | `dict[str, str]` | `{}` | Optional mapping from Batuta role (`lead_architect`, `qa_strategist`, `security_auditor`, `implementer_coder`, `scanner_analyzer`) to custom Antigravity `--agent` names |
+| `agy.log_dir` | `str` | `".batuta/logs/agy"` | Directory for unique per-invocation `--log-file` diagnostics |
 
 ### Supported Agent Role Keys
 
@@ -39,6 +50,7 @@ Controls how relative capability ranks (`1..N`) map to LLM providers, horizontal
 - `anthropic` → `anthropic/<model>`
 - `deepseek` → `deepseek/<model>` (defaults `api_key_env` to `DEEPSEEK_API_KEY`)
 - `openai_compatible` → `openai/<model>` with `api_base=<base_url>`
+- `agy_cli` → local Antigravity CLI (`agy`) headless subagent invoked in the real repository/workspace (`cwd`) with `--input-format text --output-format json --print-timeout`, `--mode plan --sandbox --json-schema` for read-only planning/review/scanning subagents, and `--mode accept-edits --sandbox` (via `AgyWorkerAdapter`) for coding. **Compliance guardrails (Antigravity Terms of Use Section 6):** `agy_cli` is **never** exposed as a raw chat-completion backend (`ModelRegistry.chat_completion()`, `ModelGatewayProxy`, `aider`, and `native_patch` all refuse `agy_cli`), triage & curator stay deterministic, and multi-user deployments (non-loopback `batuta serve`, signed multi-reviewer tokens, shared PostgreSQL clusters, or inbound VCS webhooks) are blocked when local `agy` is active. Pre-authenticate once interactively via `agy` and verify with `agy models`. Enable locally via `--use-local-agy`, `BATUTA_USE_LOCAL_AGY=1`, or the `local-agy` preset in `batuta setup`.
 
 ### Example (`config/models.yaml`)
 
@@ -108,8 +120,7 @@ Configures the isolation backend, security hardening flags, and resource quotas 
 | :--- | :--- | :--- | :--- |
 | `default_driver` | `enum` | `docker` | Default sandbox backend: `docker`, `arapuca_vm`, or `arapuca_process` |
 | `gvisor_enabled` | `bool` | `true` | Attempt `--runtime=runsc` for Docker; falls back gracefully to host runtime if absent |
-| `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`aider` with `native_patch` fallback), `aider`, `native_patch`, `custom_cli`, or plugin name |
-| `custom_worker_cli.name` | `str` | `"custom_cli"` | Display/telemetry adapter name recorded in patch results & UI inspector |
+| `coding_worker` | `enum` | `auto` | Coding worker backend: `auto` (`agy` for `agy_cli` models, otherwise `aider` with `native_patch` fallback), `agy`, `aider`, `native_patch`, `custom_cli`, or plugin name |
 | `custom_worker_cli.command_template` | `list[str]` | `[]` | Template argv for `coding_worker: custom_cli` supporting `{prompt}`, `{model}`, `{provider}`, `{files}` |
 
 ### Replacing Aider with a Custom Coding CLI (`custom_cli`) or Plugin
@@ -369,6 +380,10 @@ Passed to `batuta run --task-file <path>`:
 | `OPENAI_API_KEY` | `ModelRegistry` | OpenAI API key (if referenced by `api_key_env`) |
 | `ANTHROPIC_API_KEY` | `ModelRegistry` | Anthropic API key (if referenced by `api_key_env`) |
 | `DEEPSEEK_API_KEY` | `ModelRegistry` | DeepSeek API key (default for `provider: deepseek`) |
+| `BATUTA_USE_LOCAL_AGY` | `cli` & `cli_diagnostics` | Set to `1` to delegate planning, coding, and review to local `agy` headless subagents (single-user local workstation only) |
+| `BATUTA_AGY_MODEL` | `cli` & `cli_diagnostics` | Optional single `agy` model override across all ranks (overrides rank-tiered model defaults) |
+| `BATUTA_AGY_PERMISSION_MODE` | `cli` & `cli_diagnostics` | Optional permission mode for `AgyWorkerAdapter`: `accept-edits` (default), `auto`, or `dangerously-skip-permissions` |
+| `BATUTA_AGY_BINARY` | `cli` & `cli_diagnostics` | Optional override for the local `agy` executable path |
 | `LITELLM_LOCAL_MODEL_COST_MAP` | `ModelRegistry` | Automatically defaulted to `"True"` to avoid network calls on import |
 | `BATUTA_POSTGRES_DSN` | `create_checkpointer` & `batuta.storage` | PostgreSQL DSN enabling pooled (`psycopg_pool`) `AsyncPostgresSaver`, `PostgresBacklogStore`, `PostgresTelemetryStore`, `PostgresKnowledgeStore`, `PostgresGovernanceAuditLog`, and `LISTEN/NOTIFY` SSE relay |
 | `BATUTA_CONTROL_TOKEN` | `BatutaControlHttpServer` & `ReviewerTokenManager` | Master Bearer token / HMAC-SHA256 signing secret for `btk.*` reviewer tokens |

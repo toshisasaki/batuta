@@ -119,8 +119,13 @@ class TriageRouterAgent:
         requested_rank = min(2, self.model_registry.max_rank) if needs_step_up else 1
         escalated_from = 1 if (needs_step_up and requested_rank > 1) else None
 
-        # Short-circuit confirmed deterministic duplicates before spending an LLM call
-        if self.dry_run or (dedup_match is not None and dedup_match.is_duplicate):
+        # Short-circuit confirmed deterministic duplicates and agy_cli (which is reserved for
+        # workspace-aware headless subagents, not raw stateless classification).
+        if (
+            self.dry_run
+            or (dedup_match is not None and dedup_match.is_duplicate)
+            or self.model_registry.resolves_to_agy_cli(requested_rank, self.agent_name)
+        ):
             ep = self.model_registry.get_candidates(requested_rank)[0]
             routing = ModelBindingMetadata(
                 requested_rank=requested_rank,

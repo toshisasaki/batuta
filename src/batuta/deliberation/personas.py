@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel
@@ -47,6 +48,7 @@ def _invoke_structured(
     extra_fields: dict[str, Any] | None = None,
     default_fields: dict[str, Any] | None = None,
     temperature: float = 0.1,
+    workspace_path: str | Path | None = None,
 ) -> _TModel:
     return invoke_structured_json(
         registry,
@@ -57,6 +59,7 @@ def _invoke_structured(
         extra_fields=extra_fields,
         default_fields=default_fields,
         temperature=temperature,
+        workspace_path=workspace_path,
     )
 
 
@@ -82,6 +85,7 @@ class LeadArchitectAgent:
         qa_feedback: TestPlan | None = None,
         security_feedback: AuditVerdict | None = None,
         human_revision_notes: str | None = None,
+        workspace_path: str | Path | None = None,
     ) -> ImplementationSpec:
         user_prompt = build_architect_turn_prompt(
             ticket_id=ticket_id,
@@ -106,6 +110,7 @@ class LeadArchitectAgent:
             schema_cls=ImplementationSpec,
             extra_fields={"ticket_id": ticket_id},
             default_fields={"spec_id": f"SPEC-{ticket_id}-R{round_number}"},
+            workspace_path=workspace_path,
         )
 
 
@@ -128,6 +133,7 @@ class QATestStrategistAgent:
         spec: ImplementationSpec,
         round_number: int = 1,
         prior_test_plan: TestPlan | None = None,
+        workspace_path: str | Path | None = None,
     ) -> TestPlan:
         user_prompt = build_qa_turn_prompt(
             ticket_id=ticket_id,
@@ -149,6 +155,7 @@ class QATestStrategistAgent:
             schema_cls=TestPlan,
             extra_fields={"ticket_id": ticket_id},
             default_fields={"plan_id": f"PLAN-{ticket_id}-R{round_number}"},
+            workspace_path=workspace_path,
         )
 
     def review_post_implementation_diff(
@@ -160,6 +167,7 @@ class QATestStrategistAgent:
         git_diff: str,
         verification_report: dict[str, Any],
         hydrated_context: dict[str, Any] | None = None,
+        workspace_path: str | Path | None = None,
     ) -> QADiffReviewVerdict:
         user_prompt = build_qa_diff_review_prompt(
             ticket_id=ticket_id,
@@ -179,6 +187,7 @@ class QATestStrategistAgent:
             ],
             schema_cls=QADiffReviewVerdict,
             extra_fields={"ticket_id": ticket_id},
+            workspace_path=workspace_path,
         )
 
 
@@ -202,6 +211,7 @@ class SecurityStandardsAuditorAgent:
         test_plan: TestPlan,
         round_number: int = 1,
         prior_audit_verdict: AuditVerdict | None = None,
+        workspace_path: str | Path | None = None,
     ) -> AuditVerdict:
         user_prompt = build_security_design_turn_prompt(
             ticket_id=ticket_id,
@@ -224,6 +234,7 @@ class SecurityStandardsAuditorAgent:
             schema_cls=AuditVerdict,
             extra_fields={"ticket_id": ticket_id, "phase": "PRE_IMPLEMENTATION_DESIGN"},
             default_fields={"audit_id": f"AUD-DES-{ticket_id}-R{round_number}"},
+            workspace_path=workspace_path,
         )
 
     def audit_diff(
@@ -235,6 +246,7 @@ class SecurityStandardsAuditorAgent:
         git_diff: str,
         verification_report: dict[str, Any],
         hydrated_context: dict[str, Any] | None = None,
+        workspace_path: str | Path | None = None,
     ) -> AuditVerdict:
         user_prompt = build_security_diff_review_prompt(
             ticket_id=ticket_id,
@@ -255,4 +267,5 @@ class SecurityStandardsAuditorAgent:
             schema_cls=AuditVerdict,
             extra_fields={"ticket_id": ticket_id, "phase": "POST_IMPLEMENTATION_DIFF"},
             default_fields={"audit_id": f"AUD-DIFF-{ticket_id}"},
+            workspace_path=workspace_path,
         )

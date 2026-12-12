@@ -162,9 +162,7 @@ class BenchmarkSuiteRunner:
                 gov_cfg = load_governance_config(governance_config)
                 tel_store = TelemetryStore(tmp / "telemetry.db")
                 socket_dir = tmp / "proxy"
-                async with ModelGatewayProxy(
-                    self.model_registry, socket_dir=socket_dir, tcp_port=0
-                ) as proxy:
+                async def _run_with_proxy(proxy_obj: Any | None) -> tuple[bool, int, int, int, float]:
                     deps = WorkflowDependencies(
                         model_registry=self.model_registry,
                         knowledge_store=KnowledgeStore(tmp / "knowledge"),
@@ -175,7 +173,7 @@ class BenchmarkSuiteRunner:
                             max_attempts=profile.max_attempts,
                         ),
                         pr_publisher=DraftPRPublisher(),
-                        proxy=proxy,
+                        proxy=proxy_obj,
                         persist_knowledge=False,
                         dry_run_vcs=True,
                         deliberation_orchestrator=BatutaGroupChatOrchestrator(
@@ -232,6 +230,13 @@ class BenchmarkSuiteRunner:
                         usage.total_tokens,
                         usage.total_cost_usd,
                     )
+
+                if self.model_registry.uses_agy_cli_only:
+                    return await _run_with_proxy(None)
+                async with ModelGatewayProxy(
+                    self.model_registry, socket_dir=socket_dir, tcp_port=0
+                ) as proxy:
+                    return await _run_with_proxy(proxy)
         finally:
             self.model_registry.attach_telemetry(prev_tel, prev_brk)
 
