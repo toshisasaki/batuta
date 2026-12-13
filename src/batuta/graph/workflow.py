@@ -5,7 +5,7 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,6 +15,7 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from batuta.artifacts import TicketArtifactStore
 from batuta.backlog.scheduler import PreemptionCoordinator
 from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
 from batuta.deliberation.peer_review import PostImplementationPeerReviewer
@@ -75,6 +76,8 @@ class WorkflowDependencies:
     governance_policy: GovernancePolicyEngine | None = None
     audit_log: GovernanceAuditLog | None = None
     notifier: InterruptNotifier | None = None
+    artifact_store: TicketArtifactStore | None = None
+    on_phase_event: Callable[[dict[str, Any]], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -434,6 +437,64 @@ class WorkflowNodes:
         ws_path = state.get("workspace_path")
         if ws_path and state.get("workspace_ephemeral") is True:
             shutil.rmtree(ws_path, ignore_errors=True)
+
+    def _emit_phase_event(
+        self,
+        state: BatutaWorkflowState,
+        *,
+        current_node: str,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        cb = self.deps.on_phase_event
+        if cb is None:
+            return
+        task = state["task"]
+        try:
+            cb(
+                {
+                    "thread_id": state["thread_id"],
+                    "ticket_id": task["ticket_id"],
+                    "title": task.get("title", ""),
+                    "track": state.get("track", ""),
+                    "current_node": current_node,
+                    "status": status,
+                    "rank": state.get("current_rank"),
+                    "attempt": state.get("attempt_number"),
+                    "active": True,
+                    "detail": detail,
+                }
+            )
+        except Exception:
+            pass
+
+    def _record_artifact_json(self, ticket_id: str, filename: str, payload: Any) -> None:
+        if self.deps.artifact_store is None:
+            return
+        try:
+            self.deps.artifact_store.record_json(ticket_id, filename, payload)
+        except Exception:
+            pass
+
+    def _record_artifact_diff(self, ticket_id: str, diff_text: str | None) -> None:
+        if self.deps.artifact_store is None or not diff_text:
+            return
+        try:
+            self.deps.artifact_store.record_diff(ticket_id, diff_text)
+        except Exception:
+            pass
+
+    def _record_artifact_error(
+        self, ticket_id: str, phase: str, exc: Exception, attempt: int | None = None
+    ) -> None:
+        if self.deps.artifact_store is None:
+            return
+        try:
+            self.deps.artifact_store.record_error(
+                ticket_id, phase=phase, error_message=str(exc), attempt=attempt
+            )
+        except Exception:
+            pass
 
     def _tel_ctx(self, state: BatutaWorkflowState, phase: str) -> Any:
         if not self.flags.enable_telemetry_and_breakers:
@@ -833,6 +894,7 @@ class WorkflowNodes:
             out["policy_gate_approved"] = bool(state.get("policy_gate_approved", False))
             out["circuit_breaker_error"] = None
             out["attestation_records"] = list(state.get("attestation_records") or [])
+        self._record_artifact_json(task_obj.ticket_id, "00_task.json", out["task"])
         return out
 
     def hydrate_context(self, state: BatutaWorkflowState) -> dict[str, Any]:
@@ -892,13 +954,15 @@ class WorkflowNodes:
             embedder=self.deps.model_registry.build_embedder(),
         )
 
+        hydrated_payload = {
+            "active": [e.model_dump() for e in hydrated["active"]],
+            "suspect": [e.model_dump() for e in hydrated["suspect"]],
+            "semantic_lessons": [e.model_dump() for e in semantic_lessons],
+            "quirks_markdown": quirks,
+        }
+        self._record_artifact_json(task["ticket_id"], "01_hydrated_context.json", hydrated_payload)
         return {
-            "hydrated_context": {
-                "active": [e.model_dump() for e in hydrated["active"]],
-                "suspect": [e.model_dump() for e in hydrated["suspect"]],
-                "semantic_lessons": [e.model_dump() for e in semantic_lessons],
-                "quirks_markdown": quirks,
-            },
+            "hydrated_context": hydrated_payload,
             "session_annotations": annotations,
             "status": "CONTEXT_HYDRATED",
         }
@@ -987,22 +1051,60 @@ class WorkflowNodes:
         )
         self._check_preemption(state, "run_deliberation")
         task = state["task"]
+        ticket_id = task["ticket_id"]
+        self._emit_phase_event(
+            state,
+            current_node="run_deliberation",
+            status="DEBATING",
+            detail="Running Lead Architect / QA / Security deliberation",
+        )
+
+        def _on_turn(turn_record: Any) -> None:
+            if self.deps.artifact_store is not None:
+                try:
+                    self.deps.artifact_store.record_deliberation_turn(
+                        ticket_id,
+                        turn_number=turn_record.turn_number,
+                        speaker=turn_record.speaker,
+                        payload=turn_record.model_dump(),
+                    )
+                except Exception:
+                    pass
+            self._emit_phase_event(
+                state,
+                current_node="run_deliberation",
+                status="DEBATING",
+                detail=(
+                    f"Turn {turn_record.turn_number} ({turn_record.speaker}): "
+                    f"{str(turn_record.summary)[:140]}"
+                ),
+            )
+
         try:
             if self.circuit_breaker is not None:
-                self.circuit_breaker.check_before_step(task["ticket_id"])
+                self.circuit_breaker.check_before_step(ticket_id)
             with self._tel_ctx(state, "DEBATE"):
                 repo_path = task["repo_url"] if Path(task["repo_url"]).exists() else None
                 result = self.orchestrator.run_debate(
-                    ticket_id=task["ticket_id"],
+                    ticket_id=ticket_id,
                     title=task["title"],
                     description=task["description"],
                     target_files=task["target_files"],
                     repo_path=repo_path,
                     hydrated_context=state.get("hydrated_context"),
                     human_revision_notes=state.get("human_debate_guidance"),
+                    on_turn_complete=_on_turn,
                 )
         except CircuitBreakerTrippedError as exc:
+            self._record_artifact_error(
+                ticket_id, "run_deliberation", exc, state.get("attempt_number")
+            )
             return self._trip_breaker(state, exc, "DEBATE")  # type: ignore[return-value]
+        except Exception as exc:
+            self._record_artifact_error(
+                ticket_id, "run_deliberation", exc, state.get("attempt_number")
+            )
+            raise
 
         self._record_node_span(
             state,
@@ -1026,18 +1128,26 @@ class WorkflowNodes:
             hitl_stage = "BREAKING_CHANGE"
 
         delib_dict = result.model_dump()
+        spec_dict = result.implementation_spec.model_dump() if result.implementation_spec else None
+        tp_dict = result.test_plan.model_dump() if result.test_plan else None
+        audit_dict = result.audit_verdict.model_dump() if result.audit_verdict else None
+
+        self._record_artifact_json(ticket_id, "02_deliberation.json", delib_dict)
+        if spec_dict is not None:
+            self._record_artifact_json(ticket_id, "02_implementation_spec.json", spec_dict)
+        if tp_dict is not None:
+            self._record_artifact_json(ticket_id, "02_test_plan.json", tp_dict)
+        if audit_dict is not None:
+            self._record_artifact_json(ticket_id, "02_design_audit.json", audit_dict)
+
         next_target = route_after_deliberation({**state, "deliberation_result": delib_dict})
         return Command(
             goto=next_target,
             update={
                 "deliberation_result": delib_dict,
-                "implementation_spec": (
-                    result.implementation_spec.model_dump() if result.implementation_spec else None
-                ),
-                "test_plan": result.test_plan.model_dump() if result.test_plan else None,
-                "design_audit_verdict": (
-                    result.audit_verdict.model_dump() if result.audit_verdict else None
-                ),
+                "implementation_spec": spec_dict,
+                "test_plan": tp_dict,
+                "design_audit_verdict": audit_dict,
                 "current_rank": next_rank,
                 "hitl_stage": hitl_stage,
                 "session_annotations": annotations,
@@ -1093,6 +1203,12 @@ class WorkflowNodes:
             else None
         )
 
+        self._emit_phase_event(
+            state,
+            current_node="run_implementer",
+            status="IMPLEMENTING",
+            detail=f"Attempt {state['attempt_number']} (Rank {state['current_rank']})",
+        )
         try:
             if self.circuit_breaker is not None:
                 self.circuit_breaker.check_before_step(task["ticket_id"])
@@ -1117,6 +1233,9 @@ class WorkflowNodes:
                     should_cancel=should_cancel_fn,
                 )
         except CircuitBreakerTrippedError as exc:
+            self._record_artifact_error(
+                task["ticket_id"], "run_implementer", exc, state.get("attempt_number")
+            )
             return self._trip_breaker(
                 {
                     **state,
@@ -1127,6 +1246,23 @@ class WorkflowNodes:
                 exc,
                 "IMPLEMENT",
             )
+        except Exception as exc:
+            self._record_artifact_error(
+                task["ticket_id"], "run_implementer", exc, state.get("attempt_number")
+            )
+            raise
+
+        patch_dict = patch_result.model_dump()
+        self._record_artifact_json(task["ticket_id"], "03_patch_result.json", patch_dict)
+        diff_sha, preview_diff = self._snapshot_workspace_diff(
+            {
+                **state,
+                "sandbox_id": sandbox_id,
+                "workspace_path": ws_path,
+                "workspace_ephemeral": ws_ephemeral,
+            }
+        )
+        self._record_artifact_diff(task["ticket_id"], preview_diff)
 
         annotations = self._append_insight_annotations(
             state, "IMPLEMENT", patch_result.discovered_insights
@@ -1146,7 +1282,8 @@ class WorkflowNodes:
                 "sandbox_id": sandbox_id,
                 "workspace_path": ws_path,
                 "workspace_ephemeral": ws_ephemeral,
-                "patch_result": patch_result.model_dump(),
+                "patch_result": patch_dict,
+                "pending_diff_sha256": diff_sha,
                 "latest_git_diff": preview_diff,
                 "session_annotations": annotations,
                 "status": "IMPLEMENTING",
@@ -1167,6 +1304,12 @@ class WorkflowNodes:
         sandbox_id = state["sandbox_id"]
         assert sandbox_id is not None
 
+        self._emit_phase_event(
+            state,
+            current_node="run_verification",
+            status="VERIFYING",
+            detail=f"Running verification gates (attempt {state['attempt_number']})",
+        )
         try:
             if self.circuit_breaker is not None:
                 self.circuit_breaker.check_before_step(task["ticket_id"])
@@ -1184,6 +1327,9 @@ class WorkflowNodes:
                     run_kwargs["test_plan"] = state.get("test_plan")
                 report = self.deps.gate_runner.run_in_sandbox(**run_kwargs)
         except CircuitBreakerTrippedError as exc:
+            self._record_artifact_error(
+                task["ticket_id"], "run_verification", exc, state.get("attempt_number")
+            )
             return self._trip_breaker(state, exc, "VERIFY")
 
         self._record_node_span(
@@ -1194,6 +1340,7 @@ class WorkflowNodes:
         )
 
         report_dict = report.model_dump()
+        self._record_artifact_json(task["ticket_id"], "04_verification_report.json", report_dict)
         route = route_after_verification(
             {**state, "verification_report": report_dict},
             max_configured_rank=self.deps.model_registry.max_rank,
@@ -1267,6 +1414,12 @@ class WorkflowNodes:
 
         task = state["task"]
         spec, test_plan = self._build_fallback_spec_and_plan(state)
+        self._emit_phase_event(
+            state,
+            current_node="run_peer_review",
+            status="CODE_REVIEW",
+            detail="Running Security & QA post-implementation diff review",
+        )
         try:
             if self.circuit_breaker is not None:
                 self.circuit_breaker.check_before_step(task["ticket_id"])
@@ -1281,7 +1434,15 @@ class WorkflowNodes:
                     hydrated_context=state.get("hydrated_context"),
                 )
         except CircuitBreakerTrippedError as exc:
+            self._record_artifact_error(
+                task["ticket_id"], "run_peer_review", exc, state.get("attempt_number")
+            )
             return self._trip_breaker(state, exc, "CODE_REVIEW")
+        except Exception as exc:
+            self._record_artifact_error(
+                task["ticket_id"], "run_peer_review", exc, state.get("attempt_number")
+            )
+            raise
 
         self._record_node_span(
             state,
@@ -1295,6 +1456,7 @@ class WorkflowNodes:
 
         rejections = state.get("peer_review_rejections", 0) + (0 if review.approved else 1)
         review_dict = review.model_dump()
+        self._record_artifact_json(task["ticket_id"], "05_peer_review.json", review_dict)
         route = route_after_peer_review(
             {
                 **state,
@@ -1310,6 +1472,7 @@ class WorkflowNodes:
             else route
         )
         diff_sha, latest_diff = self._snapshot_workspace_diff(state)
+        self._record_artifact_diff(task["ticket_id"], latest_diff)
         return Command(
             goto=next_target,
             update={
@@ -1588,11 +1751,13 @@ class WorkflowNodes:
             if state["status"] in ("ESCALATED_HITL", "FAILED", "CIRCUIT_BREAKER_TRIPPED")
             else "RETROSPECTIVE_COMPLETE"
         )
+        retro_dict = retro_report.model_dump()
+        self._record_artifact_json(ticket_id, "06_retrospective.json", retro_dict)
         return {
             "sandbox_id": None,
             "workspace_ephemeral": False,
             "workspace_path": None,
-            "retrospective_report": retro_report.model_dump(),
+            "retrospective_report": retro_dict,
             "status": final_status,
         }
 

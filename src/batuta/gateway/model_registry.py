@@ -16,6 +16,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from batuta.defaults import resolve_config_path
+from batuta.execution_trace import emit_trace_log
 from batuta.gateway.agy_runner import (
     AgyCliError,
     AgyCliRunner,
@@ -81,6 +82,7 @@ class ModelEndpointConfig(BaseModel):
     api_key_env: str | None = None
     effort: AgyEffort | None = None
     agy_binary: str | None = None
+    timeout_seconds: int | None = None
     cost_per_1k_input_tokens: float | None = None
     cost_per_1k_output_tokens: float | None = None
 
@@ -898,7 +900,16 @@ class ModelRegistry:
                     "(via invoke_agy_subagent or AgyWorkerAdapter), not a raw inference backend."
                 )
             raw = await _get_litellm().acompletion(
-                **self._build_completion_kwargs(endpoint, messages, temperature, response_format)
+                **self._build_completion_kwargs(
+                    endpoint,
+                    messages,
+                    temperature,
+                    response_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                    max_tokens=max_tokens,
+                )
             )
             return _normalize_litellm_response(raw)
 
@@ -960,6 +971,14 @@ class ModelRegistry:
             }
             if response_format is not None:
                 kwargs["response_format"] = response_format
+            if tools is not None:
+                kwargs["tools"] = tools
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                kwargs["parallel_tool_calls"] = parallel_tool_calls
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             return await _get_litellm().acompletion(**kwargs)
 
         raw_stream, meta = await self.invoke_with_failover_async(

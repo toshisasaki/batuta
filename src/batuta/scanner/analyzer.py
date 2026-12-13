@@ -205,11 +205,17 @@ class ScannerAnalyzerAgent:
                         safe_target = resolve_repo_path(root, file_path)
                     except ValueError:
                         continue
-                    code_slice = self._numbered_slice(
-                        safe_target,
-                        raw.start_line,
-                        raw.end_line,
-                        lines_cache=lines_cache,
+                    uses_agy_cli = self.model_registry.resolves_to_agy_cli(rank, self.agent_name)
+                    code_slice = (
+                        f"(Inspect `{raw.file_path}` lines {raw.start_line}-{raw.end_line} and "
+                        "surrounding callers directly in the workspace using your built-in tools.)"
+                        if uses_agy_cli
+                        else self._numbered_slice(
+                            safe_target,
+                            raw.start_line,
+                            raw.end_line,
+                            lines_cache=lines_cache,
+                        )
                     )
                     report = self._invoke_finding_at_rank(
                         rank=rank,
@@ -234,19 +240,29 @@ class ScannerAnalyzerAgent:
                     ) and rank < self.model_registry.max_rank:
                         escalated_from = rank
                         rank += 1
-                        full_slice = self._numbered_slice(
-                            root / file_path,
-                            raw.start_line,
-                            raw.end_line,
-                            full_file=True,
-                            lines_cache=lines_cache,
+                        uses_agy_next = self.model_registry.resolves_to_agy_cli(
+                            rank, self.agent_name
                         )
-                        if expanded_ctx_for_file is None:
-                            expanded_ctx_for_file = extractor.build_deliberation_context(
-                                repo_path=root,
-                                target_files=[file_path],
-                                hydrated_context=hydrated_ctx,
+                        if uses_agy_next:
+                            full_slice = (
+                                f"(Inspect the full file `{raw.file_path}` and related modules "
+                                "directly in the workspace using your built-in tools.)"
                             )
+                            expanded_ctx_for_file = None
+                        else:
+                            full_slice = self._numbered_slice(
+                                root / file_path,
+                                raw.start_line,
+                                raw.end_line,
+                                full_file=True,
+                                lines_cache=lines_cache,
+                            )
+                            if expanded_ctx_for_file is None:
+                                expanded_ctx_for_file = extractor.build_deliberation_context(
+                                    repo_path=root,
+                                    target_files=[file_path],
+                                    hydrated_context=hydrated_ctx,
+                                )
                         report = self._invoke_finding_at_rank(
                             rank=rank,
                             escalated_from_rank=escalated_from,

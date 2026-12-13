@@ -122,28 +122,61 @@ def invoke_structured_json(
         deliverable_schema = build_deliverable_json_schema(
             schema_cls, exclude_fields=exclude_fields
         )
-        turn_res, metadata = registry.invoke_agy_subagent(
-            requested_rank=requested_rank,
-            workspace_path=workspace_path,
-            role_instructions="\n\n".join(role_parts),
-            task_brief="\n\n".join(brief_parts),
-            agent_name=agent_name,
-            escalated_from_rank=escalated_from_rank,
-            json_schema=deliverable_schema,
-        )
-        parsed = (
-            dict(turn_res.structured_output)
-            if isinstance(turn_res.structured_output, dict)
-            else extract_json_object(turn_res.response_text)
-        )
-        if default_fields:
-            for key, val in default_fields.items():
-                parsed.setdefault(key, copy.deepcopy(val))
-        if extra_fields:
-            parsed.update(extra_fields)
-        if inject_model_routing:
-            parsed["model_routing"] = metadata.model_dump()
-        return schema_cls(**parsed)
+        role_text = "\n\n".join(role_parts)
+        base_brief = "\n\n".join(brief_parts)
+        current_brief = base_brief
+        agy_attempts = max(1, int(max_attempts))
+        agy_last_err: Exception | None = None
+
+        for attempt in range(agy_attempts):
+            turn_res, metadata = registry.invoke_agy_subagent(
+                requested_rank=requested_rank,
+                workspace_path=workspace_path,
+                role_instructions=role_text,
+                task_brief=current_brief,
+                agent_name=agent_name,
+                escalated_from_rank=escalated_from_rank,
+                json_schema=deliverable_schema,
+            )
+            try:
+                parsed = (
+                    dict(turn_res.structured_output)
+                    if isinstance(turn_res.structured_output, dict)
+                    else extract_json_object(turn_res.response_text)
+                )
+                if default_fields:
+                    for key, val in default_fields.items():
+                        parsed.setdefault(key, copy.deepcopy(val))
+                if extra_fields:
+                    parsed.update(extra_fields)
+                if inject_model_routing:
+                    parsed["model_routing"] = metadata.model_dump()
+                return schema_cls(**parsed)
+            except (ValueError, ValidationError) as exc:
+                agy_last_err = exc
+                if attempt + 1 < agy_attempts:
+                    hint = repair_hint or (
+                        "Your previous response failed JSON/schema validation with error:\n"
+                        "{exc}\n\n"
+                        "Return ONLY a single valid JSON object fixing every schema error."
+                    )
+                    prev_snippet = (turn_res.response_text or "").strip()[:2000]
+                    repair_block = (
+                        "## Schema Repair Follow-Up\n"
+                        + (f"Previous output snippet:\n{prev_snippet}\n\n" if prev_snippet else "")
+                        + hint.format(exc=exc)
+                    )
+                    current_brief = f"{base_brief}\n\n{repair_block}"
+                    continue
+                log_suffix = f" (log={turn_res.log_file})" if turn_res.log_file else ""
+                if isinstance(exc, ValidationError):
+                    raise
+                raise ValueError(
+                    f"{exc} [agent={agent_name}, model={metadata.resolved_model}{log_suffix}]"
+                ) from exc
+
+        assert agy_last_err is not None
+        raise agy_last_err
 
     convo = list(messages)
     last_err: Exception | None = None

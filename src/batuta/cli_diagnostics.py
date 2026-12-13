@@ -59,7 +59,7 @@ def run_init(repo_path: str | Path = ".", *, force: bool = False) -> dict[str, A
             created.append(dest.relative_to(repo).as_posix())
 
     gitignore = repo / ".gitignore"
-    gitignore_entries = (".batuta/*.db*", ".batuta/.env", ".batuta/logs/")
+    gitignore_entries = (".batuta/*.db*", ".batuta/.env", ".batuta/logs/", ".batuta/artifacts/")
     gitignore_updated = False
     existing_lines = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
     missing_entries = [entry for entry in gitignore_entries if entry not in existing_lines]

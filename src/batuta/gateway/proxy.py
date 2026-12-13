@@ -234,6 +234,20 @@ class ModelGatewayProxy:
                     )
                     return
                 stream = bool(payload.get("stream", False))
+                tools = payload.get("tools")
+                if tools is not None and not isinstance(tools, list):
+                    await self._send_json(writer, 400, {"error": "tools must be a list"})
+                    return
+                tool_choice = payload.get("tool_choice")
+                parallel_tool_calls = payload.get("parallel_tool_calls")
+                raw_max_tokens = payload.get("max_tokens")
+                max_tokens: int | None = None
+                if raw_max_tokens is not None:
+                    try:
+                        max_tokens = int(raw_max_tokens)
+                    except (TypeError, ValueError):
+                        await self._send_json(writer, 400, {"error": "Invalid max_tokens value"})
+                        return
 
                 effective_rank = self.model_registry.resolve_rank_for_agent(
                     routing.rank, routing.agent_name

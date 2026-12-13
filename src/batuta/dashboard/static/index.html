@@ -206,6 +206,24 @@
     .decision-APPROVE, .decision-VALIDATE { background: rgba(34, 197, 94, 0.18); color: var(--ok); }
     .decision-REVISE, .decision-QUARANTINE { background: rgba(251, 191, 36, 0.18); color: var(--warn); }
     .decision-ABORT, .decision-PRUNE { background: rgba(248, 113, 113, 0.18); color: var(--danger); }
+    .status-PR_READY, .status-MERGED, .status-RETROSPECTIVE_COMPLETE { background: rgba(34, 197, 94, 0.18); color: var(--ok); }
+    .status-IN_PROGRESS, .status-DEBATING, .status-IMPLEMENTING, .status-VERIFYING { background: rgba(56, 189, 248, 0.18); color: var(--accent); }
+    .status-ESCALATED_HITL, .status-PAUSED_PREEMPTED, .status-RETRY_SCHEDULED { background: rgba(251, 191, 36, 0.18); color: var(--warn); }
+    .status-FAILED, .status-CIRCUIT_BREAKER_TRIPPED { background: rgba(248, 113, 113, 0.2); color: var(--danger); }
+    details.phase-box {
+      margin-top: 10px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--card); padding: 8px 10px;
+    }
+    details.phase-box summary {
+      cursor: pointer; font-weight: 700; font-size: 0.86rem;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px; list-style: none;
+    }
+    details.phase-box summary::-webkit-details-marker { display: none; }
+    .phase-body { margin-top: 8px; font-size: 0.84rem; }
+    .turn-card {
+      padding: 8px 10px; border-radius: 6px; background: var(--card-2);
+      border: 1px solid var(--border); margin-bottom: 6px;
+    }
     .activity-row {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
       padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 0.84rem; flex-wrap: wrap;
@@ -406,7 +424,7 @@
     let cachedRecentActivity = [];
     let cachedExecutionsList = [];
     let cachedDecisionsState = { items: [], query: "" };
-    let cachedBacklogState = { activeWorkers: [], queue: [], query: "", trackFilter: "ALL", workerPool: { enabled: false, concurrency: 0 } };
+    let cachedBacklogState = { activeWorkers: [], queue: [], tickets: [], query: "", trackFilter: "ALL", statusFilter: "ALL", workerPool: { enabled: false, concurrency: 0 } };
     let cachedKnowledgeState = { active: [], suspect: [], quarantined: [], query: "", stateFilter: "REVIEWABLE" };
     let inspectorState = {
       pinned: [],
@@ -418,6 +436,7 @@
     };
 
     const WORKFLOW_PIPELINE_STAGES = [
+      { key: "ingest_task", label: "Ingest" },
       { key: "hydrate_context", label: "Hydrate" },
       { key: "triage_governance_gate", label: "Triage" },
       { key: "run_deliberation", label: "Deliberate" },
@@ -429,6 +448,11 @@
       { key: "publish_draft_pr", label: "Publish PR" },
       { key: "run_retrospective", label: "Retro" }
     ];
+    const NODE_KEY_ALIASES = {
+      triage_policy_gate: "triage_governance_gate",
+      run_coding_worker: "run_implementer",
+      run_verification_gates: "run_verification"
+    };
 
     function getInspectorUi(tid) {
       if (!inspectorState.uiByThread[tid]) {
@@ -454,18 +478,9 @@
       }
     }
 
-    function formatDurationMs(ms) {
-      if (ms == null || Number.isNaN(Number(ms))) return "";
-      const v = Number(ms);
-      if (v < 1000) return `${Math.round(v)}ms`;
-      return `${(v / 1000).toFixed(1)}s`;
-    }
-
-    function renderWorkflowStepper(currentNode, opts = {}) {
-      const norm = String(currentNode || "");
-      const stepMap = opts.stepMap || null;
-      const interactiveThread = opts.threadId || null;
-      const selectedStep = opts.selectedStep || null;
+    function renderWorkflowStepper(currentNode) {
+      const rawNorm = String(currentNode || "");
+      const norm = NODE_KEY_ALIASES[rawNorm] || rawNorm;
       const activeIdx = WORKFLOW_PIPELINE_STAGES.findIndex(s => s.key === norm);
       const pills = WORKFLOW_PIPELINE_STAGES.map((st, idx) => {
         const rec = stepMap ? stepMap[st.key] : null;
@@ -487,10 +502,14 @@
         }
         return `<span class="${cls}">${icon} ${esc(st.label)}${esc(dur)}</span>`;
       }).join("");
-      const extra = !interactiveThread && activeIdx < 0 && norm
-        ? `<span class="node-pill active">● ${esc(norm)}</span>`
+      const extra = activeIdx < 0 && rawNorm
+        ? `<span class="node-pill active">${esc(rawNorm)}</span>`
         : "";
       return `<div class="node-stepper">${pills}${extra}</div>`;
+    }
+
+    function safeDomId(prefix, key) {
+      return `${prefix}-${String(key || "").replace(/[^A-Za-z0-9_-]/g, "_")}`;
     }
 
     function renderLiveExecutionBanner() {
@@ -507,24 +526,29 @@
           <strong><span class="pulse-dot"></span>Live Execution in Progress (${cachedLiveExecutions.length})</strong>
           <span class="muted" style="font-size:0.78rem;">Updating live via SSE</span>
         </div>
-        ${cachedLiveExecutions.map(ex => `
+        ${cachedLiveExecutions.map(ex => {
+          const drawerKey = safeDomId("live", ex.ticket_id);
+          return `
           <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
                 <strong>${esc(ex.ticket_id)}</strong>${ex.title ? `: ${esc(ex.title)}` : ""}
                 <span class="muted">(${esc(ex.worker_id || "worker")})</span>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                 <span class="badge">${esc(ex.current_node)}</span>
-                <span class="badge">${esc(ex.status)}</span>
+                <span class="badge status-${esc(ex.status)}">${esc(ex.status)}</span>
                 ${ex.rank ? `<span class="badge">Rank ${esc(ex.rank)}</span>` : ""}
                 ${ex.attempt ? `<span class="badge">Attempt ${esc(ex.attempt)}</span>` : ""}
-                <button type="button" class="btn-primary btn-sm" data-thread="${esc(ex.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: true })">Inspect</button>
+                <button type="button" class="btn-secondary btn-sm" data-drawer="${esc(drawerKey)}" data-ticket="${esc(ex.ticket_id)}" onclick="toggleAuditDrawer(this.dataset.drawer, this.dataset.ticket)">Inspect Artifacts</button>
               </div>
             </div>
+            ${ex.detail ? `<div class="muted" style="font-size:0.8rem;margin-top:4px;">${esc(ex.detail)}</div>` : ""}
             ${renderWorkflowStepper(ex.current_node)}
+            <div id="drawer-${esc(drawerKey)}" class="drawer hidden"></div>
           </div>
-        `).join("")}
+        `;
+        }).join("")}
       `;
     }
 
@@ -1214,56 +1238,232 @@
       if (name === "knowledge") loadKnowledge();
     }
 
-    async function toggleAuditDrawer(threadId, ticketId) {
-      const drawer = document.getElementById(`drawer-${threadId}`);
+    function renderArtifactBundleHtml(b, drawerKey, ticketId) {
+      cachedDiffByTicket[ticketId] = b.git_diff || "";
+      const spec = b.implementation_spec || null;
+      const tp = b.test_plan || null;
+      const designAudit = b.design_audit_verdict || null;
+      const delib = b.deliberation_result || null;
+      const hydrated = b.hydrated_context || null;
+      const patch = b.patch_result || null;
+      const verif = b.verification_report || null;
+      const review = b.peer_review_result || null;
+      const retro = b.retrospective_report || null;
+      const spans = Array.isArray(b.telemetry_spans) ? b.telemetry_spans : [];
+      const diskInfo = b.disk_artifacts || {};
+      const diskFiles = Array.isArray(diskInfo.files) ? diskInfo.files : [];
+      const attestations = Array.isArray(b.attestations) ? b.attestations : [];
+      const blockers = (b.unresolved_blockers || []).filter(Boolean);
+      const diags = (b.failure_diagnostics || []).filter(Boolean).slice(-8);
+      const runErr = b.run_error || null;
+
+      const headerMeta = `
+        <div class="diff-toolbar" style="margin-bottom:8px;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <strong>Phase Artifacts: ${esc(ticketId)}</strong>
+            ${b.workflow_status ? `<span class="badge status-${esc(b.workflow_status)}">${esc(b.workflow_status)}</span>` : ""}
+            ${b.current_rank ? `<span class="badge">Rank ${esc(b.current_rank)}</span>` : ""}
+            ${b.attempt_number ? `<span class="badge">Attempt ${esc(b.attempt_number)}</span>` : ""}
+            ${b.hitl_stage ? `<span class="badge risk-HIGH">${esc(b.hitl_stage)}</span>` : ""}
+            ${b.pr_url && /^https?:\/\//i.test(String(b.pr_url)) ? `<a href="${esc(b.pr_url)}" target="_blank" rel="noopener noreferrer" class="badge gate-pass">Open PR</a>` : ""}
+          </div>
+          <button type="button" class="btn-secondary btn-sm" data-drawer="${esc(drawerKey)}" data-ticket="${esc(ticketId)}" onclick="toggleAuditDrawer(this.dataset.drawer, this.dataset.ticket, true)">Refresh</button>
+        </div>
+      `;
+
+      const runErrHtml = runErr
+        ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--danger);background:rgba(248,113,113,0.1);">
+            <strong>Execution Error (${esc(runErr.phase || "worker")}${runErr.attempt ? `, attempt ${esc(runErr.attempt)}` : ""})</strong>
+            <pre style="white-space:pre-wrap;margin:6px 0 0;font-size:0.78rem;">${esc(runErr.error || "")}</pre>
+            ${runErr.recorded_at ? `<div class="muted" style="font-size:0.74rem;margin-top:4px;">Recorded ${esc(formatShortTime(runErr.recorded_at))}</div>` : ""}
+          </div>`
+        : "";
+      const cbErrHtml = b.circuit_breaker_error
+        ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--danger);background:rgba(248,113,113,0.1);"><strong>Circuit Breaker Tripped:</strong> ${esc(b.circuit_breaker_error)}</div>`
+        : "";
+      const blockersHtml = blockers.length
+        ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--danger);background:rgba(248,113,113,0.08);"><strong>Coding Worker / Security Blockers</strong><ul style="margin:6px 0 0 18px;">${blockers.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
+        : "";
+      const diagsHtml = diags.length
+        ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--warn);background:rgba(251,191,36,0.08);"><strong>Recent Verification / Revision Diagnostics</strong><ul style="margin:6px 0 0 18px;">${diags.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
+        : "";
+
+      // Stage 1: Hydrated Context
+      const hydActive = (hydrated && hydrated.active) || [];
+      const hydSuspect = (hydrated && hydrated.suspect) || [];
+      const hydSemantic = (hydrated && hydrated.semantic_lessons) || [];
+      const hydQuirks = (hydrated && hydrated.quirks_markdown) || "";
+      const hydCount = hydActive.length + hydSuspect.length + hydSemantic.length;
+      const hydratedHtml = hydrated
+        ? `<details class="phase-box">
+            <summary><span>1. Hydrated Knowledge Context</span><span class="badge">${hydCount} entr${hydCount === 1 ? "y" : "ies"}</span></summary>
+            <div class="phase-body">
+              ${hydActive.length ? `<div><strong>Active (${hydActive.length}):</strong><ul>${hydActive.map(e => `<li><code>${esc(e.entry_id)}</code> (${esc(e.category)}): ${esc(e.content)}</li>`).join("")}</ul></div>` : ""}
+              ${hydSuspect.length ? `<div><strong>Suspect (${hydSuspect.length}):</strong><ul>${hydSuspect.map(e => `<li><code>${esc(e.entry_id)}</code>: ${esc(e.content)}</li>`).join("")}</ul></div>` : ""}
+              ${hydSemantic.length ? `<div><strong>Semantic Lessons (${hydSemantic.length}):</strong><ul>${hydSemantic.map(e => `<li><code>${esc(e.entry_id)}</code>: ${esc(e.content)}</li>`).join("")}</ul></div>` : ""}
+              ${hydQuirks.trim() ? `<div style="margin-top:6px;"><strong>Quirks &amp; Gotchas:</strong><pre class="diff-pre" style="max-height:160px;">${esc(hydQuirks)}</pre></div>` : ""}
+              ${!hydCount && !hydQuirks.trim() ? '<div class="muted">No matching knowledge entries hydrated for this ticket.</div>' : ""}
+            </div>
+          </details>`
+        : "";
+
+      // Stage 2: Deliberation (Transcript + Spec + Test Plan + Design Audit)
+      const turns = (delib && delib.transcript) || [];
+      const hasDelibAny = Boolean(delib || spec || tp || designAudit);
+      const delibBadge = delib
+        ? (delib.partial ? `Partial (${turns.length} turn${turns.length === 1 ? "" : "s"})` : (delib.converged ? `Converged (${delib.turns_used || turns.length} turns)` : `Deadlocked (${delib.turns_used || turns.length} turns)`))
+        : (spec ? "Spec Ready" : "Pending");
+      const plansHtml = spec && (spec.file_plans || []).length
+        ? `<ul>${spec.file_plans.map(fp => `<li><code>${esc(fp.action)}</code> <code>${esc(fp.file_path)}</code>: ${esc(fp.responsibilities)}</li>`).join("")}</ul>`
+        : "";
+      const stepsHtml = spec && (spec.step_by_step_instructions || []).length
+        ? `<ol>${spec.step_by_step_instructions.map(s => `<li>${esc(s)}</li>`).join("")}</ol>`
+        : "";
+      const criteriaHtml = tp && (tp.acceptance_criteria || []).length
+        ? `<ul>${tp.acceptance_criteria.map(c => `<li>${esc(c)}</li>`).join("")}</ul>`
+        : "";
+      const testCasesHtml = tp && (tp.test_cases || []).length
+        ? `<div class="table-wrap"><table><thead><tr><th>Test</th><th>Type</th><th>File</th><th>Expected Outcome</th></tr></thead><tbody>${tp.test_cases.map(tc => `<tr><td><code>${esc(tc.test_name)}</code></td><td><span class="badge">${esc(tc.test_type)}</span></td><td><code>${esc(tc.target_file)}</code></td><td>${esc(tc.then_expected_outcome)}</td></tr>`).join("")}</tbody></table></div>`
+        : "";
+      const designFindingsHtml = designAudit && (designAudit.findings || []).length
+        ? `<ul>${designAudit.findings.map(f => `<li><span class="badge risk-${esc(f.severity)}">${esc(f.severity)}</span> <code>${esc(f.rule_id)}</code> (${esc(f.location)}): ${esc(f.description)} &mdash; <em>${esc(f.remediation_requirement)}</em></li>`).join("")}</ul>`
+        : "";
+      const deliberationHtml = hasDelibAny
+        ? `<details class="phase-box" open>
+            <summary><span>2. Deliberation (Architect / QA / Security)</span><span class="badge ${delib && delib.converged ? "gate-pass" : ""}">${esc(delibBadge)}</span></summary>
+            <div class="phase-body">
+              ${delib && delib.deadlock_reason ? `<div class="stage-tip" style="margin-bottom:8px;">${esc(delib.deadlock_reason)}</div>` : ""}
+              ${turns.length ? `<div style="margin-bottom:8px;"><strong>Debate Transcript (${turns.length} turn${turns.length === 1 ? "" : "s"})</strong>${turns.map(t => `<div class="turn-card"><div><strong>Turn ${esc(t.turn_number)}</strong> <span class="badge">${esc(t.speaker)}</span> ${t.model_routing ? `<span class="muted" style="font-size:0.76rem;">${esc(t.model_routing.resolved_provider)}/${esc(t.model_routing.resolved_model)} (Rank ${esc(t.model_routing.resolved_rank)})</span>` : ""}</div><div style="margin-top:4px;">${esc(t.summary)}</div></div>`).join("")}</div>` : ""}
+              ${spec ? `<div style="margin-top:8px;">
+                <strong>Implementation Spec (${esc(spec.spec_id || "SPEC")})</strong>
+                <span class="badge">${esc(spec.consensus_status || "")}</span>
+                ${spec.breaking_change ? '<span class="badge risk-HIGH">Breaking Change</span>' : ""}
+                ${spec.architectural_summary ? `<p style="margin:6px 0;">${esc(spec.architectural_summary)}</p>` : ""}
+                ${plansHtml ? `<div><strong>File Plans</strong>${plansHtml}</div>` : ""}
+                ${stepsHtml ? `<div><strong>Implementation Steps</strong>${stepsHtml}</div>` : ""}
+                ${spec.modularity_and_complexity_notes ? `<div class="muted"><strong>Modularity Notes:</strong> ${esc(spec.modularity_and_complexity_notes)}</div>` : ""}
+              </div>` : ""}
+              ${tp ? `<div style="margin-top:10px;">
+                <strong>Test Plan (${esc(tp.plan_id || "PLAN")})</strong>
+                <span class="badge ${tp.qa_sign_off === "APPROVED" ? "gate-pass" : "gate-fail"}">${esc(tp.qa_sign_off || "")}</span>
+                ${(tp.required_commands || []).length ? `<div class="muted" style="margin-top:4px;">Commands: ${tp.required_commands.map(c => `<code>${esc(c)}</code>`).join(" ")}</div>` : ""}
+                ${(tp.blocking_concerns || []).length ? `<div style="color:var(--warn);margin-top:4px;">Blocking concerns: ${tp.blocking_concerns.map(c => esc(c)).join("; ")}</div>` : ""}
+                ${criteriaHtml ? `<div style="margin-top:6px;"><strong>Acceptance Criteria</strong>${criteriaHtml}</div>` : ""}
+                ${testCasesHtml ? `<div style="margin-top:6px;"><strong>Test Cases</strong>${testCasesHtml}</div>` : ""}
+              </div>` : ""}
+              ${designAudit ? `<div style="margin-top:10px;">
+                <strong>Pre-Implementation Security Audit</strong>
+                <span class="badge ${designAudit.verdict === "APPROVED" ? "gate-pass" : "gate-fail"}">${esc(designAudit.verdict || "")}</span>
+                ${designAudit.standards_compliance_notes ? `<div class="muted" style="margin-top:4px;">${esc(designAudit.standards_compliance_notes)}</div>` : ""}
+                ${designAudit.veto_reason ? `<div style="color:var(--danger);margin-top:4px;"><strong>Veto:</strong> ${esc(designAudit.veto_reason)}</div>` : ""}
+                ${designFindingsHtml}
+              </div>` : ""}
+            </div>
+          </details>`
+        : "";
+
+      // Stage 3: Implementation & Unified Git Diff
+      const modFiles = (patch && patch.modified_files) || [];
+      const testFiles = (patch && patch.added_test_files) || [];
+      const checklist = (patch && patch.spec_adherence_checklist) || [];
+      const implHtml = (patch || b.git_diff)
+        ? `<details class="phase-box" open>
+            <summary><span>3. Implementation &amp; Unified Git Diff</span><span class="badge">${patch ? esc(patch.worker_adapter || "worker") : "diff"} &middot; ${modFiles.length + testFiles.length} file(s)</span></summary>
+            <div class="phase-body">
+              ${patch ? `<div class="muted" style="margin-bottom:6px;">
+                ${patch.model_routing ? `Model: <code>${esc(patch.model_routing.resolved_provider)}/${esc(patch.model_routing.resolved_model)}</code> (Rank ${esc(patch.model_routing.resolved_rank)}) &middot; ` : ""}
+                Modified: ${modFiles.length ? modFiles.map(f => `<code>${esc(f)}</code>`).join(", ") : "none"}
+                ${testFiles.length ? ` &middot; Tests: ${testFiles.map(f => `<code>${esc(f)}</code>`).join(", ")}` : ""}
+              </div>` : ""}
+              ${checklist.length ? `<ul class="muted" style="margin:4px 0 8px 18px;">${checklist.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
+              <div class="diff-toolbar">
+                <strong>Unified Git Diff</strong>
+                <button type="button" class="btn-secondary btn-sm" data-copy-ticket="${esc(ticketId)}" onclick="copyDiffText(this.dataset.copyTicket)">Copy Diff</button>
+              </div>
+              ${renderUnifiedDiff(b.git_diff, ticketId)}
+            </div>
+          </details>`
+        : "";
+
+      // Stage 4: Verification Gates
+      const gates = (verif && verif.gate_results) || [];
+      const verifHtml = verif
+        ? `<details class="phase-box" ${verif.overall_passed ? "" : "open"}>
+            <summary><span>4. Verification Gates</span><span class="badge ${verif.overall_passed ? "gate-pass" : "gate-fail"}">${verif.overall_passed ? "PASSED" : "FAILED"} (${gates.length} gate${gates.length === 1 ? "" : "s"})</span></summary>
+            <div class="phase-body">
+              ${gates.length ? `<div class="gate-pills">${gates.map(g => `<span class="badge ${g.passed ? "gate-pass" : "gate-fail"}">${esc(g.gate_name)}: ${g.passed ? "PASS" : "FAIL"}</span>`).join("")}</div>` : ""}
+              ${gates.filter(g => !g.passed || g.concise_error_summary || g.stdout || g.stderr).map(g => `
+                <div class="turn-card">
+                  <strong>${esc(g.gate_name)}</strong> <span class="badge ${g.passed ? "gate-pass" : "gate-fail"}">${g.passed ? "PASS" : "FAIL"} (exit ${esc(g.exit_code ?? 0)})</span>
+                  ${g.concise_error_summary ? `<pre style="white-space:pre-wrap;margin:4px 0 0;font-size:0.78rem;">${esc(g.concise_error_summary)}</pre>` : ""}
+                  ${g.stderr ? `<pre class="diff-pre" style="max-height:180px;">${esc(g.stderr)}</pre>` : ""}
+                </div>
+              `).join("")}
+            </div>
+          </details>`
+        : "";
+
+      // Stage 5: Peer Review
+      const prAudit = (review && review.audit_verdict) || null;
+      const prQa = (review && review.qa_verdict) || null;
+      const peerHtml = review
+        ? `<details class="phase-box" ${review.approved ? "" : "open"}>
+            <summary><span>5. Post-Implementation Peer Review</span><span class="badge ${review.approved ? "gate-pass" : "gate-fail"}">${review.approved ? "Approved" : (review.vetoed ? "Vetoed" : "Rejected")}</span></summary>
+            <div class="phase-body">
+              ${(review.diff_validation_errors || []).length ? `<div><strong>Diff Validation Errors:</strong><ul>${review.diff_validation_errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
+              ${prAudit ? `<div style="margin-top:6px;"><strong>Security Diff Audit:</strong> <span class="badge ${prAudit.verdict === "APPROVED" ? "gate-pass" : "gate-fail"}">${esc(prAudit.verdict)}</span> ${prAudit.standards_compliance_notes ? `<span class="muted">${esc(prAudit.standards_compliance_notes)}</span>` : ""}${prAudit.veto_reason ? `<div style="color:var(--danger);">Veto: ${esc(prAudit.veto_reason)}</div>` : ""}${(prAudit.findings || []).length ? `<ul>${prAudit.findings.map(f => `<li><span class="badge risk-${esc(f.severity)}">${esc(f.severity)}</span> <code>${esc(f.rule_id)}</code> (${esc(f.location)}): ${esc(f.description)}</li>`).join("")}</ul>` : ""}</div>` : ""}
+              ${prQa ? `<div style="margin-top:6px;"><strong>QA Diff Review:</strong> <span class="badge ${prQa.qa_sign_off === "APPROVED" ? "gate-pass" : "gate-fail"}">${esc(prQa.qa_sign_off)}</span> ${prQa.review_notes ? `<span class="muted">${esc(prQa.review_notes)}</span>` : ""}</div>` : ""}
+              ${(review.actionable_remediation || []).length ? `<div style="margin-top:6px;"><strong>Remediation:</strong><ul>${review.actionable_remediation.map(r => `<li>${esc(r)}</li>`).join("")}</ul></div>` : ""}
+            </div>
+          </details>`
+        : "";
+
+      // Stage 6: Retrospective & Attestations
+      const retroHtml = (retro || attestations.length)
+        ? `<details class="phase-box">
+            <summary><span>6. Retrospective &amp; HITL Attestations</span><span class="badge">${attestations.length} attestation${attestations.length === 1 ? "" : "s"}</span></summary>
+            <div class="phase-body">
+              ${retro ? `<div><strong>Retrospective:</strong> ${esc(retro.summary || "")}${(retro.actions_taken || []).length ? `<ul>${retro.actions_taken.map(a => `<li><code>${esc(a.action_type)}</code> <code>${esc(a.entry_id)}</code>: ${esc(a.reasoning)}</li>`).join("")}</ul>` : ""}</div>` : ""}
+              ${attestations.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Stage</th><th>Reviewer</th><th>Decision</th><th>SHA-256</th></tr></thead><tbody>${attestations.map(a => `<tr><td>${esc(formatShortTime(a.created_at))}</td><td><span class="badge">${esc(a.hitl_stage)}</span></td><td>${esc(a.reviewer_identity)}</td><td><span class="badge decision-${esc(a.decision)}">${esc(a.decision)}</span></td><td><code>${esc(String(a.attestation_sha256 || "").slice(0, 12))}</code></td></tr>`).join("")}</tbody></table></div>` : ""}
+            </div>
+          </details>`
+        : "";
+
+      // Telemetry Spans & On-Disk Artifacts
+      const telemetryHtml = (spans.length || diskFiles.length)
+        ? `<details class="phase-box" ${!hasDelibAny && !implHtml ? "open" : ""}>
+            <summary><span>Execution Spans &amp; Disk Artifacts</span><span class="badge">${spans.length} span${spans.length === 1 ? "" : "s"} &middot; ${diskFiles.length} file${diskFiles.length === 1 ? "" : "s"}</span></summary>
+            <div class="phase-body">
+              ${spans.length ? `<div class="table-wrap"><table><thead><tr><th>Phase</th><th>Role</th><th>Model</th><th>Tokens</th><th>Time</th><th>Status</th></tr></thead><tbody>${spans.map(s => `<tr><td><span class="badge">${esc(s.phase)}</span></td><td><code>${esc(s.agent_role)}</code></td><td>${s.provider || s.model ? `<code>${esc(s.provider || "")}/${esc(s.model || "")}</code>` : '<span class="muted">&mdash;</span>'}</td><td>${esc(s.total_tokens ?? 0)}</td><td>${esc(Math.round(Number(s.duration_ms || 0)))}ms</td><td><span class="badge ${s.status === "OK" ? "gate-pass" : "gate-fail"}">${esc(s.status)}</span>${s.error_message ? `<div class="muted" style="font-size:0.74rem;">${esc(s.error_message)}</div>` : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
+              ${diskFiles.length ? `<div style="margin-top:8px;"><strong>Saved Artifact Files</strong>${diskInfo.artifact_dir ? ` <span class="muted">(<code>${esc(diskInfo.artifact_dir)}</code>)</span>` : ""}<ul style="margin:4px 0 0 18px;">${diskFiles.map(f => `<li><code>${esc(f.name)}</code> <span class="muted">(${esc(f.size_bytes)} B &middot; ${esc(formatShortTime(f.updated_at))})</span></li>`).join("")}</ul></div>` : ""}
+            </div>
+          </details>`
+        : "";
+
+      const hasAnything = Boolean(
+        runErrHtml || cbErrHtml || blockersHtml || diagsHtml ||
+        hydratedHtml || deliberationHtml || implHtml || verifHtml || peerHtml || retroHtml || telemetryHtml
+      );
+      return `
+        ${headerMeta}
+        ${runErrHtml}${cbErrHtml}${blockersHtml}${diagsHtml}
+        ${hydratedHtml}${deliberationHtml}${implHtml}${verifHtml}${peerHtml}${retroHtml}${telemetryHtml}
+        ${hasAnything ? "" : '<div class="muted">No phase artifacts captured for this ticket yet. Click Refresh once a phase completes.</div>'}
+      `;
+    }
+
+    async function toggleAuditDrawer(drawerKey, ticketId, forceReload = false) {
+      const drawer = document.getElementById(`drawer-${drawerKey}`);
       if (!drawer) return;
-      if (!drawer.classList.contains("hidden") && drawer.dataset.loaded === "1") {
+      if (!forceReload && !drawer.classList.contains("hidden") && drawer.dataset.loaded === "1") {
         drawer.classList.add("hidden");
         return;
       }
       drawer.classList.remove("hidden");
-      drawer.innerHTML = '<div class="muted">Loading diff &amp; specification...</div>';
+      drawer.innerHTML = '<div class="muted">Loading phase artifacts &amp; diff...</div>';
       try {
         const b = await api(`/api/v1/tickets/${encodeURIComponent(ticketId)}/audit-bundle`);
-        cachedDiffByTicket[ticketId] = b.git_diff || "";
-        const spec = b.implementation_spec || {};
-        const tp = b.test_plan || {};
-        const gates = (b.verification_report && b.verification_report.gate_results) || [];
-        const gateHtml = gates.length
-          ? `<div class="gate-pills">${gates.map(g => `<span class="badge ${g.passed ? "gate-pass" : "gate-fail"}">${esc(g.gate_name)}: ${g.passed ? "PASS" : "FAIL"}</span>`).join("")}</div>`
-          : "";
-        const review = b.peer_review_result;
-        const reviewHtml = review
-          ? `<div class="muted" style="margin-bottom:8px;"><strong>Peer Review:</strong> ${review.approved ? "Approved" : "Rejected"}${review.vetoed ? " (Vetoed)" : ""}</div>`
-          : "";
-        const plans = (spec.file_plans || [])
-          .map(fp => `<li><code>${esc(fp.action)}</code> <code>${esc(fp.file_path)}</code>: ${esc(fp.responsibilities)}</li>`)
-          .join("");
-        const steps = (spec.step_by_step_instructions || [])
-          .map(s => `<li>${esc(s)}</li>`)
-          .join("");
-        const criteria = (tp.acceptance_criteria || [])
-          .map(c => `<li>${esc(c)}</li>`)
-          .join("");
-        const blockers = (b.unresolved_blockers || []).filter(Boolean);
-        const diags = (b.failure_diagnostics || []).filter(Boolean).slice(-6);
-        const blockersHtml = blockers.length
-          ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--danger);background:rgba(248,113,113,0.08);"><strong>Coding Worker / Security Blockers</strong><ul style="margin:6px 0 0 18px;">${blockers.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
-          : "";
-        const diagsHtml = diags.length
-          ? `<div style="margin-bottom:10px;padding:10px;border-radius:8px;border:1px solid var(--warn);background:rgba(251,191,36,0.08);"><strong>Recent Verification / Revision Diagnostics</strong><ul style="margin:6px 0 0 18px;">${diags.map(x => `<li><pre style="white-space:pre-wrap;margin:2px 0;font-size:0.78rem;">${esc(x)}</pre></li>`).join("")}</ul></div>`
-          : "";
-        drawer.innerHTML = `
-          ${gateHtml}${reviewHtml}${blockersHtml}${diagsHtml}
-          <div class="diff-toolbar">
-            <strong>Unified Git Diff</strong>
-            <button type="button" class="btn-secondary btn-sm" data-copy-ticket="${esc(ticketId)}" onclick="copyDiffText(this.dataset.copyTicket)">Copy Diff</button>
-          </div>
-          ${renderUnifiedDiff(b.git_diff, ticketId)}
-          ${plans ? `<div style="margin-top:10px;"><strong>File Plans</strong><ul>${plans}</ul></div>` : ""}
-          ${steps ? `<div style="margin-top:10px;"><strong>Implementation Steps</strong><ol>${steps}</ol></div>` : ""}
-          ${criteria ? `<div style="margin-top:10px;"><strong>Acceptance Criteria</strong><ul>${criteria}</ul></div>` : ""}
-        `;
+        drawer.innerHTML = renderArtifactBundleHtml(b, drawerKey, ticketId);
         drawer.dataset.loaded = "1";
       } catch (err) {
         drawer.innerHTML = `<div class="muted">Failed to load audit bundle: ${esc(err.message)}</div>`;
@@ -1488,6 +1688,11 @@
       renderBacklogView();
     }
 
+    function setBacklogStatusFilter(status) {
+      cachedBacklogState.statusFilter = status;
+      renderBacklogView();
+    }
+
     function setBacklogSearch(val) {
       cachedBacklogState.query = val;
       renderBacklogView();
@@ -1495,8 +1700,9 @@
 
     function renderBacklogView() {
       const el = document.getElementById("panel-backlog");
-      const { activeWorkers, queue, query, trackFilter, workerPool } = cachedBacklogState;
+      const { activeWorkers, queue, tickets, query, trackFilter, statusFilter, workerPool } = cachedBacklogState;
       const wp = workerPool || { enabled: false, concurrency: 0 };
+      const allTickets = (tickets && tickets.length) ? tickets : queue;
       const liveList = cachedLiveExecutions.length ? cachedLiveExecutions : activeWorkers.map(w => ({
         thread_id: w.thread_id || w.ticket_id,
         ticket_id: w.ticket_id,
@@ -1513,10 +1719,14 @@
         ? `<span class="badge gate-pass">Worker Pool: Online (${esc(wp.concurrency)} slots &middot; ${busySlots} busy, ${idleSlots} idle)</span>`
         : `<span class="badge">Worker Pool: Disabled (start with --with-worker)</span>`;
       const q = (query || "").trim().toLowerCase();
-      const filtered = queue.filter(t => {
+      const filtered = allTickets.filter(t => {
         if (trackFilter !== "ALL" && t.track !== trackFilter) return false;
+        if (statusFilter === "QUEUED" && !["QUEUED", "PAUSED_PREEMPTED", "IN_PROGRESS"].includes(t.status)) return false;
+        if (statusFilter === "FAILED" && t.status !== "FAILED") return false;
+        if (statusFilter === "DONE" && !["PR_READY", "MERGED"].includes(t.status)) return false;
+        if (statusFilter === "HITL" && t.status !== "ESCALATED_HITL") return false;
         if (!q) return true;
-        return (`${t.ticket_id} ${t.title} ${t.description}`).toLowerCase().includes(q);
+        return (`${t.ticket_id} ${t.title} ${t.description} ${t.status} ${t.last_error || ""}`).toLowerCase().includes(q);
       });
 
       const workersCard = `
@@ -1529,22 +1739,27 @@
             <button class="btn-warn btn-sm" onclick="preemptWorker(this)">Pause / Preempt Active Track B Worker</button>
           </div>
           <div id="preemptStatus" class="muted" style="margin-top:6px;"></div>
-          ${liveList.length ? liveList.map(w => `
+          ${liveList.length ? liveList.map(w => {
+            const wDrawer = safeDomId("wrk", w.ticket_id);
+            return `
             <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--card-2);border:1px solid var(--accent);">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div><span class="pulse-dot"></span><strong>${esc(w.ticket_id)}</strong>${w.title ? `: ${esc(w.title)}` : ""} <span class="muted">(${esc(w.worker_id || "worker")})</span></div>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                   ${w.track ? `<span class="badge track-${esc(w.track)}">${esc(w.track)}</span>` : ""}
                   <span class="badge">${esc(w.current_node)}</span>
-                  <span class="badge">${esc(w.status)}</span>
+                  <span class="badge status-${esc(w.status)}">${esc(w.status)}</span>
                   ${w.rank ? `<span class="badge">Rank ${esc(w.rank)}</span>` : ""}
                   ${w.attempt ? `<span class="badge">Attempt ${esc(w.attempt)}</span>` : ""}
-                  <button type="button" class="btn-primary btn-sm" data-thread="${esc(w.thread_id || w.ticket_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: false })">Inspect</button>
+                  <button type="button" class="btn-secondary btn-sm" data-drawer="${esc(wDrawer)}" data-ticket="${esc(w.ticket_id)}" onclick="toggleAuditDrawer(this.dataset.drawer, this.dataset.ticket)">Inspect Artifacts</button>
                 </div>
               </div>
+              ${w.detail ? `<div class="muted" style="font-size:0.8rem;margin-top:4px;">${esc(w.detail)}</div>` : ""}
               ${renderWorkflowStepper(w.current_node)}
+              <div id="drawer-${esc(wDrawer)}" class="drawer hidden"></div>
             </div>
-          `).join("") : `<div class="muted" style="margin-top:6px;">${wp.enabled ? "Worker pool is online and polling for QUEUED tickets." : "No active workers executing right now."}</div>`}
+          `;
+          }).join("") : `<div class="muted" style="margin-top:6px;">${wp.enabled ? "Worker pool is online and polling for QUEUED tickets." : "No active workers executing right now."}</div>`}
         </div>
       `;
 
@@ -1577,62 +1792,97 @@
         <div class="card">
           <strong>Recent Workflow Activity (${cachedRecentActivity.length})</strong>
           <div style="margin-top:6px;">
-            ${cachedRecentActivity.slice(0, 12).map(ev => `
+            ${cachedRecentActivity.slice(0, 12).map((ev, idx) => {
+              const aDrawer = safeDomId(`act${idx}`, ev.ticket_id);
+              return `
               <div class="activity-row">
                 <div>
                   <code>${esc(ev.ticket_id)}</code>
                   <span class="badge">${esc(ev.current_node)}</span>
-                  <span class="badge">${esc(ev.status)}</span>
+                  <span class="badge status-${esc(ev.status)}">${esc(ev.status)}</span>
                   ${ev.detail ? `<span class="muted">${esc(ev.detail)}</span>` : ""}
                 </div>
-                <div style="display:flex;align-items:center;gap:6px;">
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <button type="button" class="btn-secondary btn-sm" data-drawer="${esc(aDrawer)}" data-ticket="${esc(ev.ticket_id)}" onclick="toggleAuditDrawer(this.dataset.drawer, this.dataset.ticket)">Artifacts</button>
                   <span class="muted" style="font-size:0.78rem;">${esc(formatShortTime(ev.updated_at))}</span>
-                  <button type="button" class="btn-secondary btn-sm" data-thread="${esc(ev.thread_id)}" onclick="inspectExecution(this.dataset.thread, { pin: true, jumpToBacklog: false })">Inspect</button>
                 </div>
               </div>
-            `).join("")}
+              <div id="drawer-${esc(aDrawer)}" class="drawer hidden"></div>
+            `;
+            }).join("")}
           </div>
         </div>
       ` : "";
 
+      const failedCount = allTickets.filter(t => t.status === "FAILED").length;
+      const doneCount = allTickets.filter(t => ["PR_READY", "MERGED"].includes(t.status)).length;
+      const hitlCount = allTickets.filter(t => t.status === "ESCALATED_HITL").length;
+
       const filterBar = `
         <div class="filter-bar">
-          <input id="backlogSearch" type="search" placeholder="Filter backlog by ticket, title, or description (/)" value="${esc(query)}" oninput="setBacklogSearch(this.value)" />
-          <button type="button" class="pill-btn ${trackFilter === "ALL" ? "active" : ""}" onclick="setBacklogFilter('ALL')">All (${queue.length})</button>
+          <input id="backlogSearch" type="search" placeholder="Filter tickets by ID, title, status, or error (/)" value="${esc(query)}" oninput="setBacklogSearch(this.value)" />
+          <button type="button" class="pill-btn ${trackFilter === "ALL" ? "active" : ""}" onclick="setBacklogFilter('ALL')">All Tracks (${allTickets.length})</button>
           <button type="button" class="pill-btn ${trackFilter === "TRACK_A_FEATURE" ? "active" : ""}" onclick="setBacklogFilter('TRACK_A_FEATURE')">Track A</button>
           <button type="button" class="pill-btn ${trackFilter === "TRACK_B_BUG" ? "active" : ""}" onclick="setBacklogFilter('TRACK_B_BUG')">Track B</button>
+        </div>
+        <div class="filter-bar" style="margin-top:-4px;">
+          <button type="button" class="pill-btn ${statusFilter === "ALL" ? "active" : ""}" onclick="setBacklogStatusFilter('ALL')">All Statuses</button>
+          <button type="button" class="pill-btn ${statusFilter === "QUEUED" ? "active" : ""}" onclick="setBacklogStatusFilter('QUEUED')">Active / Queued (${queue.length})</button>
+          <button type="button" class="pill-btn ${statusFilter === "HITL" ? "active" : ""}" onclick="setBacklogStatusFilter('HITL')">HITL (${hitlCount})</button>
+          <button type="button" class="pill-btn ${statusFilter === "DONE" ? "active" : ""}" onclick="setBacklogStatusFilter('DONE')">PR / Merged (${doneCount})</button>
+          <button type="button" class="pill-btn ${statusFilter === "FAILED" ? "active" : ""}" onclick="setBacklogStatusFilter('FAILED')">Failed (${failedCount})</button>
         </div>
       `;
 
       const listHtml = filtered.length
-        ? filtered.map(t => `
+        ? filtered.map(t => {
+            const tDrawer = safeDomId("tkt", t.ticket_id);
+            return `
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <strong>${esc(t.ticket_id)}: ${esc(t.title)}</strong>
-                <div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                   <span class="badge track-${esc(t.track)}">${esc(t.track)}</span>
                   <span class="badge">P${esc(t.priority_score)}</span>
-                  <span class="badge">${esc(t.status)}</span>
+                  <span class="badge status-${esc(t.status)}">${esc(t.status)}</span>
+                  ${t.retry_count ? `<span class="badge">Retries: ${esc(t.retry_count)}</span>` : ""}
+                  ${t.pr_url && /^https?:\/\//i.test(String(t.pr_url)) ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener noreferrer" class="badge gate-pass">PR</a>` : ""}
                 </div>
               </div>
-              <p class="muted" style="margin-bottom:0;">${esc(t.description)}</p>
+              <p class="muted" style="margin:6px 0 0;">${esc(t.description)}</p>
+              ${t.last_error ? `<div class="stage-tip" style="border-color:var(--danger);color:var(--danger);background:rgba(248,113,113,0.08);"><strong>Last error (${esc(t.last_error_phase || "worker")}):</strong> ${esc(t.last_error)}</div>` : ""}
+              <div class="actions">
+                <button type="button" class="btn-secondary btn-sm" data-drawer="${esc(tDrawer)}" data-ticket="${esc(t.ticket_id)}" onclick="toggleAuditDrawer(this.dataset.drawer, this.dataset.ticket)">Inspect Artifacts${t.artifact_files_count ? ` (${esc(t.artifact_files_count)})` : ""}</button>
+                ${t.updated_at ? `<span class="muted" style="font-size:0.78rem;">Updated ${esc(formatShortTime(t.updated_at))}</span>` : ""}
+              </div>
+              <div id="drawer-${esc(tDrawer)}" class="drawer hidden"></div>
             </div>
-          `).join("")
-        : `<div class="card muted">${queue.length ? "No backlog tickets match your filter." : 'Backlog queue is currently empty. <button type="button" class="btn-primary btn-sm" style="margin-left:8px;" onclick="showTab(\'inject\')">Inject a Feature</button>'}</div>`;
+          `;
+          }).join("")
+        : `<div class="card muted">${allTickets.length ? "No tickets match your filter." : 'Backlog queue is currently empty. <button type="button" class="btn-primary btn-sm" style="margin-left:8px;" onclick="showTab(\'inject\')">Inject a Feature</button>'}</div>`;
 
-      el.innerHTML = '<div id="workerInspectorHost"></div>' + workersCard + recentExecsCard + activityCard + filterBar + listHtml;
-      renderInspectorHost();
+      const hadFocus = document.activeElement && document.activeElement.id === "backlogSearch";
+      const selStart = hadFocus ? document.activeElement.selectionStart : null;
+      el.innerHTML = workersCard + activityCard + filterBar + listHtml;
+      if (hadFocus) {
+        const inp = document.getElementById("backlogSearch");
+        if (inp) {
+          inp.focus();
+          if (selStart !== null) inp.setSelectionRange(selStart, selStart);
+        }
+      }
     }
 
     async function loadBacklog() {
       const el = document.getElementById("panel-backlog");
       try {
-        const [data, ov, execs] = await Promise.all([
+        const [data, allTkt, ov] = await Promise.all([
           api("/api/v1/backlog"),
-          loadOverviewBadges(),
-          api("/api/v1/executions?limit=25").catch(() => ({ executions: [] }))
+          api("/api/v1/tickets?limit=100").catch(() => ({ tickets: [] })),
+          loadOverviewBadges()
         ]);
         cachedBacklogState.queue = data.queue || [];
+        cachedBacklogState.tickets = (allTkt && allTkt.tickets) || [];
         cachedBacklogState.activeWorkers = (ov && ov.active_workers) || [];
         cachedBacklogState.workerPool = (ov && ov.worker_pool) || { enabled: false, concurrency: 0 };
         cachedExecutionsList = (execs && execs.executions) || [];
@@ -1868,11 +2118,18 @@
             }
             const rawData = dataLines.join("\n");
             // Keep explicit event-name markers for contract readability:
-            // event: node_progress | event: hitl_interrupt | event: worker_cycle_complete
+            // event: node_progress | event: execution_log | event: hitl_interrupt | event: worker_cycle_complete
             if (evtName === "node_progress") {
               if (rawData) {
                 try {
                   upsertLiveExecution(JSON.parse(rawData));
+                } catch (_) {}
+              }
+            } else if (evtName === "execution_log") {
+              if (rawData) {
+                try {
+                  const logPayload = JSON.parse(rawData);
+                  if (typeof appendInspectorLog === "function") appendInspectorLog(logPayload);
                 } catch (_) {}
               }
             } else if (evtName === "hitl_interrupt") {

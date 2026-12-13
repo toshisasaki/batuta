@@ -193,6 +193,54 @@ class RepoContextExtractor:
             return ""
         return text[: budget - len(marker)] + marker
 
+    def build_memory_only_context(
+        self,
+        hydrated_context: dict[str, Any] | None = None,
+    ) -> str:
+        """Builds pre-hydrated `.batuta/knowledge/` memory without pre-slicing repository source files.
+
+        Used when delegating to local `agy` subagents so `agy` performs its own file reading,
+        search, and repository investigation using its built-in tools (Antigravity ToS Section 6(b)).
+        """
+        lines: list[str] = [
+            "## Workspace Investigation Policy",
+            (
+                "Inspect the repository files, symbols, git history, and tests directly in the "
+                "workspace using your own built-in tools rather than relying on pre-sliced file dumps."
+            ),
+        ]
+        if hydrated_context:
+            active = hydrated_context.get("active") or []
+            suspect = hydrated_context.get("suspect") or []
+            semantic_lessons = hydrated_context.get("semantic_lessons") or []
+            quirks = (hydrated_context.get("quirks_markdown") or "").strip()
+            if active or suspect or semantic_lessons or quirks:
+                lines.append("\n## Pre-Hydrated Codebase Memory (.batuta/knowledge/)")
+            if active:
+                lines.append("### Active Invariants & Lessons")
+                for entry in active:
+                    lines.append(
+                        f"- [ACTIVE] [{entry.get('entry_id')}] ({entry.get('category')}): "
+                        f"{entry.get('content')}"
+                    )
+            if suspect:
+                lines.append("### Suspect Entries (Verify Against Current Code)")
+                for entry in suspect:
+                    lines.append(
+                        f"- [SUSPECT - RE-VERIFY AGAINST CODE] [{entry.get('entry_id')}]: "
+                        f"{entry.get('content')}"
+                    )
+            if semantic_lessons:
+                lines.append("### Related Cross-Module Lessons")
+                for entry in semantic_lessons:
+                    lines.append(
+                        f"- [RELATED] [{entry.get('entry_id')}] ({entry.get('category')}): "
+                        f"{entry.get('content')}"
+                    )
+            if quirks:
+                lines.append(f"### Repository Quirks & Gotchas\n{quirks}")
+        return "\n".join(lines).strip()
+
     def build_deliberation_context(
         self,
         repo_path: str | Path | None,

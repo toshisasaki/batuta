@@ -342,3 +342,120 @@ async def test_decisions_history_and_live_node_progress_endpoints(tmp_path: Path
             ov = ov_resp.json()
             assert len(ov["live_executions"]) == 1
             assert ov["worker_pool"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_phase_artifact_store_all_tickets_endpoint_and_enriched_audit_bundle(
+    tmp_path: Path,
+) -> None:
+    from batuta.artifacts import TicketArtifactStore
+    from batuta.triage.schemas import IncomingWorkItem
+
+    backlog = BacklogStore(tmp_path / "backlog.db")
+    tel = TelemetryStore(tmp_path / "tel.db")
+    audit = GovernanceAuditLog(tmp_path / "audit.db")
+    kstore = KnowledgeStore(tmp_path / "knowledge")
+    art_store = TicketArtifactStore(tmp_path / "artifacts")
+    registry = ModelRegistry("config/models.yaml")
+
+    deps = WorkflowDependencies(
+        model_registry=registry,
+        knowledge_store=kstore,
+        sandbox_manager=SandboxManager("config/sandbox.yaml", dry_run=True),
+        coding_harness=HeadlessCodingHarness(),
+        gate_runner=VerificationGateRunner(max_configured_rank=registry.max_rank),
+        pr_publisher=DraftPRPublisher(),
+        persist_knowledge=False,
+        dry_run_vcs=True,
+        telemetry_store=tel,
+        audit_log=audit,
+        artifact_store=art_store,
+    )
+    graph = build_workflow_graph(deps, checkpointer=MemorySaver())
+    scheduler = DualTrackScheduler(
+        backlog, TriageRouterAgent(registry, dry_run=True), artifact_store=art_store
+    )
+
+    # Empty target_files must remain [] in initial state so ingest_task auto-discovers files
+    ticket, _ = scheduler.submit_work_item(
+        IncomingWorkItem(
+            ticket_id="FEAT-ART1",
+            source="HUMAN_CLI",
+            title="Inspectable feature",
+            description="Generate full phase artifacts",
+            repo_url=str(tmp_path),
+            target_files=[],
+            labels=["type:feature"],
+        )
+    )
+    init_state = scheduler._build_initial_state(ticket)
+    assert init_state["task"]["target_files"] == []
+
+    # Simulate a failed ticket with partial deliberation turn + run_error artifact on disk
+    art_store.record_deliberation_turn(
+        "FEAT-ART1",
+        turn_number=1,
+        speaker="LEAD_ARCHITECT",
+        payload={
+            "turn_number": 1,
+            "round_number": 1,
+            "speaker": "LEAD_ARCHITECT",
+            "summary": "Draft",
+        },
+    )
+    art_store.record_error("FEAT-ART1", phase="run_deliberation", error_message="boom", attempt=1)
+    backlog.update_status("FEAT-ART1", "FAILED")
+
+    svc = BatutaControlService(
+        graph=graph,
+        backlog_store=backlog,
+        scheduler=scheduler,
+        knowledge_store=kstore,
+        telemetry_store=tel,
+        audit_log=audit,
+        repo_path=str(tmp_path),
+        artifact_store=art_store,
+    )
+
+    async with BatutaControlHttpServer(svc, port=0, auth_token="art-tok") as srv:
+        headers = {"Authorization": "Bearer art-tok"}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{srv.bound_port}") as client:
+            # /api/v1/tickets returns FAILED tickets too (unlike queue-only /api/v1/backlog)
+            t_resp = await client.get("/api/v1/tickets", headers=headers)
+            assert t_resp.status_code == 200
+            t_data = t_resp.json()
+            assert t_data["total"] == 1
+            assert t_data["tickets"][0]["ticket_id"] == "FEAT-ART1"
+            assert t_data["tickets"][0]["status"] == "FAILED"
+            assert t_data["tickets"][0]["artifact_files_count"] >= 2
+            assert "boom" in t_data["tickets"][0]["last_error"]
+
+            # Enriched audit-bundle surfaces partial deliberation turns + run_error + disk_artifacts
+            b_resp = await client.get("/api/v1/tickets/FEAT-ART1/audit-bundle", headers=headers)
+            assert b_resp.status_code == 200
+            bundle = b_resp.json()
+            assert bundle["run_error"]["error"] == "boom"
+            assert bundle["deliberation_result"]["partial"] is True
+            assert len(bundle["deliberation_result"]["transcript"]) == 1
+            assert len(bundle["disk_artifacts"]["files"]) >= 2
+
+            # inject_priority_feature propagates repo_path
+            inj = await client.post(
+                "/api/v1/features",
+                headers=headers,
+                json={"title": "Repo propagated", "spec": "Uses server --repo"},
+            )
+            assert inj.status_code == 200
+            assert inj.json()["ticket"]["repo_url"] == str(tmp_path)
+
+    # Verify index.html aligns pipeline stepper with real LangGraph node names & exposes artifact UI
+    html_text = load_static_asset("index.html")[0].decode("utf-8")
+    for marker in (
+        "triage_governance_gate",
+        "run_implementer",
+        "run_verification",
+        "/api/v1/tickets",
+        "renderArtifactBundleHtml",
+        "Inspect Artifacts",
+    ):
+        assert marker in html_text

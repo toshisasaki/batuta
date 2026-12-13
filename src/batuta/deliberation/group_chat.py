@@ -1,4 +1,5 @@
 import importlib.util
+from collections.abc import Callable
 from typing import Any
 
 from batuta.deliberation.personas import (
@@ -156,15 +157,27 @@ class BatutaGroupChatOrchestrator:
         repo_path: str | None = None,
         hydrated_context: dict[str, Any] | None = None,
         human_revision_notes: str | None = None,
+        on_turn_complete: Callable[[DebateTurnRecord], None] | None = None,
     ) -> DeliberationResult:
         if self.dry_run:
-            return self._build_dry_run_result(ticket_id, title, target_files)
+            result = self._build_dry_run_result(ticket_id, title, target_files)
+            if on_turn_complete is not None:
+                for rec in result.transcript:
+                    on_turn_complete(rec)
+            return result
 
-        repo_context = self.context_extractor.build_deliberation_context(
-            repo_path=repo_path,
-            target_files=target_files,
-            hydrated_context=hydrated_context,
-        )
+        if self.model_registry.has_agy_cli:
+            # Let local `agy` subagents perform their own repository file/symbol investigation
+            # via built-in tools; pass only pre-hydrated `.batuta/knowledge/` memory hints.
+            repo_context = self.context_extractor.build_memory_only_context(
+                hydrated_context=hydrated_context,
+            )
+        else:
+            repo_context = self.context_extractor.build_deliberation_context(
+                repo_path=repo_path,
+                target_files=target_files,
+                hydrated_context=hydrated_context,
+            )
 
         transcript: list[DebateTurnRecord] = []
         all_insights: list[CandidateInsight] = []
@@ -196,21 +209,17 @@ class BatutaGroupChatOrchestrator:
                 human_revision_notes=human_revision_notes,
                 workspace_path=repo_path,
             )
-            emit_trace_log(
-                "run_deliberation",
-                f"LeadArchitect: [{spec.consensus_status}] {len(spec.file_plans)} file plan(s)",
-                category="lifecycle",
+            arch_turn = DebateTurnRecord(
+                turn_number=base_turn + 1,
+                round_number=round_num,
+                speaker="LEAD_ARCHITECT",
+                summary=f"[{spec.consensus_status}] {spec.architectural_summary}",
+                output_payload=spec.model_dump(),
+                model_routing=spec.model_routing,
             )
-            transcript.append(
-                DebateTurnRecord(
-                    turn_number=base_turn + 1,
-                    round_number=round_num,
-                    speaker="LEAD_ARCHITECT",
-                    summary=f"[{spec.consensus_status}] {spec.architectural_summary}",
-                    output_payload=spec.model_dump(),
-                    model_routing=spec.model_routing,
-                )
-            )
+            transcript.append(arch_turn)
+            if on_turn_complete is not None:
+                on_turn_complete(arch_turn)
             all_insights.extend(spec.discovered_insights)
             all_invalidated.extend(spec.invalidated_knowledge_ids)
 
@@ -230,21 +239,17 @@ class BatutaGroupChatOrchestrator:
                 prior_test_plan=test_plan,
                 workspace_path=repo_path,
             )
-            emit_trace_log(
-                "run_deliberation",
-                f"QATestStrategist: [{test_plan.qa_sign_off}] {len(test_plan.test_cases)} test case(s)",
-                category="lifecycle",
+            qa_turn = DebateTurnRecord(
+                turn_number=base_turn + 2,
+                round_number=round_num,
+                speaker="QA_STRATEGIST",
+                summary=f"[{test_plan.qa_sign_off}] {len(test_plan.test_cases)} test case(s)",
+                output_payload=test_plan.model_dump(),
+                model_routing=test_plan.model_routing,
             )
-            transcript.append(
-                DebateTurnRecord(
-                    turn_number=base_turn + 2,
-                    round_number=round_num,
-                    speaker="QA_STRATEGIST",
-                    summary=f"[{test_plan.qa_sign_off}] {len(test_plan.test_cases)} test case(s)",
-                    output_payload=test_plan.model_dump(),
-                    model_routing=test_plan.model_routing,
-                )
-            )
+            transcript.append(qa_turn)
+            if on_turn_complete is not None:
+                on_turn_complete(qa_turn)
             all_insights.extend(test_plan.discovered_insights)
             all_invalidated.extend(test_plan.invalidated_knowledge_ids)
 
@@ -265,22 +270,17 @@ class BatutaGroupChatOrchestrator:
                 prior_audit_verdict=audit_verdict,
                 workspace_path=repo_path,
             )
-            emit_trace_log(
-                "run_deliberation",
-                f"SecurityStandardsAuditor: [{audit_verdict.verdict}] {len(audit_verdict.findings)} finding(s)",
-                category="lifecycle",
-                level="warn" if audit_verdict.verdict != "APPROVED" else "info",
+            sec_turn = DebateTurnRecord(
+                turn_number=base_turn + 3,
+                round_number=round_num,
+                speaker="SECURITY_AUDITOR",
+                summary=f"[{audit_verdict.verdict}] {audit_verdict.standards_compliance_notes}",
+                output_payload=audit_verdict.model_dump(),
+                model_routing=audit_verdict.model_routing,
             )
-            transcript.append(
-                DebateTurnRecord(
-                    turn_number=base_turn + 3,
-                    round_number=round_num,
-                    speaker="SECURITY_AUDITOR",
-                    summary=f"[{audit_verdict.verdict}] {audit_verdict.standards_compliance_notes}",
-                    output_payload=audit_verdict.model_dump(),
-                    model_routing=audit_verdict.model_routing,
-                )
-            )
+            transcript.append(sec_turn)
+            if on_turn_complete is not None:
+                on_turn_complete(sec_turn)
             all_insights.extend(audit_verdict.discovered_insights)
             all_invalidated.extend(audit_verdict.invalidated_knowledge_ids)
 
@@ -366,6 +366,7 @@ class AG2GroupChatAdapter:
         repo_path: str | None = None,
         hydrated_context: dict[str, Any] | None = None,
         human_revision_notes: str | None = None,
+        on_turn_complete: Callable[[DebateTurnRecord], None] | None = None,
     ) -> DeliberationResult:
         if self._native.dry_run or not self.use_ag2 or not self.is_ag2_available():
             return self._native.run_debate(
@@ -376,6 +377,7 @@ class AG2GroupChatAdapter:
                 repo_path=repo_path,
                 hydrated_context=hydrated_context,
                 human_revision_notes=human_revision_notes,
+                on_turn_complete=on_turn_complete,
             )
 
         import autogen

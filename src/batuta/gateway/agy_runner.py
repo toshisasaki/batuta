@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 AgyEffort = Literal["low", "medium", "high", "xhigh", "max"]
 AgyPermissionMode = Literal["accept-edits", "auto", "dangerously-skip-permissions"]
+AgyToolPermission = Literal["proceed-in-sandbox", "request-review", "always-proceed"]
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -180,6 +181,7 @@ class AgyRuntimeConfig(BaseModel):
     max_consecutive_errors: int = Field(default=3, ge=1, le=10)
     max_internal_subagents: int = Field(default=3, ge=1, le=10)
     permission_mode: AgyPermissionMode = "accept-edits"
+    tool_permission: AgyToolPermission = "proceed-in-sandbox"
     use_sandbox: bool = True
     use_json_schema: bool = True
     agent_map: dict[str, str] = Field(default_factory=dict)
@@ -351,6 +353,18 @@ def build_local_agy_tiers(
     ]
 
 
+def _collect_schema_refs(obj: Any, refs: set[str]) -> None:
+    if isinstance(obj, dict):
+        ref_val = obj.get("$ref")
+        if isinstance(ref_val, str) and ref_val.startswith("#/$defs/"):
+            refs.add(ref_val.removeprefix("#/$defs/"))
+        for val in obj.values():
+            _collect_schema_refs(val, refs)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_schema_refs(item, refs)
+
+
 def build_deliverable_json_schema(
     schema_cls: type[BaseModel],
     *,
@@ -369,6 +383,29 @@ def build_deliverable_json_schema(
         raw_schema["required"] = req
     else:
         raw_schema.pop("required", None)
+
+    raw_defs = raw_schema.get("$defs")
+    if isinstance(raw_defs, dict):
+        reachable: set[str] = set()
+        _collect_schema_refs(props, reachable)
+        frontier = list(reachable)
+        while frontier:
+            name = frontier.pop()
+            defn = raw_defs.get(name)
+            if defn is None:
+                continue
+            nested: set[str] = set()
+            _collect_schema_refs(defn, nested)
+            for dep in nested:
+                if dep not in reachable:
+                    reachable.add(dep)
+                    frontier.append(dep)
+        pruned_defs = {k: v for k, v in raw_defs.items() if k in reachable}
+        if pruned_defs:
+            raw_schema["$defs"] = pruned_defs
+        else:
+            raw_schema.pop("$defs", None)
+
     return raw_schema
 
 
@@ -381,6 +418,7 @@ def build_agy_command(
     effort: AgyEffort | None = None,
     allow_edits: bool = False,
     permission_mode: AgyPermissionMode = "accept-edits",
+    tool_permission: AgyToolPermission | None = "proceed-in-sandbox",
     use_sandbox: bool = True,
     agent: str | None = None,
     json_schema_path: Path | None = None,
@@ -389,6 +427,9 @@ def build_agy_command(
 
     Read-only planning/review subagents run with `--mode plan` (and `--sandbox`), while coding
     subagents run with `--mode accept-edits`/`auto` (and `--sandbox`) or opt-in VM bypass.
+    When `--sandbox` is active, an ephemeral `--settings '{"toolPermission": ...}'` override is
+    passed so `agy` can run its own built-in tools inside its sandbox without print-mode
+    soft-denying and cancelling the cascade (Antigravity ToS Section 6(b) compliant).
     """
     cmd: list[str] = [
         binary,
@@ -396,12 +437,19 @@ def build_agy_command(
         "text",
         "--output-format",
         "json",
-        "--disable-slash-commands",
-        "--print-timeout",
-        f"{max(1, int(timeout_seconds))}s",
-        "--log-file",
-        str(log_file),
     ]
+    # Note: `agy` warns that `--mode plan` has no effect when `--disable-slash-commands` is set,
+    # so only pass `--disable-slash-commands` for non-plan coding turns.
+    if allow_edits:
+        cmd.append("--disable-slash-commands")
+    cmd.extend(
+        [
+            "--print-timeout",
+            f"{max(1, int(timeout_seconds))}s",
+            "--log-file",
+            str(log_file),
+        ]
+    )
     if model and model.strip() and model.strip().lower() != "default":
         cmd.extend(["--model", model.strip()])
     if effort:
@@ -418,10 +466,24 @@ def build_agy_command(
             cmd.extend(["--mode", permission_mode])
             if use_sandbox:
                 cmd.append("--sandbox")
+                if tool_permission:
+                    cmd.extend(
+                        [
+                            "--settings",
+                            json.dumps({"toolPermission": tool_permission}, separators=(",", ":")),
+                        ]
+                    )
     else:
         cmd.extend(["--mode", "plan"])
         if use_sandbox:
             cmd.append("--sandbox")
+            if tool_permission:
+                cmd.extend(
+                    [
+                        "--settings",
+                        json.dumps({"toolPermission": tool_permission}, separators=(",", ":")),
+                    ]
+                )
 
     return cmd
 
@@ -436,8 +498,8 @@ def build_subagent_prompt(
     preamble = (
         "## Delegated Antigravity Subagent Assignment (Read-Only Plan / Review)\n"
         "- You are running inside the repository workspace in `--mode plan`.\n"
-        "- Inspect files, symbols, tests, and diffs directly in the workspace as needed to ground "
-        "your analysis in actual repository state.\n"
+        "- Use your own built-in tools to inspect files, symbols, tests, and diffs directly in "
+        "the workspace as needed to ground your analysis in actual repository state.\n"
         "- Do not modify repository files or `.git/` metadata.\n"
         f"- Keep any internal parallel subagents bounded to at most {max_internal_subagents}.\n"
         "- Return the final deliverable as a single valid JSON object matching the requested schema."
@@ -747,6 +809,7 @@ class AgyCliRunner:
             effort=effort,
             allow_edits=allow_edits,
             permission_mode=permission_mode or self.config.permission_mode,
+            tool_permission=self.config.tool_permission,
             use_sandbox=self.config.use_sandbox,
             agent=agent,
             json_schema_path=json_schema_path,
@@ -801,6 +864,7 @@ class AgyCliRunner:
                     stdout=stdout,
                     stderr=stderr,
                     log_file=log_file,
+                    expect_structured=(json_schema_path is not None),
                 )
             except AgyCliError as exc:
                 self.turn_guard.record_turn_outcome(
@@ -844,6 +908,7 @@ class AgyCliRunner:
             effort=effort,
             allow_edits=allow_edits,
             permission_mode=permission_mode or self.config.permission_mode,
+            tool_permission=self.config.tool_permission,
             use_sandbox=self.config.use_sandbox,
             agent=agent,
             json_schema_path=json_schema_path,
@@ -905,6 +970,7 @@ class AgyCliRunner:
                     stdout=stdout,
                     stderr=stderr,
                     log_file=log_file,
+                    expect_structured=(json_schema_path is not None),
                 )
             except AgyCliError as exc:
                 self.turn_guard.record_turn_outcome(
@@ -924,6 +990,7 @@ class AgyCliRunner:
         stdout: str,
         stderr: str,
         log_file: Path,
+        expect_structured: bool = False,
     ) -> AgyTurnResult:
         if timed_out or returncode != 0:
             log_tail = _read_log_tail(log_file)
@@ -973,6 +1040,39 @@ class AgyCliRunner:
                 signature_detail=str(exc),
             ) from exc
 
+        if structured_output is None and (not response_text.strip() or expect_structured):
+            log_tail = _read_log_tail(log_file)
+            tail_low = log_tail.lower()
+            if "soft-denying tool confirmation" in tail_low or (
+                not response_text.strip() and "cancelcascadeinvocation" in tail_low
+            ):
+                deny_lines = [
+                    ln.strip()
+                    for ln in log_tail.splitlines()
+                    if "soft-denying" in ln.lower() or "cancelcascadeinvocation" in ln.lower()
+                ]
+                deny_detail = (
+                    "; ".join(deny_lines[-2:])
+                    if deny_lines
+                    else "agy cancelled turn after print-mode tool confirmation soft-deny"
+                )
+                raise AgyCliError(
+                    f"Local agy cancelled turn after soft-denying a tool call (log={log_file}). "
+                    f"{deny_detail[:300]}",
+                    error_kind="tool_denied_cancelled",
+                    returncode=1,
+                    log_file=str(log_file),
+                    signature_detail=deny_detail,
+                )
+            if not response_text.strip():
+                raise AgyCliError(
+                    f"Local agy returned an empty response with no structured output (log={log_file})",
+                    error_kind="empty_response",
+                    returncode=0,
+                    log_file=str(log_file),
+                    signature_detail="empty_response",
+                )
+
         return AgyTurnResult(
             returncode=returncode,
             timed_out=False,
@@ -994,9 +1094,9 @@ class AgyCliRunner:
 
     @staticmethod
     def _error_signature(exc: AgyCliError) -> str:
-        digest = hashlib.sha256(
-            exc.signature_detail.encode("utf-8", errors="replace")
-        ).hexdigest()[:12]
+        digest = hashlib.sha256(exc.signature_detail.encode("utf-8", errors="replace")).hexdigest()[
+            :12
+        ]
         return f"{exc.error_kind}:{exc.returncode}:{digest}"
 
     @staticmethod

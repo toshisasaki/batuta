@@ -193,7 +193,8 @@ def test_build_agy_command_flags_plan_mode_schema_agent_and_coding_modes(tmp_pat
     assert plan_cmd[0] == "agy"
     assert "--input-format" in plan_cmd and "text" in plan_cmd
     assert "--output-format" in plan_cmd and "json" in plan_cmd
-    assert "--disable-slash-commands" in plan_cmd
+    # --disable-slash-commands must NOT be paired with --mode plan (agy warns it disables plan mode)
+    assert "--disable-slash-commands" not in plan_cmd
     assert "--print-timeout" in plan_cmd and "120s" in plan_cmd
     assert "--model" in plan_cmd and "gemini-4-neon-high" in plan_cmd
     assert "--effort" in plan_cmd and "high" in plan_cmd
@@ -201,6 +202,10 @@ def test_build_agy_command_flags_plan_mode_schema_agent_and_coding_modes(tmp_pat
     assert "--json-schema" in plan_cmd and str(schema_path) in plan_cmd
     assert "--mode" in plan_cmd and plan_cmd[plan_cmd.index("--mode") + 1] == "plan"
     assert "--sandbox" in plan_cmd
+    assert "--settings" in plan_cmd
+    assert json.loads(plan_cmd[plan_cmd.index("--settings") + 1]) == {
+        "toolPermission": "proceed-in-sandbox"
+    }
     assert "--dangerously-skip-permissions" not in plan_cmd
 
     # "default" model omits --model so agy uses its configured default
@@ -214,8 +219,12 @@ def test_build_agy_command_flags_plan_mode_schema_agent_and_coding_modes(tmp_pat
         use_sandbox=True,
     )
     assert "--model" not in default_cmd
-    assert "--mode" in default_cmd and default_cmd[default_cmd.index("--mode") + 1] == "accept-edits"
+    assert "--disable-slash-commands" in default_cmd
+    assert (
+        "--mode" in default_cmd and default_cmd[default_cmd.index("--mode") + 1] == "accept-edits"
+    )
     assert "--sandbox" in default_cmd
+    assert "--settings" in default_cmd
     assert "--dangerously-skip-permissions" not in default_cmd
 
     # Opt-in VM mode passes --dangerously-skip-permissions without --mode
@@ -230,6 +239,7 @@ def test_build_agy_command_flags_plan_mode_schema_agent_and_coding_modes(tmp_pat
     )
     assert "--dangerously-skip-permissions" in vm_cmd
     assert "--mode" not in vm_cmd
+    assert "--settings" not in vm_cmd
 
 
 def test_subagent_prompt_deliverable_schema_and_parse_json_output():
@@ -239,15 +249,17 @@ def test_subagent_prompt_deliverable_schema_and_parse_json_output():
         max_internal_subagents=3,
     )
     assert "--mode plan" in prompt
-    assert "Inspect files, symbols, tests, and diffs directly in the workspace" in prompt
+    assert "inspect files, symbols, tests, and diffs directly in the workspace" in prompt.lower()
     assert "Do NOT execute shell commands" not in prompt
     assert "Act as Lead Architect." in prompt
     assert "Design safe None handling for app.py." in prompt
 
-    # Deliverable JSON schema strips host-injected model_routing
+    # Deliverable JSON schema strips host-injected model_routing AND orphaned $defs
     schema = build_deliverable_json_schema(ImplementationSpec)
     assert "model_routing" not in schema.get("properties", {})
     assert "model_routing" not in schema.get("required", [])
+    assert "ModelBindingMetadata" not in schema.get("$defs", {})
+    assert "FileModificationPlan" in schema.get("$defs", {})
     assert "architectural_summary" in schema.get("properties", {})
 
     # Parses both structured_output and response text
@@ -723,7 +735,9 @@ def test_planning_review_scan_use_workspace_subagents_and_triage_curator_stay_de
         spec_id="SPEC-1",
         ticket_id="T-1",
         architectural_summary="Add guard",
-        file_plans=[FileModificationPlan(file_path="app.py", action="MODIFY", responsibilities="Guard")],
+        file_plans=[
+            FileModificationPlan(file_path="app.py", action="MODIFY", responsibilities="Guard")
+        ],
         step_by_step_instructions=["Guard None"],
         modularity_and_complexity_notes="Simple",
         consensus_status="FINALIZED",
@@ -747,7 +761,9 @@ def test_planning_review_scan_use_workspace_subagents_and_triage_curator_stay_de
         minimum_coverage_expectations="100%",
         qa_sign_off="APPROVED",
     )
-    (repo / "app.py").write_text("def fn(x):\n    return 0 if x is None else x + 1\n", encoding="utf-8")
+    (repo / "app.py").write_text(
+        "def fn(x):\n    return 0 if x is None else x + 1\n", encoding="utf-8"
+    )
     (repo / "tests").mkdir(exist_ok=True)
     (repo / "tests" / "test_app.py").write_text("def test_none(): assert True\n", encoding="utf-8")
     peer_res = reviewer.review_patch(
@@ -1077,3 +1093,149 @@ def test_check_agy_health_parses_models_output(monkeypatch):
     health = check_agy_health("agy")
     assert health["ready"] is True
     assert health["available_models"] == ["gemini-4-carbon-low", "gemini-4-neon-high"]
+
+
+def test_agy_soft_deny_cancel_detection_structured_retry_and_native_tool_investigation(
+    tmp_path: Path, monkeypatch
+):
+    # 1. Detect print-mode soft-deny cancellation on rc=0 with missing structured_output
+    log_file = tmp_path / "soft-deny.agy.log"
+    log_file.write_text(
+        'I1213 12:26:03 tool_confirmation_manager.go:261] Print mode: soft-denying tool confirmation "Bash" at step 2\n'
+        'I1213 12:26:03 rpcs_backend.go:997] CancelCascadeInvocation requested: cascade_id="abc"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AgyCliError) as denied_exc:
+        AgyCliRunner._validate_turn_output(
+            returncode=0,
+            timed_out=False,
+            stdout=_agy_json_stdout(""),
+            stderr="",
+            log_file=log_file,
+            expect_structured=True,
+        )
+    assert denied_exc.value.error_kind == "tool_denied_cancelled"
+    assert str(log_file) in str(denied_exc.value)
+
+    # 2. Empty response without soft-deny marker raises empty_response AgyCliError
+    empty_log = tmp_path / "empty.agy.log"
+    empty_log.write_text("ok\n", encoding="utf-8")
+    with pytest.raises(AgyCliError) as empty_exc:
+        AgyCliRunner._validate_turn_output(
+            returncode=0,
+            timed_out=False,
+            stdout=_agy_json_stdout("   "),
+            stderr="",
+            log_file=empty_log,
+            expect_structured=False,
+        )
+    assert empty_exc.value.error_kind == "empty_response"
+
+    # 3. invoke_structured_json retries with repair feedback under agy_cli
+    models_path = _write_local_agy_models_yaml(
+        tmp_path / "models.yaml", log_dir=tmp_path / "agy-logs", max_retries=0
+    )
+    registry = ModelRegistry(models_path)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"app.py": "SECRET_SENTINEL_CODE = 42\n"})
+
+    briefs_seen: list[str] = []
+
+    def fake_subagent(**kwargs: Any) -> AgyTurnResult:
+        briefs_seen.append(str(kwargs.get("task_brief") or ""))
+        if len(briefs_seen) == 1:
+            return AgyTurnResult(
+                returncode=0,
+                response_text="not json on first try",
+                structured_output=None,
+                log_file=str(tmp_path / "turn1.log"),
+                status="SUCCESS",
+            )
+        valid = {
+            "spec_id": "SPEC-R1",
+            "ticket_id": "T-RETRY",
+            "architectural_summary": "Recovered after repair",
+            "file_plans": [
+                {"file_path": "app.py", "action": "MODIFY", "responsibilities": "Update"}
+            ],
+            "step_by_step_instructions": ["Edit app.py"],
+            "modularity_and_complexity_notes": "Clean",
+            "consensus_status": "FINALIZED",
+        }
+        return AgyTurnResult(
+            returncode=0,
+            response_text=json.dumps(valid),
+            structured_output=valid,
+            log_file=str(tmp_path / "turn2.log"),
+            status="SUCCESS",
+        )
+
+    monkeypatch.setattr(registry.agy_runner, "run_subagent_task", fake_subagent)
+    spec = invoke_structured_json(
+        registry,
+        requested_rank=3,
+        agent_name="lead_architect",
+        messages=[
+            {"role": "system", "content": "Act as Lead Architect."},
+            {"role": "user", "content": "Design change for T-RETRY"},
+        ],
+        schema_cls=ImplementationSpec,
+        workspace_path=repo,
+        max_attempts=2,
+    )
+    assert spec.architectural_summary == "Recovered after repair"
+    assert len(briefs_seen) == 2
+    assert "Schema Repair Follow-Up" in briefs_seen[1]
+
+    # 4. Section 6(b): agy_cli deliberation & scanner do NOT pre-dump raw source file contents
+    delib_briefs: list[str] = []
+
+    def fake_delib_subagent(**kwargs: Any) -> AgyTurnResult:
+        delib_briefs.append(str(kwargs.get("task_brief") or ""))
+        agent = str(kwargs.get("agent_name") or "")
+        if agent == "lead_architect":
+            data: dict[str, Any] = {
+                "spec_id": "SPEC-S6",
+                "ticket_id": "T-S6",
+                "architectural_summary": "Use native tools",
+                "file_plans": [
+                    {"file_path": "app.py", "action": "MODIFY", "responsibilities": "Update"}
+                ],
+                "step_by_step_instructions": ["Update app.py"],
+                "modularity_and_complexity_notes": "Clean",
+                "consensus_status": "FINALIZED",
+            }
+        elif agent == "qa_strategist":
+            data = {
+                "plan_id": "PLAN-S6",
+                "ticket_id": "T-S6",
+                "acceptance_criteria": ["Works"],
+                "test_cases": [],
+                "required_commands": ["pytest -q"],
+                "minimum_coverage_expectations": "100%",
+                "qa_sign_off": "APPROVED",
+            }
+        else:
+            data = {
+                "audit_id": "AUD-S6",
+                "ticket_id": "T-S6",
+                "phase": "PRE_IMPLEMENTATION_DESIGN",
+                "verdict": "APPROVED",
+                "standards_compliance_notes": "OK",
+            }
+        return AgyTurnResult(
+            returncode=0, response_text=json.dumps(data), structured_output=data, status="SUCCESS"
+        )
+
+    monkeypatch.setattr(registry.agy_runner, "run_subagent_task", fake_delib_subagent)
+    orchestrator = BatutaGroupChatOrchestrator(registry)
+    orchestrator.run_debate(
+        ticket_id="T-S6",
+        title="Verify native tool investigation",
+        description="Inspect app.py directly",
+        target_files=["app.py"],
+        repo_path=str(repo),
+    )
+    assert delib_briefs
+    assert all("SECRET_SENTINEL_CODE" not in brief for brief in delib_briefs)
+    assert any("built-in tools" in brief for brief in delib_briefs)

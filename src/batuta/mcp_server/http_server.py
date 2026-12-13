@@ -731,6 +731,20 @@ class BatutaControlHttpServer:
                     self.service.unsubscribe_events(queue)
                 return
 
+            if method == "GET" and path == "/api/v1/tickets":
+                raw_limit = query_params.get("limit", ["100"])[0]
+                raw_status = (query_params.get("status", [""])[0] or "").strip() or None
+                try:
+                    limit_val = max(1, min(int(raw_limit), 200))
+                except ValueError:
+                    limit_val = 100
+                await self._send_json(
+                    writer,
+                    200,
+                    await self.service.alist_tickets(status=raw_status, limit=limit_val),
+                )
+                return
+
             audit_ticket_id = (
                 self._extract_path_segment(path, "/api/v1/tickets/", "/audit-bundle")
                 if method == "GET"

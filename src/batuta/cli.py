@@ -116,7 +116,9 @@ def _uses_agy_acp_worker(args: argparse.Namespace, registry: ModelRegistry) -> b
         except Exception:
             sb_raw = {}
     worker_override = _resolve_worker_mode(args)
-    effective_worker = (worker_override or str(sb_raw.get("coding_worker") or "auto")).strip().lower()
+    effective_worker = (
+        (worker_override or str(sb_raw.get("coding_worker") or "auto")).strip().lower()
+    )
     if effective_worker != "acp":
         return False
     acp_cfg = AcpConfig(**(sb_raw.get("acp") or {}))
@@ -203,7 +205,9 @@ def _build_deps(
     audit_db: str | None = None,
     postgres_dsn: str | None = None,
     worker_mode: str | None = None,
+    artifacts_dir: str | None = None,
 ) -> WorkflowDependencies:
+    from batuta.artifacts import TicketArtifactStore
     from batuta.deliberation.group_chat import BatutaGroupChatOrchestrator
     from batuta.deliberation.peer_review import PostImplementationPeerReviewer
     from batuta.governance.circuit_breaker import TicketCircuitBreaker
@@ -265,6 +269,7 @@ def _build_deps(
         governance_policy=governance_policy,
         audit_log=audit_log,
         notifier=notifier,
+        artifact_store=TicketArtifactStore(artifacts_dir or ".batuta/artifacts"),
     )
 
 
@@ -338,6 +343,7 @@ async def _managed_workflow_runtime(
                 audit_db=args.audit_db,
                 postgres_dsn=args.postgres_dsn,
                 worker_mode=effective_worker_mode,
+                artifacts_dir=getattr(args, "artifacts_dir", None),
             )
             async with create_checkpointer(
                 args.postgres_dsn, sqlite_path=args.checkpoints_db
@@ -386,6 +392,7 @@ async def _managed_workflow_runtime(
 def _build_scheduler_stack(
     args: argparse.Namespace,
 ) -> tuple[ModelRegistry, GovernanceConfig, Any, PreemptionCoordinator, DualTrackScheduler]:
+    from batuta.artifacts import TicketArtifactStore
     from batuta.backlog.scheduler import DualTrackScheduler, PreemptionCoordinator
     from batuta.governance.config import load_governance_config
     from batuta.governance.policies import GovernancePolicyEngine
@@ -400,10 +407,14 @@ def _build_scheduler_stack(
     preemption = PreemptionCoordinator(backlog_store)
     policy_engine = GovernancePolicyEngine(gov_cfg.hitl_policies)
     triage_router = TriageRouterAgent(registry, dry_run=args.dry_run, policy_engine=policy_engine)
+    artifact_store = TicketArtifactStore(
+        getattr(args, "artifacts_dir", None) or ".batuta/artifacts"
+    )
     scheduler = DualTrackScheduler(
         backlog_store=backlog_store,
         triage_router=triage_router,
         preemption=preemption,
+        artifact_store=artifact_store,
     )
     return registry, gov_cfg, backlog_store, preemption, scheduler
 
@@ -896,6 +907,8 @@ async def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
             telemetry_store=deps.telemetry_store,
             audit_log=deps.audit_log,
             notifier=deps.notifier,
+            repo_path=getattr(args, "repo", "."),
+            artifact_store=deps.artifact_store,
         )
         await arun_stdio_server(McpJsonRpcHandler(service))
     return 0
@@ -1024,7 +1037,10 @@ async def _cmd_serve(args: argparse.Namespace) -> int:
             telemetry_store=deps.telemetry_store,
             audit_log=deps.audit_log,
             notifier=deps.notifier,
+            repo_path=getattr(args, "repo", "."),
+            artifact_store=deps.artifact_store,
         )
+        deps.on_phase_event = service.record_execution_progress
         gh_sync = GitHubIssueSync(
             scheduler=scheduler, curator_agent=deps.curator_agent, repo_path=args.repo
         )
@@ -1586,6 +1602,18 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             args.older_than_days, dry_run=args.dry_run
         )
 
+    pruned_artifacts: list[str] = []
+    artifacts_root = Path(getattr(args, "artifacts_dir", None) or ".batuta/artifacts")
+    if artifacts_root.is_dir():
+        from batuta.artifacts import TicketArtifactStore
+
+        active_ticket_ids = {tid.removeprefix("batuta-") for tid in active_threads}
+        pruned_artifacts = TicketArtifactStore(artifacts_root).prune_older_than(
+            args.older_than_days,
+            active_ticket_ids=active_ticket_ids,
+            dry_run=args.dry_run,
+        )
+
     report = {
         "event": "gc_complete",
         "dry_run": bool(args.dry_run),
@@ -1593,6 +1621,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         "pruned_checkpoint_threads": pruned_threads,
         "pruned_telemetry_spans": pruned_spans,
         "pruned_revoked_tokens": pruned_tokens,
+        "pruned_artifact_dirs": pruned_artifacts,
     }
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -1602,7 +1631,8 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             f"{prefix} (> {args.older_than_days}d): "
             f"{len(pruned_threads)} checkpoint thread(s), "
             f"{pruned_spans} telemetry span(s), "
-            f"{pruned_tokens} revoked token(s)."
+            f"{pruned_tokens} revoked token(s), "
+            f"{len(pruned_artifacts)} artifact dir(s)."
         )
     return 0
 

@@ -90,14 +90,27 @@ class PostImplementationPeerReviewer:
                 actionable_remediation=[f"[SPEC_DIFF_CHECK]: {err}" for err in diff_errors],
             )
 
-        git_diff = self.diff_validator.extract_workspace_diff(workspace_path)
         if self.model_registry.has_agy_cli:
-            # Keep local agy subagent calls strictly sequential on consumer subscriptions
+            # Keep local agy subagent calls strictly sequential on consumer subscriptions and let
+            # agy inspect `git diff` and modified files directly in the workspace via its own tools.
+            changed_files = list(
+                dict.fromkeys(
+                    [
+                        *(patch_result.get("modified_files") or []),
+                        *(patch_result.get("added_test_files") or []),
+                    ]
+                )
+            )
+            diff_hint = (
+                "Inspect the current workspace changes directly using your own built-in tools "
+                "(e.g., `git status`, `git diff`, and reading modified/test files).\n"
+                f"Changed files reported: {', '.join(changed_files) or '(inspect git status)'}"
+            )
             audit_verdict = self.security_auditor.audit_diff(
                 ticket_id=ticket_id,
                 spec=spec,
                 test_plan=test_plan,
-                git_diff=git_diff,
+                git_diff=diff_hint,
                 verification_report=verification_report,
                 hydrated_context=hydrated_context,
                 workspace_path=workspace_path,
@@ -106,12 +119,13 @@ class PostImplementationPeerReviewer:
                 ticket_id=ticket_id,
                 spec=spec,
                 test_plan=test_plan,
-                git_diff=git_diff,
+                git_diff=diff_hint,
                 verification_report=verification_report,
                 hydrated_context=hydrated_context,
                 workspace_path=workspace_path,
             )
         else:
+            git_diff = self.diff_validator.extract_workspace_diff(workspace_path)
             sec_ctx = contextvars.copy_context()
             qa_ctx = contextvars.copy_context()
             pool = ThreadPoolExecutor(max_workers=2)

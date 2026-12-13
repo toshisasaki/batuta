@@ -7,8 +7,9 @@ import uuid
 from collections.abc import Callable
 from typing import Any, cast
 
+from batuta.artifacts import TicketArtifactStore
 from batuta.backlog.store import BacklogStore, BacklogTicket, TicketQueueStatus
-from batuta.execution_trace import ExecutionTraceTracker, active_execution_trace
+from batuta.execution_trace import ExecutionTraceTracker
 from batuta.triage.deduplicator import BacklogDeduplicator
 from batuta.triage.router import TriageRouterAgent
 from batuta.triage.schemas import IncomingWorkItem, TriageDecision
@@ -69,6 +70,7 @@ class DualTrackScheduler:
         lease_ttl_seconds: float = 900.0,
         max_retries: int = 3,
         retry_base_delay_seconds: float = 5.0,
+        artifact_store: TicketArtifactStore | None = None,
     ) -> None:
         self.backlog_store = backlog_store
         self.triage_router = triage_router
@@ -78,6 +80,7 @@ class DualTrackScheduler:
         self.lease_ttl_seconds = lease_ttl_seconds
         self.max_retries = max(0, int(max_retries))
         self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+        self.artifact_store = artifact_store
         self._submit_lock = threading.Lock()
 
     def submit_work_item(self, item: IncomingWorkItem) -> tuple[BacklogTicket, TriageDecision]:
@@ -121,7 +124,7 @@ class DualTrackScheduler:
                 "base_branch": ticket.base_branch,
                 "title": ticket.title,
                 "description": ticket.description,
-                "target_files": ticket.target_files or ["README.md"],
+                "target_files": list(ticket.target_files),
                 "test_commands": [],
                 "lint_commands": [],
                 "initial_rank": ticket.assigned_rank,
@@ -320,59 +323,58 @@ class DualTrackScheduler:
                 logger.debug("on_node_progress callback raised error: %s", cb_exc)
 
         hb_task = asyncio.create_task(_heartbeat_loop())
+        last_node = "ingest_task"
         _emit_progress(
-            current_node="hydrate_context",
+            current_node="ingest_task",
             status="IN_PROGRESS",
             active=True,
             rank=ticket.assigned_rank,
             attempt=1,
         )
         try:
-            with active_execution_trace(trace_tracker, ticket.thread_id):
-                if (
-                    on_node_progress is not None
-                    and hasattr(graph, "astream")
-                    and hasattr(graph, "aget_state")
-                ):
-                    async for event in graph.astream(graph_input, config=config):
-                        if isinstance(event, dict):
-                            for node_name, node_out in event.items():
-                                if node_name == "__interrupt__":
-                                    continue
-                                st = (
-                                    str(node_out.get("status") or "RUNNING")
-                                    if isinstance(node_out, dict)
-                                    else "RUNNING"
-                                )
-                                rk = (
-                                    node_out.get("current_rank")
-                                    if isinstance(node_out, dict)
-                                    else None
-                                )
-                                att = (
-                                    node_out.get("attempt_number")
-                                    if isinstance(node_out, dict)
-                                    else None
-                                )
-                                _emit_progress(
-                                    current_node=str(node_name),
-                                    status=st,
-                                    active=True,
-                                    rank=rk,
-                                    attempt=att,
-                                )
-                    snapshot = await graph.aget_state(config)
-                    result_state: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
-                    if getattr(snapshot, "next", None):
-                        intrs: list[Any] = []
-                        for task_info in getattr(snapshot, "tasks", []) or []:
-                            intrs.extend(getattr(task_info, "interrupts", []) or [])
-                        if intrs:
-                            result_state["__interrupt__"] = intrs
-                elif hasattr(graph, "ainvoke"):
-                    result_state = await graph.ainvoke(graph_input, config=config)
-                else:
-                    result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
+            if (
+                on_node_progress is not None
+                and hasattr(graph, "astream")
+                and hasattr(graph, "aget_state")
+            ):
+                async for event in graph.astream(graph_input, config=config):
+                    if isinstance(event, dict):
+                        for node_name, node_out in event.items():
+                            if node_name == "__interrupt__":
+                                continue
+                            last_node = str(node_name)
+                            st = (
+                                str(node_out.get("status") or "RUNNING")
+                                if isinstance(node_out, dict)
+                                else "RUNNING"
+                            )
+                            rk = (
+                                node_out.get("current_rank") if isinstance(node_out, dict) else None
+                            )
+                            att = (
+                                node_out.get("attempt_number")
+                                if isinstance(node_out, dict)
+                                else None
+                            )
+                            _emit_progress(
+                                current_node=last_node,
+                                status=st,
+                                active=True,
+                                rank=rk,
+                                attempt=att,
+                            )
+                snapshot = await graph.aget_state(config)
+                result_state: dict[str, Any] = dict(getattr(snapshot, "values", None) or {})
+                if getattr(snapshot, "next", None):
+                    intrs: list[Any] = []
+                    for task_info in getattr(snapshot, "tasks", []) or []:
+                        intrs.extend(getattr(task_info, "interrupts", []) or [])
+                    if intrs:
+                        result_state["__interrupt__"] = intrs
+            elif hasattr(graph, "ainvoke"):
+                result_state = await graph.ainvoke(graph_input, config=config)
+            else:
+                result_state = await asyncio.to_thread(graph.invoke, graph_input, config)
         except asyncio.CancelledError:
             if not lease_lost:
                 restore: TicketQueueStatus = (
@@ -416,6 +418,18 @@ class DualTrackScheduler:
                     ticket.ticket_id,
                     db_exc,
                 )
+            if self.artifact_store is not None:
+                try:
+                    await asyncio.to_thread(
+                        self.artifact_store.record_error,
+                        ticket.ticket_id,
+                        phase=last_node,
+                        error_message=str(exc),
+                        attempt=attempts,
+                        extra={"requeued": requeued, "max_retries": self.max_retries},
+                    )
+                except Exception as art_exc:
+                    logger.debug("Failed to persist worker error artifact: %s", art_exc)
             logger.warning(
                 "Worker execution failed for %s (attempt %d/%d, requeued=%s): %s",
                 ticket.ticket_id,

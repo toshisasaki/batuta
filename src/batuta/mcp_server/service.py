@@ -10,9 +10,10 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from batuta import __version__ as BATUTA_VERSION
+from batuta.artifacts import TicketArtifactStore
 from batuta.backlog.scheduler import DualTrackScheduler
 from batuta.backlog.store import BacklogStore
-from batuta.execution_trace import ExecutionTraceTracker, active_execution_trace
+from batuta.execution_trace import ExecutionTraceTracker
 from batuta.governance.audit_log import GovernanceAuditLog
 from batuta.governance.notifications import InterruptNotifier
 from batuta.graph.state import HumanApprovalDecision, InterruptReviewPayload
@@ -40,6 +41,8 @@ class BatutaControlService:
         notifier: InterruptNotifier | None = None,
         worker_enabled: bool = False,
         worker_concurrency: int = 0,
+        repo_path: str = ".",
+        artifact_store: TicketArtifactStore | None = None,
         trace_tracker: ExecutionTraceTracker | None = None,
     ) -> None:
         self.graph = graph
@@ -51,6 +54,12 @@ class BatutaControlService:
         self.notifier = notifier
         self.worker_enabled = bool(worker_enabled)
         self.worker_concurrency = max(0, int(worker_concurrency))
+        self.repo_path = str(repo_path or ".")
+        self.artifact_store = artifact_store or getattr(scheduler, "artifact_store", None)
+        self.trace_tracker = trace_tracker or ExecutionTraceTracker()
+        self.trace_tracker.add_listener(
+            lambda evt_type, payload: self.publish_event(evt_type, payload, relay_cluster=False)
+        )
         self._tracked_threads: set[str] = set()
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._event_loop: asyncio.AbstractEventLoop | None = None
@@ -297,7 +306,7 @@ class BatutaControlService:
                 return None
             tracked, untracked = parse_porcelain_changes(ws)
             diff_proc = subprocess.run(
-                safe_host_git_cmd(ws, "diff", "HEAD"),
+                safe_host_git_cmd(ws, "diff", "--no-ext-diff", "--no-textconv", "HEAD"),
                 capture_output=True,
                 text=True,
                 timeout=8,
@@ -534,26 +543,120 @@ class BatutaControlService:
         ticket: Any,
         values: dict[str, Any],
         events: list[Any],
+        *,
+        telemetry_spans: list[dict[str, Any]] | None = None,
+        disk_artifacts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        patch_res = values.get("patch_result") or {}
+        disk_phases = (disk_artifacts or {}).get("phases") or {}
+        patch_res = values.get("patch_result") or disk_phases.get("patch_result") or {}
         unresolved_blockers = (
             list(patch_res.get("unresolved_blockers") or []) if isinstance(patch_res, dict) else []
         )
+        delib_res = values.get("deliberation_result") or disk_phases.get("deliberation_result")
+        if delib_res is None and disk_phases.get("deliberation_turns"):
+            delib_res = {
+                "ticket_id": ticket_id,
+                "converged": False,
+                "turns_used": len(disk_phases["deliberation_turns"]),
+                "transcript": disk_phases["deliberation_turns"],
+                "partial": True,
+            }
+        git_diff = values.get("latest_git_diff") or (disk_artifacts or {}).get("workspace_diff")
+        run_error = disk_phases.get("run_error")
         return {
             "uri": uri,
             "ticket_id": ticket_id,
             "ticket": ticket.model_dump(exclude={"embedding"}) if ticket else None,
-            "implementation_spec": values.get("implementation_spec"),
-            "test_plan": values.get("test_plan"),
-            "design_audit_verdict": values.get("design_audit_verdict"),
-            "peer_review_result": values.get("peer_review_result"),
-            "verification_report": values.get("verification_report"),
+            "workflow_status": values.get("status") or (ticket.status if ticket else None),
+            "current_rank": values.get("current_rank"),
+            "attempt_number": values.get("attempt_number"),
+            "hitl_stage": values.get("hitl_stage"),
+            "circuit_breaker_error": values.get("circuit_breaker_error"),
+            "run_error": run_error,
+            "hydrated_context": (
+                values.get("hydrated_context") or disk_phases.get("hydrated_context")
+            ),
+            "deliberation_result": delib_res,
+            "implementation_spec": (
+                values.get("implementation_spec") or disk_phases.get("implementation_spec")
+            ),
+            "test_plan": values.get("test_plan") or disk_phases.get("test_plan"),
+            "design_audit_verdict": (
+                values.get("design_audit_verdict") or disk_phases.get("design_audit_verdict")
+            ),
+            "patch_result": patch_res if patch_res else None,
+            "peer_review_result": (
+                values.get("peer_review_result") or disk_phases.get("peer_review_result")
+            ),
+            "verification_report": (
+                values.get("verification_report") or disk_phases.get("verification_report")
+            ),
+            "retrospective_report": (
+                values.get("retrospective_report") or disk_phases.get("retrospective_report")
+            ),
+            "session_annotations": list(values.get("session_annotations") or []),
             "unresolved_blockers": unresolved_blockers,
             "failure_diagnostics": list(values.get("failure_diagnostics") or []),
-            "git_diff": values.get("latest_git_diff"),
-            "pr_url": values.get("pr_url"),
+            "git_diff": git_diff,
+            "pr_url": values.get("pr_url") or (ticket.pr_url if ticket else None),
+            "telemetry_spans": list(telemetry_spans or []),
+            "disk_artifacts": (
+                {
+                    "artifact_dir": (disk_artifacts or {}).get("artifact_dir"),
+                    "files": (disk_artifacts or {}).get("files") or [],
+                }
+                if disk_artifacts
+                else {"artifact_dir": None, "files": []}
+            ),
             "attestations": [r.model_dump() for r in events],
         }
+
+    def _load_ticket_telemetry_spans(
+        self, ticket_id: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        list_fn = getattr(self.telemetry_store, "list_spans", None)
+        if not callable(list_fn):
+            return []
+        try:
+            spans = list_fn(ticket_id=ticket_id, limit=limit)
+            return [s.model_dump() if hasattr(s, "model_dump") else dict(s) for s in spans]
+        except Exception as exc:
+            logger.debug("Failed to load telemetry spans for %s: %s", ticket_id, exc)
+            return []
+
+    def _load_disk_artifacts(self, ticket_id: str) -> dict[str, Any] | None:
+        if self.artifact_store is None:
+            return None
+        try:
+            return self.artifact_store.load_ticket_artifacts(ticket_id)
+        except Exception as exc:
+            logger.debug("Failed to load disk artifacts for %s: %s", ticket_id, exc)
+            return None
+
+    async def alist_tickets(self, *, status: str | None = None, limit: int = 100) -> dict[str, Any]:
+        """Returns all backlog tickets across all statuses (newest updated first)."""
+
+        def _load() -> list[dict[str, Any]]:
+            bounded = max(1, min(int(limit), 200))
+            tickets = self.backlog_store.list_tickets(status=status, limit=bounded)
+            out: list[dict[str, Any]] = []
+            for t in tickets:
+                rec = t.model_dump(exclude={"embedding"})
+                art = self._load_disk_artifacts(t.ticket_id)
+                if art:
+                    rec["artifact_files_count"] = len(art.get("files") or [])
+                    err = (art.get("phases") or {}).get("run_error")
+                    if isinstance(err, dict):
+                        rec["last_error"] = str(err.get("error") or "")[:300]
+                        rec["last_error_phase"] = str(err.get("phase") or "")
+                else:
+                    rec["artifact_files_count"] = 0
+                out.append(rec)
+            out.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+            return out
+
+        items = await asyncio.to_thread(_load)
+        return {"tickets": items, "total": len(items)}
 
     @staticmethod
     def _validate_and_build_decision(
@@ -716,7 +819,17 @@ class BatutaControlService:
                 except Exception:
                     pass
             events = await asyncio.to_thread(self.audit_log.list_events, ticket_id)
-            return self._build_audit_bundle(uri, ticket_id, ticket, values, events)
+            spans = await asyncio.to_thread(self._load_ticket_telemetry_spans, ticket_id)
+            disk_art = await asyncio.to_thread(self._load_disk_artifacts, ticket_id)
+            return self._build_audit_bundle(
+                uri,
+                ticket_id,
+                ticket,
+                values,
+                events,
+                telemetry_spans=spans,
+                disk_artifacts=disk_art,
+            )
 
         return await asyncio.to_thread(self.read_resource, uri)
 
@@ -759,7 +872,17 @@ class BatutaControlService:
             except Exception as exc:
                 logger.debug("Async checkpointer alist() failed: %s", exc)
             events = self.audit_log.list_events(ticket_id)
-            return self._build_audit_bundle(uri, ticket_id, ticket, values, events)
+            spans = self._load_ticket_telemetry_spans(ticket_id)
+            disk_art = self._load_disk_artifacts(ticket_id)
+            return self._build_audit_bundle(
+                uri,
+                ticket_id,
+                ticket,
+                values,
+                events,
+                telemetry_spans=spans,
+                disk_artifacts=disk_art,
+            )
 
         if uri == "knowledge://store/status":
             active = [
@@ -962,6 +1085,7 @@ class BatutaControlService:
                 source="HUMAN_CLI",
                 title=title,
                 description=spec,
+                repo_url=self.repo_path,
                 target_files=target_files,
                 labels=["type:feature"],
             )
